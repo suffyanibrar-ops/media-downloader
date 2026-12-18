@@ -64,6 +64,12 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
+# Apply safe, idempotent initial PostgreSQL schema before the web app starts.
+# Render injects DATABASE_URL at runtime; bootstrap failures fail container startup
+# rather than leaving a healthy-looking UI with a broken job queue.
+COPY scripts/bootstrap-render-db.mjs ./scripts/bootstrap-render-db.mjs
+COPY drizzle/render-bootstrap.sql ./drizzle/render-bootstrap.sql
+
 COPY --from=build /app/.next ./.next
 COPY --from=build /app/public ./public
 COPY --from=build /app/next.config.ts ./next.config.ts
@@ -86,4 +92,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # and kills engine children and their FFmpeg grandchildren on exit). PORT is read
 # from the environment by `next start`; 3000 is only the local default.
 STOPSIGNAL SIGTERM
-CMD ["./node_modules/.bin/next", "start", "-H", "0.0.0.0"]
+CMD ["sh", "-c", "node scripts/bootstrap-render-db.mjs && ./node_modules/.bin/next start -H 0.0.0.0"]
