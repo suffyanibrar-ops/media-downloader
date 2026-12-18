@@ -12,7 +12,7 @@ databases:
   - name: medialift-db
     databaseName: medialift
     user: medialift
-    plan: basic
+    plan: basic-256mb
 
 services:
   - type: web
@@ -21,6 +21,10 @@ services:
     dockerfilePath: ./Dockerfile
     plan: starter
     region: oregon
+    disk:
+      name: medialift-media
+      mountPath: /var/lib/media
+      sizeGB: 10
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
