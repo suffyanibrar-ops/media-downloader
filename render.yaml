@@ -13,13 +13,14 @@ databases:
     databaseName: medialift
     user: medialift
     plan: basic-256mb
+    region: oregon
 
 services:
   - type: web
     name: medialift
     runtime: docker
     dockerfilePath: ./Dockerfile
-    plan: starter
+    plan: 1c-2g
     region: oregon
     disk:
       name: medialift-media
