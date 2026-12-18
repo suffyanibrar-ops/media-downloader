@@ -117,7 +117,18 @@ jobs:
           PINTEREST_SHORT_URL: ${{ inputs.pinterest_short_url }}
           PYTHONPATH: ${{ github.workspace }}/services
           MEDIA_STORAGE_DIR: ${{ github.workspace }}/.runtime/tmp/pinterest-live
-        run: python3 scripts/test-pinterest-live.py --json-out pinterest-live.json
+        run: |
+          status=0
+          python3 scripts/test-pinterest-live.py --json-out pinterest-live.json || status=$?
+          if [ -f pinterest-live.json ]; then
+            {
+              echo "### Pinterest live metadata"
+              echo '```json'
+              cat pinterest-live.json
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
       - name: Upload Pinterest report
         if: always()
         uses: actions/upload-artifact@v7
