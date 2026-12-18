@@ -48,7 +48,7 @@ export async function GET() {
       jobTtlSeconds: Math.round(config.jobTtlMs / 1000),
       workerConcurrency: config.workerConcurrency,
     },
-    worker: { mode: "local-postgres-queue", enabled: config.workerEnabled },
+    worker: { mode: "embedded-sqlite-queue", enabled: config.workerEnabled },
     // Lets the UI explain *why* downloads are unavailable: a serverless host has
     // no place to run yt-dlp/FFmpeg, so it needs a connected backend.
     hosting: {
