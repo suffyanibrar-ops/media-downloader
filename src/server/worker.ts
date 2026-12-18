@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { closeDatabase, db, isDatabaseConfigured } from "@/db";
-import { mediaJobs } from "@/db/schema";
+import { closeDatabase, db, initializeDatabase } from "@/db";
+import { mediaJobs, platformHealthEvents } from "@/db/schema";
 
 import { config } from "./config";
 import { downloadMedia, extractMedia, killAllChildren, type ProgressEvent } from "./engine";
@@ -52,35 +52,97 @@ const toMillis = (value: Date | string | null): number | null => {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** Claim the oldest runnable job atomically (queued extraction or requested download). */
-async function claimNextJob(): Promise<ClaimedJob | null> {
-  const result = await db.execute<ClaimedJob>(sql`
-    UPDATE media_jobs AS j
-    SET status = CASE WHEN j.status = 'queued' THEN 'extracting' ELSE 'downloading' END,
-        stage = CASE WHEN j.status = 'queued' THEN 'Reading page metadata' ELSE 'Preparing download' END,
-        worker_id = ${WORKER_ID},
-        started_at = COALESCE(j.started_at, now()),
-        attempts = j.attempts + 1,
-        updated_at = now()
-    WHERE j.id = (
-      SELECT id FROM media_jobs
-      WHERE (status = 'queued' OR status = 'downloading')
-        AND worker_id IS NULL
-        AND (expires_at IS NULL OR expires_at > now())
-      ORDER BY created_at ASC
-      FOR UPDATE SKIP LOCKED
-      LIMIT 1
-    )
-    RETURNING j.id,
-              j.status AS "status",
-              j.normalized_url AS "normalizedUrl",
-              j.platform AS "platform",
-              j.attempts AS "attempts",
-              j.created_at AS "createdAt",
-              j.started_at AS "startedAt"
-  `);
-  const rows = (result as unknown as { rows?: ClaimedJob[] }).rows ?? [];
-  return rows[0] ?? null;
+/**
+ * Claim the oldest runnable job atomically (queued extraction or requested download).
+ *
+ * PostgreSQL used a single `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP
+ * LOCKED) RETURNING ...`. SQLite has neither FOR UPDATE nor SKIP LOCKED, so the
+ * claim is a synchronous IMMEDIATE transaction (drizzle better-sqlite3) with a
+ * guard-checked conditional UPDATE:
+ *
+ *  1. BEGIN IMMEDIATE takes the database's single writer lock up front, so no
+ *     other write (another claim, an API-route state change) can interleave
+ *     between the candidate selection and the state transition.
+ *  2. The UPDATE itself re-checks every claim guard (status, worker_id IS NULL,
+ *     expiry) in its WHERE clause, so even a concurrent writer can never
+ *     double-claim a job — the loser updates zero rows.
+ *  3. The transaction callback is fully synchronous, which means the event loop
+ *     cannot interleave another DB write mid-claim on this connection.
+ *
+ * Because better-sqlite3 runs against the same process (and the same database
+ * file) as the API routes, jobs are never silently lost: an unclaimed job stays
+ * `queued`/`downloading` with `worker_id = NULL` and remains visible to the
+ * stale-job recovery sweep in runCleanup().
+ */
+/** Exported for tests: the atomic claim is the heart of the queue. */
+export async function claimNextJob(): Promise<ClaimedJob | null> {
+  const now = new Date();
+  const claim = db.transaction(
+    (tx) => {
+      const candidates = tx
+        .select({
+          id: mediaJobs.id,
+          status: mediaJobs.status,
+          normalizedUrl: mediaJobs.normalizedUrl,
+          platform: mediaJobs.platform,
+          attempts: mediaJobs.attempts,
+          createdAt: mediaJobs.createdAt,
+          startedAt: mediaJobs.startedAt,
+        })
+        .from(mediaJobs)
+        .where(
+          and(
+            inArray(mediaJobs.status, ["queued", "downloading"]),
+            isNull(mediaJobs.workerId),
+            // Expiry guard: expired-but-not-yet-swept rows are never claimed.
+            sql`(${mediaJobs.expiresAt} is null or ${mediaJobs.expiresAt} > ${now.getTime()})`,
+          ),
+        )
+        .orderBy(asc(mediaJobs.createdAt))
+        .limit(1)
+        .all();
+
+      const candidate = candidates[0];
+      if (!candidate) return null;
+
+      const updated = tx
+        .update(mediaJobs)
+        .set({
+          status: candidate.status === "queued" ? "extracting" : "downloading",
+          stage: candidate.status === "queued" ? "Reading page metadata" : "Preparing download",
+          workerId: WORKER_ID,
+          startedAt: candidate.startedAt ?? now,
+          attempts: sql`${mediaJobs.attempts} + 1`,
+          updatedAt: now,
+        })
+        // Re-check all guards so the transition stays atomic even if another
+        // writer touched the row after the SELECT above.
+        .where(
+          and(
+            eq(mediaJobs.id, candidate.id),
+            inArray(mediaJobs.status, ["queued", "downloading"]),
+            isNull(mediaJobs.workerId),
+            sql`(${mediaJobs.expiresAt} is null or ${mediaJobs.expiresAt} > ${now.getTime()})`,
+          ),
+        )
+        .returning({
+          id: mediaJobs.id,
+          status: mediaJobs.status,
+          normalizedUrl: mediaJobs.normalizedUrl,
+          platform: mediaJobs.platform,
+          attempts: mediaJobs.attempts,
+          createdAt: mediaJobs.createdAt,
+          startedAt: mediaJobs.startedAt,
+        })
+        .all();
+
+      const claimed = updated[0];
+      if (!claimed) return null;
+      return { ...claimed, status: claimed.status as JobStatus };
+    },
+    { behavior: "immediate" },
+  );
+  return claim;
 }
 
 /**
@@ -379,10 +441,12 @@ class LocalWorker {
 
   start(): void {
     if (this.running || !config.workerEnabled) return;
-    if (!isDatabaseConfigured()) {
-      // No job store on this host (for example a frontend-only deployment):
-      // idling silently is better than a loop of failed claims every poll tick.
-      console.warn("[media] local worker not started: DATABASE_URL is not configured on this deployment");
+    try {
+      // The embedded database must be ready before anything claims from it.
+      // Idempotent: returns the already-opened instance when initialized.
+      initializeDatabase();
+    } catch (error) {
+      console.warn("[media] local worker not started: embedded database is unavailable", error);
       return;
     }
     this.running = true;
@@ -460,19 +524,36 @@ async function performShutdown(reason: string): Promise<void> {
 
   for (const [jobId] of jobs) {
     try {
-      await db.execute(sql`
-        UPDATE media_jobs
-        SET status = CASE WHEN status = 'extracting' THEN 'queued'
-                          WHEN status = 'processing' THEN 'downloading'
-                          ELSE status END,
-            stage = 'Recovering after a worker stopped',
-            worker_id = NULL,
-            progress = NULL,
-            updated_at = now()
-        WHERE id = ${jobId}
-          AND worker_id = ${WORKER_ID}
-          AND status IN ('extracting', 'downloading', 'processing')
-      `);
+      // Two typed updates preserve the original CASE expression:
+      // extracting → queued, processing → downloading; downloading stays.
+      await db
+        .update(mediaJobs)
+        .set({
+          status: "queued",
+          stage: "Recovering after a worker stopped",
+          workerId: null,
+          progress: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(eq(mediaJobs.id, jobId), eq(mediaJobs.workerId, WORKER_ID), eq(mediaJobs.status, "extracting")),
+        );
+      await db
+        .update(mediaJobs)
+        .set({
+          status: "downloading",
+          stage: "Recovering after a worker stopped",
+          workerId: null,
+          progress: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(mediaJobs.id, jobId),
+            eq(mediaJobs.workerId, WORKER_ID),
+            inArray(mediaJobs.status, ["downloading", "processing"]),
+          ),
+        );
     } catch (error) {
       // The stale-job recovery sweep is the safety net if this update fails.
       console.error(`[media] shutdown could not requeue job ${jobId}`, error);
@@ -503,7 +584,7 @@ export function shutdownWorker(reason: string): Promise<void> {
  *
  * Next.js registers its own SIGTERM handler that closes the HTTP server and
  * calls process.exit almost immediately; without this guard the pool would be
- * closed before the UPDATE in performShutdown reaches PostgreSQL and the job
+ * closed before the UPDATE in performShutdown commits to the database and the job
  * would be stranded until the stale-job sweep. We therefore defer any exit that
  * happens during shutdown until the cleanup finishes (or the grace cap expires).
  */
@@ -557,45 +638,78 @@ export function getWorker(): LocalWorker {
  *  4. orphan directories with no job row → delete
  */
 export async function runCleanup(): Promise<{ requeued: number; failed: number; expired: number; cleaned: number; pruned: number }> {
+  const now = new Date();
+  const staleCutoff = new Date(now.getTime() - config.staleJobMs);
+  const rowRetentionCutoff = new Date(now.getTime() - config.rowRetentionDays * 24 * 60 * 60 * 1000);
+  const healthRetentionCutoff = new Date(now.getTime() - config.healthRetentionDays * 24 * 60 * 60 * 1000);
+
+  const staleGuard = and(
+    inArray(mediaJobs.status, ["extracting", "downloading", "processing"]),
+    isNotNull(mediaJobs.workerId),
+    lt(mediaJobs.updatedAt, staleCutoff),
+  );
+
   // 1a. Crash recovery: an active job whose worker vanished is requeued while it
-  //     still has attempts left, so a lost worker does not lose the job.
-  const requeuedResult = await db.execute(sql`
-    UPDATE media_jobs
-    SET status = CASE WHEN status = 'extracting' THEN 'queued' ELSE 'downloading' END,
-        stage = 'Recovering after a worker stopped',
-        worker_id = NULL,
-        progress = NULL,
-        updated_at = now()
-    WHERE status IN ('extracting', 'downloading', 'processing')
-      AND worker_id IS NOT NULL
-      AND updated_at < now() - (${config.staleJobMs} * interval '1 millisecond')
-      AND attempts < ${config.maxAttempts}
-  `);
+  //     still has attempts left, so a lost worker does not lose the job. The
+  //     original CASE expression (extracting → queued, otherwise → downloading)
+  //     is preserved as two guarded updates.
+  const requeuedExtracting = await db
+    .update(mediaJobs)
+    .set({
+      status: "queued",
+      stage: "Recovering after a worker stopped",
+      workerId: null,
+      progress: null,
+      updatedAt: now,
+    })
+    .where(and(staleGuard, eq(mediaJobs.status, "extracting"), lt(mediaJobs.attempts, config.maxAttempts)))
+    .returning({ id: mediaJobs.id });
+
+  const requeuedDownloading = await db
+    .update(mediaJobs)
+    .set({
+      status: "downloading",
+      stage: "Recovering after a worker stopped",
+      workerId: null,
+      progress: null,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        staleGuard,
+        inArray(mediaJobs.status, ["downloading", "processing"]),
+        lt(mediaJobs.attempts, config.maxAttempts),
+      ),
+    )
+    .returning({ id: mediaJobs.id });
 
   // 1b. Jobs that exhausted their attempts are failed honestly.
-  const failedResult = await db.execute(sql`
-    UPDATE media_jobs
-    SET status = 'failed',
-        error_code = 'TIMEOUT',
-        error_message = 'The worker processing this job stopped unexpectedly.',
-        stage = NULL,
-        worker_id = NULL,
-        progress = NULL,
-        expires_at = now() + interval '5 minutes',
-        updated_at = now()
-    WHERE status IN ('extracting', 'downloading', 'processing')
-      AND worker_id IS NOT NULL
-      AND updated_at < now() - (${config.staleJobMs} * interval '1 millisecond')
-      AND attempts >= ${config.maxAttempts}
-  `);
+  const failedStale = await db
+    .update(mediaJobs)
+    .set({
+      status: "failed",
+      errorCode: "TIMEOUT",
+      errorMessage: "The worker processing this job stopped unexpectedly.",
+      stage: null,
+      workerId: null,
+      progress: null,
+      expiresAt: new Date(now.getTime() + 5 * 60 * 1000),
+      updatedAt: now,
+    })
+    .where(and(staleGuard, gte(mediaJobs.attempts, config.maxAttempts)))
+    .returning({ id: mediaJobs.id });
 
-  const expiredResult = await db.execute(sql`
-    UPDATE media_jobs
-    SET status = 'expired', updated_at = now()
-    WHERE status IN ('queued', 'ready', 'completed', 'failed', 'cancelled')
-      AND expires_at IS NOT NULL
-      AND expires_at < now()
-  `);
+  const expiredRows = await db
+    .update(mediaJobs)
+    .set({ status: "expired", updatedAt: now })
+    .where(
+      and(
+        inArray(mediaJobs.status, ["queued", "ready", "completed", "failed", "cancelled"]),
+        isNotNull(mediaJobs.expiresAt),
+        lt(mediaJobs.expiresAt, now),
+      ),
+    )
+    .returning({ id: mediaJobs.id });
 
   const cleanupCandidates = await db
     .select({ id: mediaJobs.id })
@@ -634,16 +748,20 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
 
   // 5. Retention: prune cleaned terminal rows and old telemetry so the tables
   //    stay bounded on long-running deployments.
-  const pruned = await db.execute(sql`
-    DELETE FROM media_jobs
-    WHERE cleaned_at IS NOT NULL
-      AND status IN ('expired', 'failed', 'cancelled')
-      AND cleaned_at < now() - (${config.rowRetentionDays} * interval '1 day')
-  `);
-  await db.execute(sql`
-    DELETE FROM platform_health_events
-    WHERE created_at < now() - (${config.healthRetentionDays} * interval '1 day')
-  `);
+  const prunedRows = await db
+    .delete(mediaJobs)
+    .where(
+      and(
+        isNotNull(mediaJobs.cleanedAt),
+        inArray(mediaJobs.status, ["expired", "failed", "cancelled"]),
+        lt(mediaJobs.cleanedAt, rowRetentionCutoff),
+      ),
+    )
+    .returning({ id: mediaJobs.id });
+
+  await db
+    .delete(platformHealthEvents)
+    .where(lt(platformHealthEvents.createdAt, healthRetentionCutoff));
 
   // Orphan directories: no row, or a terminal row that was already cleaned.
   try {
@@ -663,17 +781,11 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
     /* storage dir may not exist yet */
   }
 
-  const count = (result: unknown): number => {
-    const rows = (result as { rowCount?: number; rows?: unknown[] }).rowCount;
-    if (typeof rows === "number") return rows;
-    return (result as { rows?: unknown[] }).rows?.length ?? 0;
-  };
-
   return {
-    requeued: count(requeuedResult),
-    failed: count(failedResult),
-    expired: count(expiredResult),
+    requeued: requeuedExtracting.length + requeuedDownloading.length,
+    failed: failedStale.length,
+    expired: expiredRows.length,
     cleaned: cleanedIds.length,
-    pruned: count(pruned),
+    pruned: prunedRows.length,
   };
 }
