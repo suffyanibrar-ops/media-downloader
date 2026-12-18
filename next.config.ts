@@ -1,6 +1,10 @@
 import type { NextConfig } from "next";
 
 const isProd = process.env.NODE_ENV === "production";
+// Arena live previews embed the app on an e2b.app origin. Opt in explicitly for
+// a disposable sandbox only; production keeps the default non-embeddable policy.
+const isSandboxPreview = process.env.MEDIA_SANDBOX_PREVIEW === "1";
+const frameAncestors = isSandboxPreview ? "'self' https://*.e2b.app" : "'none'";
 
 /**
  * Split deployment: when NEXT_PUBLIC_API_BASE_URL points at a remote backend,
@@ -33,13 +37,14 @@ const contentSecurityPolicy = [
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
-  "frame-ancestors 'none'",
+  `frame-ancestors ${frameAncestors}`,
 ].join("; ");
 
 const securityHeaders = [
   { key: "Content-Security-Policy", value: contentSecurityPolicy },
   { key: "X-Content-Type-Options", value: "nosniff" },
-  { key: "X-Frame-Options", value: "DENY" },
+  // X-Frame-Options: DENY would override the preview CSP exception in browsers.
+  ...(isSandboxPreview ? [] : [{ key: "X-Frame-Options", value: "DENY" }]),
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
   { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
   { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
