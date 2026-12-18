@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { and, count, eq, inArray, sql } from "drizzle-orm";
+import { and, count, eq, gt, inArray, sql } from "drizzle-orm";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -160,7 +160,9 @@ export async function assertRateLimits(clientHash: string): Promise<void> {
     .where(
       and(
         eq(mediaJobs.clientHash, clientHash),
-        sql`${mediaJobs.createdAt} > now() - interval '1 hour'`,
+        // Sliding one-hour window; the PostgreSQL `now() - interval '1 hour'
+        // expression becomes a plain timestamp comparison on epoch milliseconds.
+        gt(mediaJobs.createdAt, new Date(now - 60 * 60 * 1000)),
       ),
     );
   if ((hourlyRow?.value ?? 0) >= config.maxJobsPerHourPerClient) {
@@ -436,39 +438,57 @@ type RawHealthRow = {
   failures: number | string;
   avg_duration_ms: number | string | null;
   avg_queue_delay_ms: number | string | null;
-  last_failure_at: string | Date | null;
+  last_failure_at: string | Date | number | null;
 };
-
-type RawErrorRow = { platform: string; operation: string; error_code: string; count: number | string };
 
 export async function platformHealthSummary(days = 7): Promise<PlatformHealthRow[]> {
   const windowDays = Math.min(Math.max(Math.trunc(days), 1), 90);
-  const totals = await db.execute<RawHealthRow>(sql`
-    SELECT platform,
-           operation,
-           count(*)::int AS total,
-           count(*) FILTER (WHERE outcome = 'success')::int AS successes,
-           count(*) FILTER (WHERE outcome = 'failure')::int AS failures,
-           round(avg(duration_ms))::int AS avg_duration_ms,
-           round(avg(queue_delay_ms))::int AS avg_queue_delay_ms,
-           max(created_at) FILTER (WHERE outcome = 'failure') AS last_failure_at
-    FROM platform_health_events
-    WHERE created_at > now() - (${windowDays} * interval '1 day')
-    GROUP BY platform, operation
-    ORDER BY platform, operation
-  `);
-  const errors = await db.execute<RawErrorRow>(sql`
-    SELECT platform, operation, error_code, count(*)::int AS count
-    FROM platform_health_events
-    WHERE created_at > now() - (${windowDays} * interval '1 day')
-      AND outcome = 'failure' AND error_code IS NOT NULL
-    GROUP BY platform, operation, error_code
-    ORDER BY count DESC
-    LIMIT 40
-  `);
+  const since = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000);
 
-  const totalRows = ((totals as unknown as { rows?: RawHealthRow[] }).rows ?? []) as RawHealthRow[];
-  const errorRows = ((errors as unknown as { rows?: RawErrorRow[] }).rows ?? []) as RawErrorRow[];
+  // SQLite port of the original PostgreSQL aggregate: FILTER (WHERE ...) is
+  // expressed as SUM(CASE ...), round()/::int as CAST(round(avg) AS INTEGER),
+  // and `now() - interval` as a precomputed epoch-millisecond bound.
+  const totalRows = await db
+    .select({
+      platform: platformHealthEvents.platform,
+      operation: platformHealthEvents.operation,
+      total: count(),
+      successes: sql<number>`sum(case when ${platformHealthEvents.outcome} = 'success' then 1 else 0 end)`,
+      failures: sql<number>`sum(case when ${platformHealthEvents.outcome} = 'failure' then 1 else 0 end)`,
+      avg_duration_ms: sql<number | null>`cast(round(avg(${platformHealthEvents.durationMs})) as integer)`,
+      avg_queue_delay_ms: sql<number | null>`cast(round(avg(${platformHealthEvents.queueDelayMs})) as integer)`,
+      last_failure_at: sql<
+        number | null
+      >`max(case when ${platformHealthEvents.outcome} = 'failure' then ${platformHealthEvents.createdAt} end)`,
+    })
+    .from(platformHealthEvents)
+    .where(gt(platformHealthEvents.createdAt, since))
+    .groupBy(platformHealthEvents.platform, platformHealthEvents.operation)
+    .orderBy(platformHealthEvents.platform, platformHealthEvents.operation);
+
+  const errorRows = await db
+    .select({
+      platform: platformHealthEvents.platform,
+      operation: platformHealthEvents.operation,
+      error_code: platformHealthEvents.errorCode,
+      count: count(),
+    })
+    .from(platformHealthEvents)
+    .where(
+      and(
+        gt(platformHealthEvents.createdAt, since),
+        eq(platformHealthEvents.outcome, "failure"),
+        // IS NOT NULL via a plain comparison; drizzle isNotNull() also works.
+        sql`${platformHealthEvents.errorCode} is not null`,
+      ),
+    )
+    .groupBy(
+      platformHealthEvents.platform,
+      platformHealthEvents.operation,
+      platformHealthEvents.errorCode,
+    )
+    .orderBy(sql`count(*) desc`)
+    .limit(40);
 
   return totalRows.map((row) => {
     const total = Number(row.total);
@@ -483,11 +503,17 @@ export async function platformHealthSummary(days = 7): Promise<PlatformHealthRow
       successRate: total > 0 ? Math.round((successes / total) * 1000) / 10 : null,
       avgDurationMs: row.avg_duration_ms === null ? null : Number(row.avg_duration_ms),
       avgQueueDelayMs: row.avg_queue_delay_ms === null ? null : Number(row.avg_queue_delay_ms),
-      lastFailureAt: row.last_failure_at ? new Date(row.last_failure_at).toISOString() : null,
+      // `createdAt` is stored as epoch milliseconds, so max(...) comes back as a number.
+      lastFailureAt: row.last_failure_at ? new Date(Number(row.last_failure_at)).toISOString() : null,
       topErrors: errorRows
-        .filter((error) => error.platform === row.platform && error.operation === row.operation)
+        .filter(
+          (error) =>
+            error.platform === row.platform &&
+            error.operation === row.operation &&
+            error.error_code !== null,
+        )
         .slice(0, 3)
-        .map((error) => ({ code: error.error_code, count: Number(error.count) })),
+        .map((error) => ({ code: String(error.error_code), count: Number(error.count) })),
     };
   });
 }
