@@ -13,13 +13,64 @@ from .urlguard import assert_public_host, check_url, resolve_redirects
 _YT_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _YT_LIST = re.compile(r"^[A-Za-z0-9_-]{10,64}$")
 _IG_CODE = re.compile(r"^[A-Za-z0-9_-]{5,32}$")
-_PIN_ID = re.compile(r"^\d{5,25}$")
+_PIN_SHORT_CODE = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
+_PIN_PATH_ID = re.compile(r"^(?:[\w-]+--)?(?P<id>\d{5,25})$")
 _FB_ID = re.compile(r"^\d{5,25}$")
 _FB_CODE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _FB_TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,120}$")
 _LI_URN = re.compile(r"^urn:li:(activity|ugcPost):\d{10,25}$")
 _LI_ACTIVITY = re.compile(r"activity-\d{10,25}")
 _LI_ACTIVITY_ANY = re.compile(r"-activity-\d{10,25}")
+
+# Official Pinterest URL hosts recognized by the maintained yt-dlp extractor.
+# Keep this explicit: a suffix lookalike such as pinterest.com.evil.example is
+# never accepted. Subdomains such as www, de and api remain covered per domain.
+_PINTEREST_DOMAINS = (
+    "pinterest.com",
+    "pinterest.fr",
+    "pinterest.de",
+    "pinterest.ch",
+    "pinterest.jp",
+    "pinterest.cl",
+    "pinterest.ca",
+    "pinterest.it",
+    "pinterest.co.uk",
+    "pinterest.nz",
+    "pinterest.ru",
+    "pinterest.com.au",
+    "pinterest.at",
+    "pinterest.pt",
+    "pinterest.co.kr",
+    "pinterest.es",
+    "pinterest.com.mx",
+    "pinterest.dk",
+    "pinterest.ph",
+    "pinterest.th",
+    "pinterest.com.uy",
+    "pinterest.co",
+    "pinterest.nl",
+    "pinterest.info",
+    "pinterest.kr",
+    "pinterest.ie",
+    "pinterest.vn",
+    "pinterest.com.vn",
+    "pinterest.ec",
+    "pinterest.mx",
+    "pinterest.in",
+    "pinterest.pe",
+    "pinterest.co.at",
+    "pinterest.hu",
+    "pinterest.co.in",
+    "pinterest.co.nz",
+    "pinterest.id",
+    "pinterest.com.ec",
+    "pinterest.com.py",
+    "pinterest.tw",
+    "pinterest.be",
+    "pinterest.uk",
+    "pinterest.com.bo",
+    "pinterest.com.pe",
+)
 
 
 class Platform(str, Enum):
@@ -64,7 +115,7 @@ def detect_platform(host: str, settings: Settings | None = None) -> Platform | N
         return Platform.YOUTUBE
     if _host_matches(host, "instagram.com"):
         return Platform.INSTAGRAM
-    if _host_matches(host, "pinterest.com") or host == "pin.it":
+    if host == "pin.it" or any(_host_matches(host, domain) for domain in _PINTEREST_DOMAINS):
         return Platform.PINTEREST
     if (
         _host_matches(host, "facebook.com")
@@ -162,14 +213,35 @@ def _normalize_instagram(url: str, original: str) -> ValidatedUrl:
 
 def _normalize_pinterest(url: str, original: str, settings: Settings) -> ValidatedUrl:
     current = url
-    host = (urlsplit(current).hostname or "").lower()
-    if host == "pin.it":
-        current = resolve_redirects(current, is_allowed_host=lambda h: is_allowed_host(h, settings))
-        host = (urlsplit(current).hostname or "").lower()
-        if host == "pin.it":
-            raise MediaError(ErrorCode.INVALID_URL, message="That Pinterest short link could not be resolved.", detail="pin.it unresolved")
     parts = urlsplit(current)
+    host = (parts.hostname or "").lower()
     segments = [seg for seg in (parts.path or "/").split("/") if seg]
+
+    if host == "pin.it":
+        # Shared Pin codes can contain letters, digits, underscores and hyphens.
+        # Validate before any network request and discard tracking query params.
+        if len(segments) != 1 or not _PIN_SHORT_CODE.fullmatch(segments[0]):
+            raise MediaError(
+                ErrorCode.INVALID_URL,
+                message="That Pinterest short link is not valid.",
+                detail=f"bad pin.it code: {parts.path!r}",
+            )
+        current = f"https://pin.it/{segments[0]}"
+        current = resolve_redirects(current, is_allowed_host=lambda h: is_allowed_host(h, settings))
+        parts = urlsplit(current)
+        host = (parts.hostname or "").lower()
+        segments = [seg for seg in (parts.path or "/").split("/") if seg]
+
+    if host == "pin.it" or (host == "api.pinterest.com" and segments[:1] == ["url_shortener"]):
+        raise MediaError(
+            ErrorCode.CONTENT_UNAVAILABLE,
+            message=(
+                "We could not resolve that Pinterest short link to a public Pin. "
+                "Open it in your browser and copy the full pinterest.com/pin/... URL instead."
+            ),
+            detail="pin.it did not produce a canonical Pin URL",
+        )
+
     pin_index = segments.index("pin") if "pin" in segments else -1
     if pin_index == -1 or len(segments) <= pin_index + 1:
         raise MediaError(
@@ -177,9 +249,11 @@ def _normalize_pinterest(url: str, original: str, settings: Settings) -> Validat
             message="Paste a link to a Pinterest Pin — boards and profile pages are not supported.",
             detail=f"unsupported pinterest path: {parts.path}",
         )
-    pin_id = segments[pin_index + 1]
-    if not _PIN_ID.match(pin_id):
-        raise MediaError(ErrorCode.INVALID_URL, detail=f"bad pinterest pin id: {pin_id!r}")
+    pin_value = segments[pin_index + 1]
+    match = _PIN_PATH_ID.fullmatch(pin_value)
+    if not match:
+        raise MediaError(ErrorCode.INVALID_URL, detail=f"bad pinterest pin id: {pin_value!r}")
+    pin_id = match.group("id")
     return ValidatedUrl(Platform.PINTEREST, f"https://www.pinterest.com/pin/{pin_id}/", "pin", original)
 
 

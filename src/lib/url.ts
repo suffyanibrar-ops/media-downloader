@@ -34,13 +34,63 @@ const MAX_URL_LENGTH = 2048;
 const YT_ID = /^[A-Za-z0-9_-]{11}$/;
 const YT_LIST = /^[A-Za-z0-9_-]{10,64}$/;
 const IG_CODE = /^[A-Za-z0-9_-]{5,32}$/;
-const PIN_ID = /^\d{5,25}$/;
+const PIN_SHORT_CODE = /^[A-Za-z0-9_-]{4,32}$/;
+const PIN_PATH_ID = /^(?:[\w-]+--)?(\d{5,25})$/;
 const FB_ID = /^\d{5,25}$/;
 const FB_CODE = /^[A-Za-z0-9_-]{4,64}$/;
 const FB_TOKEN = /^[A-Za-z0-9_-]{8,120}$/;
 const LI_URN = /^urn:li:(activity|ugcPost):\d{10,25}$/;
 const LI_ACTIVITY = /activity-\d{10,25}/;
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+// Mirror the official Pinterest hosts recognized by yt-dlp. Matching is exact
+// or subdomain-only, so pinterest.com.evil.example never passes.
+const PINTEREST_DOMAINS = [
+  "pinterest.com",
+  "pinterest.fr",
+  "pinterest.de",
+  "pinterest.ch",
+  "pinterest.jp",
+  "pinterest.cl",
+  "pinterest.ca",
+  "pinterest.it",
+  "pinterest.co.uk",
+  "pinterest.nz",
+  "pinterest.ru",
+  "pinterest.com.au",
+  "pinterest.at",
+  "pinterest.pt",
+  "pinterest.co.kr",
+  "pinterest.es",
+  "pinterest.com.mx",
+  "pinterest.dk",
+  "pinterest.ph",
+  "pinterest.th",
+  "pinterest.com.uy",
+  "pinterest.co",
+  "pinterest.nl",
+  "pinterest.info",
+  "pinterest.kr",
+  "pinterest.ie",
+  "pinterest.vn",
+  "pinterest.com.vn",
+  "pinterest.ec",
+  "pinterest.mx",
+  "pinterest.in",
+  "pinterest.pe",
+  "pinterest.co.at",
+  "pinterest.hu",
+  "pinterest.co.in",
+  "pinterest.co.nz",
+  "pinterest.id",
+  "pinterest.com.ec",
+  "pinterest.com.py",
+  "pinterest.tw",
+  "pinterest.be",
+  "pinterest.uk",
+  "pinterest.com.bo",
+  "pinterest.com.pe",
+] as const;
 
 const MESSAGES = {
   invalid: "That does not look like a valid link. Paste a full https:// link to a supported post or video.",
@@ -70,6 +120,10 @@ function hostMatches(host: string, suffix: string): boolean {
   return host === suffix || host.endsWith(`.${suffix}`);
 }
 
+function isPinterestHost(host: string): boolean {
+  return host === "pin.it" || PINTEREST_DOMAINS.some((domain) => hostMatches(host, domain));
+}
+
 export function detectPlatform(
   host: string,
   extraHosts: readonly string[] = [],
@@ -83,7 +137,7 @@ export function detectPlatform(
     return "youtube";
   }
   if (hostMatches(normalized, "instagram.com")) return "instagram";
-  if (hostMatches(normalized, "pinterest.com") || normalized === "pin.it") return "pinterest";
+  if (isPinterestHost(normalized)) return "pinterest";
   if (
     hostMatches(normalized, "facebook.com") ||
     hostMatches(normalized, "fb.watch") ||
@@ -187,11 +241,12 @@ function normalizeInstagram(url: URL): UrlValidation {
 
 function normalizePinterest(url: URL): UrlValidation {
   const host = url.hostname.toLowerCase();
+  const segments = url.pathname.split("/").filter(Boolean);
   if (host === "pin.it") {
     // Short links are resolved server-side (with redirect re-validation)
     // before a job is created; the browser only checks the shape.
-    const code = url.pathname.split("/").filter(Boolean)[0];
-    if (!code || !/^[A-Za-z0-9]{4,32}$/.test(code)) {
+    const code = segments[0];
+    if (segments.length !== 1 || !code || !PIN_SHORT_CODE.test(code)) {
       return fail("INVALID_URL", "That Pinterest short link is not valid.");
     }
     return {
@@ -204,16 +259,16 @@ function normalizePinterest(url: URL): UrlValidation {
       },
     };
   }
-  const segments = url.pathname.split("/").filter(Boolean);
   const pinIndex = segments.indexOf("pin");
-  const pinId = pinIndex >= 0 ? segments[pinIndex + 1] : undefined;
-  if (!pinId || !PIN_ID.test(pinId)) return fail("UNSUPPORTED_CONTENT", MESSAGES.pinterest);
+  const pinValue = pinIndex >= 0 ? segments[pinIndex + 1] : undefined;
+  const match = pinValue ? PIN_PATH_ID.exec(pinValue) : null;
+  if (!match) return fail("UNSUPPORTED_CONTENT", MESSAGES.pinterest);
   return {
     ok: true,
     value: {
       platform: "pinterest",
       platformLabel: PLATFORM_LABELS.pinterest,
-      normalizedUrl: `https://www.pinterest.com/pin/${pinId}/`,
+      normalizedUrl: `https://www.pinterest.com/pin/${match[1]}/`,
       kind: "pin",
     },
   };
