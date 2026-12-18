@@ -11,13 +11,30 @@ import { NextResponse, type NextRequest } from "next/server";
  */
 const ALLOWED_METHODS = "GET,POST,DELETE,HEAD,OPTIONS";
 const ALLOWED_HEADERS = "Content-Type,X-Job-Token,X-Maintenance-Token";
-const EXPOSED_HEADERS = "Content-Disposition,Content-Length,Content-Range,Accept-Ranges,Retry-After";
+const EXPOSED_HEADERS = "Content-Disposition,Content-Length,Content-Range,Accept-Ranges,Retry-After,X-Correlation-Id";
 
 function allowedOrigins(): string[] {
-  return (process.env.MEDIA_CORS_ORIGINS ?? "")
-    .split(",")
-    .map((origin) => origin.trim().replace(/\/+$/, ""))
-    .filter((origin) => origin.startsWith("http://") || origin.startsWith("https://"));
+  const origins = new Set<string>();
+  for (const raw of (process.env.MEDIA_CORS_ORIGINS ?? "").split(",")) {
+    const value = raw.trim();
+    if (!value) continue;
+    try {
+      const url = new URL(value);
+      if (
+        (url.protocol === "http:" || url.protocol === "https:") &&
+        !url.username &&
+        !url.password &&
+        url.pathname === "/" &&
+        !url.search &&
+        !url.hash
+      ) {
+        origins.add(url.origin);
+      }
+    } catch {
+      // Invalid operator configuration is ignored; verify-env reports it loudly.
+    }
+  }
+  return [...origins];
 }
 
 export function proxy(request: NextRequest) {
@@ -25,7 +42,15 @@ export function proxy(request: NextRequest) {
   if (origins.length === 0) return NextResponse.next();
 
   const origin = request.headers.get("origin");
-  const allowed = origin && origins.includes(origin.replace(/\/+$/, "")) ? origin : null;
+  let normalizedOrigin: string | null = null;
+  if (origin) {
+    try {
+      normalizedOrigin = new URL(origin).origin;
+    } catch {
+      normalizedOrigin = null;
+    }
+  }
+  const allowed = normalizedOrigin && origins.includes(normalizedOrigin) ? normalizedOrigin : null;
 
   // Preflight: answer immediately for allowed origins, refuse others.
   if (request.method === "OPTIONS") {

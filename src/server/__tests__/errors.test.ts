@@ -8,41 +8,39 @@ describe("toAppError", () => {
     expect(toAppError(original)).toBe(original);
   });
 
-  it("maps a missing DATABASE_URL to a retryable 503, not a 500", () => {
-    const notConfigured = new Error("DATABASE_URL is not configured");
-    notConfigured.name = "DatabaseNotConfiguredError";
-
-    const mapped = toAppError(notConfigured);
+  it("maps SQLite initialization failures to a non-retryable 503", () => {
+    const failure = new Error("Could not initialize the SQLite job store");
+    failure.name = "DatabaseInitializationError";
+    const mapped = toAppError(failure);
     expect(mapped.code).toBe(ErrorCode.SERVICE_UNAVAILABLE);
     expect(mapped.httpStatus).toBe(503);
-    expect(mapped.retryable).toBe(true);
-    expect(mapped.toPublic().message).toContain("job service is not available");
+    expect(mapped.retryable).toBe(false);
     expect(mapped.toPublic()).not.toHaveProperty("detail");
   });
 
-  it.each([
-    ["ECONNREFUSED", "connect ECONNREFUSED 127.0.0.1:5432"],
-    ["ENOTFOUND", "getaddrinfo ENOTFOUND db.internal"],
-    ["ETIMEDOUT", "connect ETIMEDOUT"],
-    ["57P03", "the database system is starting up"],
-    ["08006", "connection failure"],
-  ])("maps database connectivity error %s to 503", (code, message) => {
-    const error = Object.assign(new Error(message), { code });
-    const mapped = toAppError(error);
+  it.each(["SQLITE_BUSY", "SQLITE_LOCKED"])("maps transient %s errors to a retryable 503", (code) => {
+    const mapped = toAppError(Object.assign(new Error("database is locked"), { code }));
     expect(mapped.code).toBe(ErrorCode.SERVICE_UNAVAILABLE);
     expect(mapped.httpStatus).toBe(503);
     expect(mapped.retryable).toBe(true);
   });
 
-  it("maps pg pool timeouts and terminated connections to 503", () => {
-    for (const message of [
-      "timeout exceeded when trying to connect",
-      "Connection terminated unexpectedly",
-      'password authentication failed for user "media"',
-    ]) {
-      const mapped = toAppError(new Error(message));
-      expect(mapped.code, message).toBe(ErrorCode.SERVICE_UNAVAILABLE);
-    }
+  it.each(["SQLITE_CANTOPEN", "SQLITE_READONLY", "SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_FULL"]) (
+    "maps persistent %s errors to a non-retryable 503",
+    (code) => {
+      const mapped = toAppError(Object.assign(new Error("SQLite failure"), { code }));
+      expect(mapped.code).toBe(ErrorCode.SERVICE_UNAVAILABLE);
+      expect(mapped.retryable).toBe(false);
+    },
+  );
+
+  it("inspects the cause of a wrapped initialization error", () => {
+    const cause = Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    const wrapped = new Error("Could not initialize the SQLite job store", { cause });
+    wrapped.name = "DatabaseInitializationError";
+    const mapped = toAppError(wrapped);
+    expect(mapped.code).toBe(ErrorCode.SERVICE_UNAVAILABLE);
+    expect(mapped.retryable).toBe(true);
   });
 
   it("keeps unexpected failures as 500 with a safe public message", () => {
@@ -62,12 +60,12 @@ describe("toAppError", () => {
     expect(mapped.detail).toBe("boom");
   });
 
-  it("never leaks internals through the public error envelope", () => {
+  it("never leaks filesystem or network internals through the public envelope", () => {
     const mapped = toAppError(
-      Object.assign(new Error("connection refused to 10.0.0.5:5432"), { code: "ECONNREFUSED" }),
+      Object.assign(new Error("cannot open /var/lib/private/medialift.sqlite"), { code: "SQLITE_CANTOPEN" }),
     );
     const publicEnvelope = JSON.stringify(mapped.toPublic());
-    expect(publicEnvelope).not.toContain("10.0.0.5");
-    expect(publicEnvelope).not.toContain("ECONNREFUSED");
+    expect(publicEnvelope).not.toContain("/var/lib");
+    expect(publicEnvelope).not.toContain("SQLITE_CANTOPEN");
   });
 });

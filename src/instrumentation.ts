@@ -1,7 +1,7 @@
 /**
- * Next.js instrumentation hook: boots the local media worker with the server
- * process. In the FastAPI/Celery deployment topology the worker runs as its own
- * container (see docker-compose.yml) and MEDIA_WORKER_DISABLED=1 turns this off.
+ * Next.js instrumentation hook: boots the embedded SQLite media worker with
+ * the all-in-one server process. MEDIA_WORKER_DISABLED=1 turns it off for a
+ * frontend-only host; the supported backend always runs UI, API and worker together.
  */
 export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;

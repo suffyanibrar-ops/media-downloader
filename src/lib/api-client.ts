@@ -26,7 +26,14 @@ async function parseJson<T>(response: Response): Promise<T> {
     body = null;
   }
   if (!response.ok) {
-    const error = (body as { error?: ApiErrorPayload } | null)?.error;
+    const candidate = (body as { error?: unknown } | null)?.error;
+    const error =
+      candidate &&
+      typeof candidate === "object" &&
+      typeof (candidate as ApiErrorPayload).code === "string" &&
+      typeof (candidate as ApiErrorPayload).message === "string"
+        ? (candidate as ApiErrorPayload)
+        : null;
     if (error) throw new ApiError(error, response.status);
     // Non-JSON failures come from a proxy or an unavailable backend (a paused
     // container, a cold start that timed out, a load balancer error page).
@@ -53,6 +60,12 @@ async function parseJson<T>(response: Response): Promise<T> {
       response.status,
     );
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new ApiError(
+      { code: "INVALID_RESPONSE", message: "The download service returned an invalid response. Please try again.", retryable: true },
+      502,
+    );
+  }
   return body as T;
 }
 
@@ -65,6 +78,24 @@ export function networkErrorMessage(): string {
 
 function authHeaders(token: string | null): HeadersInit {
   return token ? { "X-Job-Token": token } : {};
+}
+
+async function request(input: string, init?: RequestInit, timeoutMs = 10_000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new ApiError(
+        { code: "TIMEOUT", message: "The download service took too long to respond. Please try again.", retryable: true },
+        408,
+      );
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export type ProgressResponse = {
@@ -95,6 +126,7 @@ export type Capabilities = {
     maxPlaylistItems: number;
   } | null;
   engineReady: boolean;
+  telemetryAvailable?: boolean;
   hosting?: { serverless: boolean; provider: string; apiBaseConfigured: boolean };
   limits: {
     maxHeight: number | null;
@@ -107,16 +139,16 @@ export type Capabilities = {
 
 export const api = {
   async extract(url: string): Promise<{ job: JobDto; jobToken: string }> {
-    const response = await fetch(apiUrl("/api/v1/extract"), {
+    const response = await request(apiUrl("/api/v1/extract"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url }),
-    });
+    }, 15_000);
     return parseJson<{ job: JobDto; jobToken: string }>(response);
   },
 
   async getJob(jobId: string, token: string): Promise<{ job: JobDto }> {
-    const response = await fetch(apiUrl(`/api/v1/jobs/${jobId}`), {
+    const response = await request(apiUrl(`/api/v1/jobs/${jobId}`), {
       headers: authHeaders(token),
       cache: "no-store",
     });
@@ -124,7 +156,7 @@ export const api = {
   },
 
   async progress(jobId: string, token: string): Promise<ProgressResponse> {
-    const response = await fetch(apiUrl(`/api/v1/jobs/${jobId}/progress`), {
+    const response = await request(apiUrl(`/api/v1/jobs/${jobId}/progress`), {
       headers: authHeaders(token),
       cache: "no-store",
     });
@@ -132,7 +164,7 @@ export const api = {
   },
 
   async startDownload(jobId: string, token: string, formatId: string): Promise<{ job: JobDto }> {
-    const response = await fetch(apiUrl(`/api/v1/jobs/${jobId}/download`), {
+    const response = await request(apiUrl(`/api/v1/jobs/${jobId}/download`), {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders(token) },
       body: JSON.stringify({ formatId }),
@@ -141,7 +173,7 @@ export const api = {
   },
 
   async cancel(jobId: string, token: string): Promise<{ job: JobDto }> {
-    const response = await fetch(apiUrl(`/api/v1/jobs/${jobId}`), {
+    const response = await request(apiUrl(`/api/v1/jobs/${jobId}`), {
       method: "DELETE",
       headers: authHeaders(token),
     });
@@ -149,7 +181,7 @@ export const api = {
   },
 
   async capabilities(): Promise<Capabilities> {
-    const response = await fetch(apiUrl("/api/capabilities"), { cache: "no-store" });
+    const response = await request(apiUrl("/api/capabilities"), { cache: "no-store" });
     return parseJson<Capabilities>(response);
   },
 

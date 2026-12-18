@@ -1,89 +1,166 @@
-import { drizzle } from "drizzle-orm/node-postgres";
-import { Pool } from "pg";
+import Database from "better-sqlite3";
+import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
+import { migrate } from "drizzle-orm/better-sqlite3/migrator";
+import fs from "node:fs";
+import path from "node:path";
+
+import * as schema from "./schema";
 
 /**
- * Lazy PostgreSQL client.
+ * Embedded SQLite job store.
  *
- * Why lazy: Next.js imports every route module while collecting page data
- * during `next build`. Eagerly constructing a pool (and throwing when
- * DATABASE_URL is missing) therefore broke builds on hosts that do not inject
- * runtime secrets at build time — Vercel being the obvious case, where the
- * job API is only needed if a backend is connected at all.
- *
- * Now:
- *  - importing this module never touches the environment,
- *  - the pool is created on first real query and reused process-wide,
- *  - a missing DATABASE_URL surfaces as a typed DatabaseNotConfiguredError at
- *    request time, which the API maps to 503 SERVICE_UNAVAILABLE.
+ * The client is lazy so `next build` never opens a database or requires runtime
+ * environment variables. The first real query opens the configured file,
+ * applies the checked-in Drizzle migrations, and enables WAL + a busy timeout.
+ * A process-wide cache survives Next.js development hot reloads.
  */
 
-export class DatabaseNotConfiguredError extends Error {
-  constructor() {
-    super("DATABASE_URL is not configured");
-    this.name = "DatabaseNotConfiguredError";
+export type SQLiteClient = InstanceType<typeof Database>;
+export type MediaDatabase = BetterSQLite3Database<typeof schema> & { $client: SQLiteClient };
+
+type DbGlobals = typeof globalThis & {
+  __medialiftSqlite?: SQLiteClient;
+  __medialiftDb?: MediaDatabase;
+  __medialiftDbPath?: string;
+  __medialiftDbError?: string;
+};
+
+const globals = globalThis as DbGlobals;
+const projectRoot = process.cwd();
+
+export class DatabaseInitializationError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "DatabaseInitializationError";
   }
 }
 
-type Database = ReturnType<typeof drizzle>;
+/** Resolve the database path without creating or opening anything. */
+export function databasePath(): string {
+  const explicit = process.env.SQLITE_DATABASE_PATH?.trim();
+  if (explicit) return path.resolve(/*turbopackIgnore: true*/ explicit);
 
-type DbGlobals = typeof globalThis & {
-  __medialiftPool?: Pool;
-  __medialiftDb?: Database;
-};
+  const storage = process.env.MEDIA_STORAGE_DIR?.trim();
+  if (storage) {
+    // Keep the database beside (not inside) the per-job directory tree so job
+    // cleanup can never remove the queue itself.
+    return path.join(path.dirname(path.resolve(storage)), "medialift.sqlite");
+  }
 
-/** The configured connection string, or null when the database is not set up. */
-export function databaseUrl(): string | null {
-  const raw = process.env.DATABASE_URL?.trim();
-  return raw ? raw : null;
+  return path.join(projectRoot, ".runtime", "medialift.sqlite");
 }
 
-/** True when DATABASE_URL is present. Cheap; safe to call at any time. */
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+}
+
+/** Open and migrate the store. Safe to call repeatedly. */
+export function initializeDatabase(): MediaDatabase {
+  const filename = databasePath();
+  if (globals.__medialiftDb && globals.__medialiftDbPath === filename) {
+    return globals.__medialiftDb;
+  }
+
+  // Tests and embedded consumers may deliberately point at a new file. Never
+  // leave two connections to different paths alive under the same global key.
+  if (globals.__medialiftSqlite) {
+    try {
+      globals.__medialiftSqlite.close();
+    } catch {
+      // A failed close must not prevent opening the explicitly selected store.
+    }
+    delete globals.__medialiftSqlite;
+    delete globals.__medialiftDb;
+    delete globals.__medialiftDbPath;
+  }
+
+  let client: SQLiteClient | null = null;
+  try {
+    fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+    client = new Database(filename, { timeout: 5_000 });
+    client.pragma("busy_timeout = 5000");
+    client.pragma("foreign_keys = ON");
+    client.pragma("journal_mode = WAL");
+    client.pragma("synchronous = NORMAL");
+    client.pragma("temp_store = MEMORY");
+
+    const instance = drizzle(client, { schema }) as MediaDatabase;
+    const migrationsFolder = path.join(projectRoot, "drizzle");
+    if (!fs.existsSync(path.join(migrationsFolder, "meta", "_journal.json"))) {
+      throw new DatabaseInitializationError("SQLite migrations are missing from the deployment");
+    }
+    migrate(instance, { migrationsFolder });
+
+    globals.__medialiftSqlite = client;
+    globals.__medialiftDb = instance;
+    globals.__medialiftDbPath = filename;
+    delete globals.__medialiftDbError;
+    return instance;
+  } catch (error) {
+    try {
+      client?.close();
+    } catch {
+      // Preserve the original initialization error.
+    }
+    const message = errorMessage(error);
+    globals.__medialiftDbError = message;
+    throw new DatabaseInitializationError("Could not initialize the SQLite job store", { cause: error });
+  }
+}
+
+/** True only when the store can actually be opened and migrated. */
 export function isDatabaseConfigured(): boolean {
-  return databaseUrl() !== null;
+  try {
+    initializeDatabase();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-function connect(): Database {
-  const scope = globalThis as DbGlobals;
-  if (scope.__medialiftDb) return scope.__medialiftDb;
+/** Server-side diagnostics only; API responses must not expose this verbatim. */
+export function databaseInitializationError(): string | null {
+  return globals.__medialiftDbError ?? null;
+}
 
-  const url = databaseUrl();
-  if (!url) throw new DatabaseNotConfiguredError();
+export function sqliteClient(): SQLiteClient | null {
+  return globals.__medialiftSqlite ?? null;
+}
 
-  const maxRaw = Number.parseInt(process.env.MEDIA_DB_POOL_MAX ?? "", 10);
-  const pool =
-    scope.__medialiftPool ??
-    new Pool({
-      connectionString: url,
-      max: Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : 10,
-      idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 10_000,
-      allowExitOnIdle: false,
-    });
-
-  const instance = drizzle(pool);
-  scope.__medialiftPool = pool;
-  scope.__medialiftDb = instance;
-  return instance;
+export function schemaTablesPresent(client: SQLiteClient): {
+  mediaJobs: boolean;
+  platformHealthEvents: boolean;
+  healthProbe: boolean;
+} {
+  const rows = client
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?)")
+    .all("media_jobs", "platform_health_events", "health_probe") as { name: string }[];
+  const names = new Set(rows.map((row) => row.name));
+  return {
+    mediaJobs: names.has("media_jobs"),
+    platformHealthEvents: names.has("platform_health_events"),
+    healthProbe: names.has("health_probe"),
+  };
 }
 
 /**
- * Database handle. Every property access resolves the real client, so existing
- * `db.select()`, `db.insert()`, `db.execute(sql...)` call sites are unchanged.
- * Throws DatabaseNotConfiguredError on first use when DATABASE_URL is absent.
+ * Drizzle handle with lazy connection semantics. Property access initializes
+ * the store; existing `db.select()` / `db.insert()` call sites stay unchanged.
  */
-export const db: Database = new Proxy({} as Database, {
+export const db: MediaDatabase = new Proxy({} as MediaDatabase, {
   get(_target, property) {
-    const instance = connect();
+    const instance = initializeDatabase();
     const value: unknown = Reflect.get(instance, property, instance);
     return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(instance) : value;
   },
 });
 
-/** Close the shared pool (used by tests and graceful shutdown). */
+/** Close the shared connection (used by tests and graceful shutdown). */
 export async function closeDatabase(): Promise<void> {
-  const scope = globalThis as DbGlobals;
-  const pool = scope.__medialiftPool;
-  delete scope.__medialiftPool;
-  delete scope.__medialiftDb;
-  if (pool) await pool.end();
+  const client = globals.__medialiftSqlite;
+  delete globals.__medialiftSqlite;
+  delete globals.__medialiftDb;
+  delete globals.__medialiftDbPath;
+  delete globals.__medialiftDbError;
+  if (client) client.close();
 }

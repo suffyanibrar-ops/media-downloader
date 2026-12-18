@@ -26,6 +26,23 @@ export type JobStatus = (typeof JOB_STATUSES)[number];
 
 export const ACTIVE_STATUSES: JobStatus[] = ["queued", "extracting", "downloading", "processing"];
 const TERMINAL_STATUSES: JobStatus[] = ["completed", "failed", "cancelled", "expired"];
+const RUNNING_STATUSES: JobStatus[] = ["extracting", "downloading", "processing"];
+const JOB_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isJobId(value: string): boolean {
+  return JOB_ID_PATTERN.test(value);
+}
+
+function isPastExpiry(row: MediaJobRow, now = Date.now()): boolean {
+  // Running jobs have a heartbeat and may legitimately outlive the resting TTL.
+  // Queued and resting jobs, however, must never be revived after their expiry.
+  return (
+    row.status === "expired" ||
+    (!RUNNING_STATUSES.includes(row.status as JobStatus) &&
+      row.expiresAt !== null &&
+      row.expiresAt.getTime() <= now)
+  );
+}
 
 export type FormatOption = {
   id: string;
@@ -114,7 +131,7 @@ export function generateJobToken(): string {
 }
 
 export function jobDir(jobId: string): string {
-  if (!/^[0-9a-f-]{36}$/i.test(jobId)) {
+  if (!isJobId(jobId)) {
     throw new AppError(ErrorCode.JOB_NOT_FOUND, { detail: "invalid job id format" });
   }
   return path.join(config.storageDir, jobId);
@@ -124,67 +141,6 @@ export function jobDir(jobId: string): string {
 
 const extractHits = new Map<string, number[]>();
 
-export async function assertRateLimits(clientHash: string): Promise<void> {
-  const now = Date.now();
-  const windowStart = now - config.rateLimitWindowMs;
-  const hits = (extractHits.get(clientHash) ?? []).filter((stamp) => stamp > windowStart);
-  if (hits.length >= config.rateLimitMax) {
-    extractHits.set(clientHash, hits);
-    throw new AppError(ErrorCode.RATE_LIMITED, {
-      detail: `in-memory window: ${hits.length}/${config.rateLimitMax}`,
-      retryable: true,
-    });
-  }
-  hits.push(now);
-  extractHits.set(clientHash, hits);
-  if (extractHits.size > 5000) {
-    // Bound memory: drop the oldest half of the map.
-    const keys = [...extractHits.keys()].slice(0, Math.floor(extractHits.size / 2));
-    for (const key of keys) extractHits.delete(key);
-  }
-
-  const [activeRow] = await db
-    .select({ value: count() })
-    .from(mediaJobs)
-    .where(and(eq(mediaJobs.clientHash, clientHash), inArray(mediaJobs.status, ACTIVE_STATUSES)));
-  if ((activeRow?.value ?? 0) >= config.maxActiveJobsPerClient) {
-    throw new AppError(ErrorCode.RATE_LIMITED, {
-      message: "You already have several jobs in progress. Wait for them to finish.",
-      detail: `active jobs for client: ${activeRow?.value}`,
-    });
-  }
-
-  const [hourlyRow] = await db
-    .select({ value: count() })
-    .from(mediaJobs)
-    .where(
-      and(
-        eq(mediaJobs.clientHash, clientHash),
-        // Sliding one-hour window; the PostgreSQL `now() - interval '1 hour'
-        // expression becomes a plain timestamp comparison on epoch milliseconds.
-        gt(mediaJobs.createdAt, new Date(now - 60 * 60 * 1000)),
-      ),
-    );
-  if ((hourlyRow?.value ?? 0) >= config.maxJobsPerHourPerClient) {
-    throw new AppError(ErrorCode.RATE_LIMITED, {
-      message: "Hourly job limit reached. Please try again later.",
-      detail: `jobs in the last hour: ${hourlyRow?.value}`,
-    });
-  }
-
-  const [globalActive] = await db
-    .select({ value: count() })
-    .from(mediaJobs)
-    .where(inArray(mediaJobs.status, ACTIVE_STATUSES));
-  if ((globalActive?.value ?? 0) >= config.maxActiveJobsGlobal) {
-    throw new AppError(ErrorCode.QUEUE_OVERLOAD, {
-      detail: `global active jobs: ${globalActive?.value}`,
-    });
-  }
-}
-
-/* ------------------------------------------------------------------ job CRUD */
-
 export async function createJob(input: {
   sourceUrl: string;
   normalizedUrl: string;
@@ -192,25 +148,120 @@ export async function createJob(input: {
   clientHash: string;
   tokenHash: string;
 }): Promise<MediaJobRow> {
-  const [row] = await db
-    .insert(mediaJobs)
-    .values({
-      sourceUrl: input.sourceUrl,
-      normalizedUrl: input.normalizedUrl,
-      platform: input.platform,
-      clientHash: input.clientHash,
-      accessTokenHash: input.tokenHash,
-      status: "queued",
-      stage: "Waiting for an extraction slot",
-      expiresAt: new Date(Date.now() + config.jobTtlMs),
-    })
-    .returning();
-  if (!row) throw new AppError(ErrorCode.INTERNAL_ERROR, { detail: "insert returned no row" });
-  return row;
+  const now = Date.now();
+
+  // Admission is one IMMEDIATE transaction: rate-limit checks, the duplicate
+  // guard and INSERT cannot be interleaved with another writer. In particular,
+  // two simultaneous requests for the same URL cannot both pass a standalone
+  // SELECT and then create duplicate active jobs. The in-memory fixed-window
+  // counter is process-local; durable active/hourly/global limits are enforced
+  // by SQLite and therefore also hold across processes sharing the database.
+  const create = db.transaction(
+    (tx) => {
+      const windowStart = now - config.rateLimitWindowMs;
+      const hits = (extractHits.get(input.clientHash) ?? []).filter((stamp) => stamp > windowStart);
+      if (hits.length >= config.rateLimitMax) {
+        extractHits.set(input.clientHash, hits);
+        throw new AppError(ErrorCode.RATE_LIMITED, {
+          detail: `in-memory window: ${hits.length}/${config.rateLimitMax}`,
+          retryable: true,
+        });
+      }
+      // Count every admission attempt, including duplicate/over-limit requests
+      // and durable DB failures. Otherwise a flood of rejected requests could
+      // bypass the process-local window. This fail-closed counter is deliberately
+      // outside SQLite's rollback semantics; all durable checks remain atomic.
+      hits.push(now);
+      extractHits.set(input.clientHash, hits);
+      if (extractHits.size > 5000) {
+        const keys = [...extractHits.keys()].slice(0, Math.floor(extractHits.size / 2));
+        for (const key of keys) extractHits.delete(key);
+      }
+
+      const [duplicate] = tx
+        .select({ id: mediaJobs.id })
+        .from(mediaJobs)
+        .where(
+          and(
+            eq(mediaJobs.clientHash, input.clientHash),
+            eq(mediaJobs.normalizedUrl, input.normalizedUrl),
+            inArray(mediaJobs.status, ACTIVE_STATUSES),
+          ),
+        )
+        .limit(1)
+        .all();
+      if (duplicate) {
+        throw new AppError(ErrorCode.RATE_LIMITED, {
+          message: "That link is already being processed. Wait for it to finish, then try again.",
+          detail: `duplicate active job ${duplicate.id}`,
+        });
+      }
+
+      const [activeRow] = tx
+        .select({ value: count() })
+        .from(mediaJobs)
+        .where(and(eq(mediaJobs.clientHash, input.clientHash), inArray(mediaJobs.status, ACTIVE_STATUSES)))
+        .all();
+      if ((activeRow?.value ?? 0) >= config.maxActiveJobsPerClient) {
+        throw new AppError(ErrorCode.RATE_LIMITED, {
+          message: "You already have several jobs in progress. Wait for them to finish.",
+          detail: `active jobs for client: ${activeRow?.value}`,
+        });
+      }
+
+      const [hourlyRow] = tx
+        .select({ value: count() })
+        .from(mediaJobs)
+        .where(
+          and(
+            eq(mediaJobs.clientHash, input.clientHash),
+            gt(mediaJobs.createdAt, new Date(now - 60 * 60 * 1000)),
+          ),
+        )
+        .all();
+      if ((hourlyRow?.value ?? 0) >= config.maxJobsPerHourPerClient) {
+        throw new AppError(ErrorCode.RATE_LIMITED, {
+          message: "Hourly job limit reached. Please try again later.",
+          detail: `jobs in the last hour: ${hourlyRow?.value}`,
+        });
+      }
+
+      const [globalActive] = tx
+        .select({ value: count() })
+        .from(mediaJobs)
+        .where(inArray(mediaJobs.status, ACTIVE_STATUSES))
+        .all();
+      if ((globalActive?.value ?? 0) >= config.maxActiveJobsGlobal) {
+        throw new AppError(ErrorCode.QUEUE_OVERLOAD, {
+          detail: `global active jobs: ${globalActive?.value}`,
+        });
+      }
+
+      const [row] = tx
+        .insert(mediaJobs)
+        .values({
+          sourceUrl: input.sourceUrl,
+          normalizedUrl: input.normalizedUrl,
+          platform: input.platform,
+          clientHash: input.clientHash,
+          accessTokenHash: input.tokenHash,
+          status: "queued",
+          stage: "Waiting for an extraction slot",
+          expiresAt: new Date(now + config.jobTtlMs),
+        })
+        .returning()
+        .all();
+      if (!row) throw new AppError(ErrorCode.INTERNAL_ERROR, { detail: "insert returned no row" });
+
+      return row;
+    },
+    { behavior: "immediate" },
+  );
+  return create;
 }
 
 export async function getJobRow(jobId: string): Promise<MediaJobRow | null> {
-  if (!/^[0-9a-f-]{36}$/i.test(jobId)) return null;
+  if (!isJobId(jobId)) return null;
   const rows = await db.select().from(mediaJobs).where(eq(mediaJobs.id, jobId)).limit(1);
   return rows[0] ?? null;
 }
@@ -222,7 +273,7 @@ export async function getAuthorizedJob(jobId: string, token: string | null): Pro
   if (!token || !constantTimeEquals(sha256(token), row.accessTokenHash)) {
     throw new AppError(ErrorCode.JOB_UNAUTHORIZED);
   }
-  if (row.status === "expired") throw new AppError(ErrorCode.JOB_EXPIRED);
+  if (isPastExpiry(row)) throw new AppError(ErrorCode.JOB_EXPIRED);
   return row;
 }
 
@@ -264,12 +315,13 @@ export async function requestDownload(
   format: FormatOption,
 ): Promise<MediaJobRow> {
   if (job.status === "cancelled") throw new AppError(ErrorCode.JOB_CANCELLED);
-  if (job.status === "expired") throw new AppError(ErrorCode.JOB_EXPIRED);
+  if (isPastExpiry(job)) throw new AppError(ErrorCode.JOB_EXPIRED);
   if (job.status !== "ready") {
     throw new AppError(ErrorCode.JOB_STATE_CONFLICT, {
       message: `The job is ${job.status}; a download can only start from the ready state.`,
     });
   }
+  const now = new Date();
   const [row] = await db
     .update(mediaJobs)
     .set({
@@ -295,12 +347,20 @@ export async function requestDownload(
       startedAt: null,
       completedAt: null,
       durationMs: null,
-      expiresAt: new Date(Date.now() + config.jobTtlMs),
-      updatedAt: new Date(),
+      expiresAt: new Date(now.getTime() + config.jobTtlMs),
+      updatedAt: now,
     })
-    .where(and(eq(mediaJobs.id, job.id), eq(mediaJobs.status, "ready")))
+    .where(
+      and(
+        eq(mediaJobs.id, job.id),
+        eq(mediaJobs.status, "ready"),
+        sql`(${mediaJobs.expiresAt} is null or ${mediaJobs.expiresAt} > ${now.getTime()})`,
+      ),
+    )
     .returning();
   if (!row) {
+    const fresh = await getJobRow(job.id);
+    if (fresh && isPastExpiry(fresh, now.getTime())) throw new AppError(ErrorCode.JOB_EXPIRED);
     throw new AppError(ErrorCode.JOB_STATE_CONFLICT, {
       message: "A download is already running for this job.",
     });
@@ -315,19 +375,37 @@ export async function cancelJob(job: MediaJobRow): Promise<MediaJobRow> {
       message: `A ${job.status} job cannot be cancelled.`,
     });
   }
+
+  const now = new Date();
   const [row] = await db
     .update(mediaJobs)
     .set({
       status: "cancelled",
       stage: null,
-      cancelledAt: new Date(),
+      cancelledAt: now,
       errorCode: ErrorCode.JOB_CANCELLED,
       errorMessage: "This job was cancelled.",
-      updatedAt: new Date(),
+      workerId: null,
+      updatedAt: now,
     })
-    .where(eq(mediaJobs.id, job.id))
+    .where(
+      and(
+        eq(mediaJobs.id, job.id),
+        inArray(mediaJobs.status, [...ACTIVE_STATUSES, "ready"]),
+      ),
+    )
     .returning();
-  return row ?? job;
+  if (row) return row;
+
+  // The worker may have completed the job after our initial read. Never
+  // overwrite that newer terminal state with a stale cancellation request.
+  const fresh = await getJobRow(job.id);
+  if (!fresh) throw new AppError(ErrorCode.JOB_NOT_FOUND);
+  if (fresh.status === "cancelled") return fresh;
+  if (isPastExpiry(fresh, now.getTime())) throw new AppError(ErrorCode.JOB_EXPIRED);
+  throw new AppError(ErrorCode.JOB_STATE_CONFLICT, {
+    message: `A ${fresh.status} job cannot be cancelled.`,
+  });
 }
 
 export async function countActiveJobs(): Promise<number> {

@@ -6,13 +6,13 @@
 #   docker build -t medialift .
 #   docker run -p 3000:3000 -v medialift-data:/var/lib/media medialift
 #
-# Everything the product needs at runtime lives in this image, so it can be
-# deployed unchanged to Render, Google Cloud Run, Fly.io, Railway, or any
-# Docker/VPS host. The job store is an embedded SQLite database created and
-# migrated automatically at startup — no external database service, no
-# connection URL, no manual schema commands.
+# Everything the product needs at runtime lives in this image. Deploy it to
+# Render, Fly.io, Railway, Kubernetes or a Docker/VPS host with ONE persistent
+# volume mounted at /var/lib/media and exactly ONE application replica. The job
+# store is embedded SQLite, created and migrated automatically at startup.
+# Ephemeral/serverless filesystems and multi-writer replicas are not supported.
 #
-# Platform contract (Render, Cloud Run, Kubernetes, Compose):
+# Platform contract (Render, Fly.io, Kubernetes, Compose):
 #   * listens on $PORT (default 3000) on 0.0.0.0 — `next start` reads PORT and
 #     binds 0.0.0.0 by default; the CMD also passes -H 0.0.0.0 explicitly,
 #   * runs the production server only (no `next dev`),
@@ -80,8 +80,10 @@ COPY --from=build /app/drizzle ./drizzle
 COPY services/media_core ./services/media_core
 
 # Writable persistent storage: the embedded SQLite database lives at
-# SQLITE_DATABASE_PATH and per-job files at MEDIA_STORAGE_DIR. Mount a volume
-# (Render disk: /var/lib/media) so restarts and redeploys keep all data.
+# SQLITE_DATABASE_PATH and per-job files at MEDIA_STORAGE_DIR. Mount a persistent
+# volume (Render disk/Fly volume/host bind mount) at /var/lib/media so restarts
+# and redeploys keep all data. Do not place SQLite on ephemeral or network-
+# filesystems without POSIX locking; the supported deployment has one writer.
 RUN mkdir -p /var/lib/media/jobs && chown -R node:node /app /var/lib/media
 USER node
 

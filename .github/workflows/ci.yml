@@ -14,9 +14,6 @@ permissions:
   contents: read
 
 env:
-  # The build never connects to Postgres, but src/db reads DATABASE_URL at import
-  # time, so a syntactically valid placeholder keeps lint/typecheck/build honest.
-  DATABASE_URL: postgresql://postgres:postgres@localhost:5432/app_db
   NEXT_TELEMETRY_DISABLED: "1"
 
 jobs:
@@ -60,24 +57,17 @@ jobs:
         run: PYTHONPATH=services python3 -m media_core.cli capabilities
 
   e2e:
-    name: E2E (Playwright against a production build)
+    name: E2E (production SQLite + deterministic engine + Chromium)
     runs-on: ubuntu-latest
     needs: web
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: app_db
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres -d app_db"
-          --health-interval 10s --health-timeout 5s --health-retries 5
     env:
-      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/app_db
-      MEDIA_STORAGE_DIR: ${{ github.workspace }}/.runtime/tmp/jobs
-      NEXT_TELEMETRY_DISABLED: "1"
+      SQLITE_DATABASE_PATH: ${{ github.workspace }}/.runtime/e2e/medialift.sqlite
+      MEDIA_STORAGE_DIR: ${{ github.workspace }}/.runtime/e2e/jobs
+      MEDIA_SERVICES_DIR: ${{ github.workspace }}/tests/fixtures/e2e-stub
+      MEDIA_PYDEPS_DIR: ${{ github.workspace }}/tests/fixtures/e2e-stub
+      MEDIA_EXTRA_HOSTS: example.com
+      MEDIA_WORKER_POLL_MS: "100"
+      CLIENT_HASH_SALT: ci-only-salt-value
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -88,28 +78,16 @@ jobs:
         with:
           python-version: "3.11"
       - run: npm ci
-      - name: Install pinned engine dependencies (no FFmpeg needed for stubbed UI tests)
-        run: bash scripts/bootstrap-runtime.sh --python-only
-      - name: Create schema
-        run: npx drizzle-kit push --force
       - run: npm run build
-      - name: Start the production server
-        run: |
-          npm run start > /tmp/server.log 2>&1 &
-          for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:3000/api/health > /dev/null; then break; fi
-            sleep 2
-          done
-          curl -fsS http://127.0.0.1:3000/api/health
-      - name: Deployment self-check (no external platforms)
-        run: python3 scripts/verify-deployment.py --base-url http://127.0.0.1:3000 --skip-real-media --ffprobe ""
+      - name: Production API, ranges, cancellation and restart persistence
+        run: E2E_SKIP_BUILD=1 npm run test:sqlite
       - name: Install browser
         run: npx playwright install --with-deps chromium
-      - name: Run Playwright
-        run: npx playwright test
+      - name: Deployment self-check and Playwright
+        run: E2E_SKIP_BUILD=1 E2E_PORT=3000 E2E_VERIFY_DEPLOYMENT=1 npm run test:browser
       - name: Server log (on failure)
         if: failure()
-        run: tail -80 /tmp/server.log
+        run: tail -100 /tmp/e2e-medialift-browser/server.log
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -118,7 +96,7 @@ jobs:
           retention-days: 7
 
   docker:
-    name: Docker image build
+    name: Docker image build and smoke test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -136,12 +114,23 @@ jobs:
       - name: Smoke test the image
         run: |
           docker run -d --name medialift-ci -p 3000:3000 \
-            -e DATABASE_URL=postgresql://postgres:postgres@host.docker.internal:5432/app_db \
+            -e CLIENT_HASH_SALT=ci-only-salt-value \
+            -e SQLITE_DATABASE_PATH=/var/lib/media/medialift.sqlite \
             medialift:ci
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3000/api/capabilities > /tmp/caps.json; then break; fi
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/api/health > /tmp/medialift-docker-health.json; then
+              ready=1
+              break
+            fi
             sleep 2
           done
-          cat /tmp/caps.json
-          node -e "const c=require('/tmp/caps.json'); if(!c.engineReady) { console.error('engine not ready in image'); process.exit(1); } console.log('image engine ready:', c.engine.engineVersion);"
+          cat /tmp/medialift-docker-health.json 2>/dev/null || true
+          docker logs medialift-ci
+          if [ "$ready" != "1" ]; then
+            docker rm -f medialift-ci
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:3000/api/capabilities > /tmp/medialift-docker-caps.json
+          node -e "const fs=require('fs'); const h=JSON.parse(fs.readFileSync('/tmp/medialift-docker-health.json')); const c=JSON.parse(fs.readFileSync('/tmp/medialift-docker-caps.json')); if(!h.ok || !h.engine || !h.worker || !c.ok || !c.engineReady) process.exit(1); console.log('image ready:', c.engine.engineVersion);"
           docker rm -f medialift-ci

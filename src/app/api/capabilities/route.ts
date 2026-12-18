@@ -26,12 +26,19 @@ function hostingProvider(): string {
  * Reports what the running server can actually do (never filesystem paths).
  */
 export async function GET() {
-  const [engine, health] = await Promise.all([
+  // This is a diagnostic document (the UI uses it to explain an unavailable
+  // engine), so it remains HTTP 200 with ok:false rather than hiding that
+  // useful payload behind a generic 503. Readiness is enforced by /api/health
+  // and /api/v1/health/platforms.
+  const [engineResult, healthResult] = await Promise.allSettled([
     engineCapabilities(),
-    platformHealthSummary(7).catch(() => []),
+    platformHealthSummary(7),
   ]);
+  const engine = engineResult.status === "fulfilled" ? engineResult.value : null;
+  const health = healthResult.status === "fulfilled" ? healthResult.value : [];
+  const telemetryAvailable = healthResult.status === "fulfilled";
   return jsonResponse({
-    ok: true,
+    ok: Boolean(engine) && telemetryAvailable,
     platforms: [
       { key: "youtube", label: "YouTube", urlHosts: ["youtube.com", "youtu.be"] },
       { key: "instagram", label: "Instagram", urlHosts: ["instagram.com"] },
@@ -41,6 +48,7 @@ export async function GET() {
     ],
     engine,
     engineReady: Boolean(engine),
+    telemetryAvailable,
     limits: {
       maxHeight: engine?.maxHeight ?? null,
       maxDurationSeconds: engine?.maxDurationSeconds ?? null,

@@ -89,17 +89,49 @@ export function constantTimeEquals(a: string, b: string): boolean {
 }
 
 export async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+  const contentType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (contentType !== "application/json" && !/^application\/[a-z0-9.-]+\+json$/.test(contentType)) {
+    throw new AppError(ErrorCode.INVALID_URL, { message: "Send the request body as application/json." });
+  }
+  const encoding = request.headers.get("content-encoding")?.trim().toLowerCase();
+  if (encoding && encoding !== "identity") {
+    throw new AppError(ErrorCode.INVALID_URL, { message: "Compressed request bodies are not supported." });
+  }
+
   const lengthHeader = request.headers.get("content-length");
   if (lengthHeader) {
-    const length = Number.parseInt(lengthHeader, 10);
-    if (Number.isFinite(length) && length > config.maxBodyBytes) {
+    if (!/^\d+$/.test(lengthHeader.trim())) {
+      throw new AppError(ErrorCode.INVALID_URL, { message: "Invalid Content-Length header." });
+    }
+    if (Number(lengthHeader) > config.maxBodyBytes) {
       throw new AppError(ErrorCode.INVALID_URL, { message: "Request body is too large." });
     }
   }
-  const raw = await request.text();
-  if (Buffer.byteLength(raw, "utf8") > config.maxBodyBytes) {
-    throw new AppError(ErrorCode.INVALID_URL, { message: "Request body is too large." });
+
+  // Enforce the limit while reading. request.text() would buffer an arbitrarily
+  // large chunked body before we got a chance to reject it.
+  const chunks: Buffer[] = [];
+  let total = 0;
+  if (request.body) {
+    const reader = request.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > config.maxBodyBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new AppError(ErrorCode.INVALID_URL, { message: "Request body is too large." });
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
+
+  const raw = Buffer.concat(chunks, total).toString("utf8");
   if (!raw.trim()) return {};
   try {
     const parsed: unknown = JSON.parse(raw);

@@ -1,4 +1,4 @@
-"""High-level operations shared by the CLI and the Celery tasks."""
+"""High-level extraction and download operations used by the CLI."""
 from __future__ import annotations
 
 from pathlib import Path

@@ -18,9 +18,6 @@ import { cn } from "@/lib/utils";
 
 type Phase = "idle" | ResultPhase;
 
-const TERMINAL = new Set(["completed", "failed", "cancelled", "expired"]);
-
-
 /** Explains, honestly, why downloads cannot start on this deployment. */
 function EngineNotice({ caps }: { caps: Capabilities }) {
   const serverless = Boolean(caps.hosting?.serverless);
@@ -90,6 +87,7 @@ export function Downloader({
   const [caps, setCaps] = React.useState<Capabilities | null>(null);
   const inputRef = React.useRef<HTMLInputElement>(null);
   const jobRef = React.useRef<{ id: string; token: string } | null>(null);
+  const operationRef = React.useRef(0);
 
   React.useEffect(() => {
     jobRef.current = job && token ? { id: job.id, token } : null;
@@ -132,28 +130,40 @@ export function Downloader({
         inputRef.current?.focus();
         return;
       }
+      const operation = ++operationRef.current;
+      const previous = jobRef.current;
+      jobRef.current = null;
       setFieldError(null);
       setError(null);
       setBusy(true);
       setPhase("extracting");
+      setJob(null);
+      setToken(null);
 
-      const previous = jobRef.current;
       if (previous) {
         void api.cancel(previous.id, previous.token).catch(() => undefined);
       }
 
       try {
         const response = await api.extract(raw);
+        if (operation !== operationRef.current) {
+          // The user moved on while this request was in flight; do not leave the
+          // newly-created server job running or let its response replace newer state.
+          void api.cancel(response.job.id, response.jobToken).catch(() => undefined);
+          return;
+        }
+        jobRef.current = { id: response.job.id, token: response.jobToken };
         setJob(response.job);
         setToken(response.jobToken);
         setPhase("extracting");
       } catch (caught) {
+        if (operation !== operationRef.current) return;
         const described = describeError(caught);
         setError(described);
         setPhase("error");
         toast.error(described.message);
       } finally {
-        setBusy(false);
+        if (operation === operationRef.current) setBusy(false);
       }
     },
     [describeError],
@@ -219,17 +229,37 @@ export function Downloader({
                 status: snapshot.status,
                 stage: snapshot.stage,
                 progress: snapshot.progress,
+                error: snapshot.error,
+                file: snapshot.file,
+                expiresAt: snapshot.expiresAt,
+                updatedAt: snapshot.updatedAt,
               }
             : previous,
         );
         timer = setTimeout(poll, delay);
       } catch (caught) {
         if (cancelled) return;
-        if (caught instanceof ApiError && caught.status === 410) {
+        if (caught instanceof ApiError && (caught.status === 404 || caught.status === 410)) {
           setPhase("idle");
           setJob(null);
           setToken(null);
-          toast.info("That job expired. Paste the link again.");
+          toast.info("That job is no longer available. Paste the link again.");
+          return;
+        }
+        if (
+          caught instanceof ApiError &&
+          caught.status >= 400 &&
+          caught.status < 500 &&
+          caught.status !== 408 &&
+          caught.status !== 429
+        ) {
+          // Authorization and state errors will not fix themselves with backoff.
+          const described = describeError(caught);
+          setError(described);
+          setPhase("error");
+          setJob(null);
+          setToken(null);
+          toast.error(described.message);
           return;
         }
         delay = Math.min(delay * 1.6, 5000);
@@ -242,7 +272,7 @@ export function Downloader({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [pollJobId, token, phase]);
+  }, [pollJobId, token, phase, describeError]);
 
   const handlePaste = async () => {
     try {
@@ -263,6 +293,9 @@ export function Downloader({
 
   const handleDownload = async (formatId: string) => {
     if (!job || !token) return;
+    const operation = ++operationRef.current;
+    const jobId = job.id;
+    const jobToken = token;
     setError(null);
     setPhase("downloading");
     setJob((previous) =>
@@ -281,26 +314,62 @@ export function Downloader({
         : previous,
     );
     try {
-      const response = await api.startDownload(job.id, token, formatId);
+      const response = await api.startDownload(jobId, jobToken, formatId);
+      if (operation !== operationRef.current) return;
       setJob(response.job);
       setPhase("downloading");
     } catch (caught) {
+      if (operation !== operationRef.current) return;
       const described = describeError(caught);
-      setError(described);
-      setPhase("ready");
-      toast.error(described.message);
+      try {
+        // A lost response does not tell us whether the server accepted the
+        // request. Re-read the authoritative state instead of guessing.
+        const full = await api.getJob(jobId, jobToken);
+        if (operation !== operationRef.current) return;
+        setJob(full.job);
+        if (full.job.status === "ready") {
+          setPhase("ready");
+          setError(described);
+          toast.error(described.message);
+        } else if (full.job.status === "completed") {
+          setPhase("completed");
+          toast.success("Download finished");
+        } else if (full.job.status === "failed") {
+          setError(full.job.error ?? described);
+          setPhase("error");
+          toast.error(full.job.error?.message ?? described.message);
+        } else if (full.job.status === "cancelled" || full.job.status === "expired") {
+          setPhase("idle");
+          setJob(null);
+          setToken(null);
+          toast.info("That job is no longer active. Paste the link again.");
+        } else {
+          setPhase("downloading");
+          toast.info("Reconnected to the download already running on the server.");
+        }
+      } catch {
+        if (operation !== operationRef.current) return;
+        // Keep polling: the next successful progress response will reconcile the
+        // panel even when both the submit response and this read were lost.
+        setPhase("downloading");
+        setError(described);
+        toast.error(`${described.message} Reconnecting to the job…`);
+      }
     }
   };
 
   const reset = React.useCallback(
     async (options: { cancel?: boolean } = {}) => {
+      operationRef.current += 1;
       const previous = jobRef.current;
+      jobRef.current = null;
       if (options.cancel && previous) {
         void api.cancel(previous.id, previous.token).catch(() => undefined);
       }
       setJob(null);
       setToken(null);
       setError(null);
+      setBusy(false);
       setPhase("idle");
       setFieldError(null);
     },
@@ -309,13 +378,21 @@ export function Downloader({
 
   const handleCancel = async () => {
     if (!job || !token) return;
+    const operation = ++operationRef.current;
     try {
       await api.cancel(job.id, token);
-    } catch {
-      /* the job may already have finished */
+      if (operation !== operationRef.current) return;
+      toast.info("Job cancelled. Its temporary files will be removed.");
+      jobRef.current = null;
+      await reset();
+    } catch (caught) {
+      if (operation !== operationRef.current) return;
+      const described = describeError(caught);
+      setError(described);
+      toast.error(`Could not cancel the job: ${described.message}`);
+      // Keep the current panel and polling alive; the job may have completed or
+      // the connection may simply have failed. Never claim a false cancellation.
     }
-    toast.info("Job cancelled. Its temporary files will be removed.");
-    await reset();
   };
 
   const hint = platformHint ? platformMeta(platformHint) : undefined;

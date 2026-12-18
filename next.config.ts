@@ -59,6 +59,16 @@ const nextConfig: NextConfig = {
           { key: "X-Robots-Tag", value: "noindex, nofollow" },
         ],
       },
+      {
+        // Next applies config headers after route headers. Repeat the artifact-
+        // specific policy here so the broad rules above cannot replace it.
+        // File URLs carry a bearer token and must never leak it via Referer.
+        source: "/api/v1/jobs/:jobId/file",
+        headers: [
+          { key: "Cache-Control", value: "no-store, private" },
+          { key: "Referrer-Policy", value: "no-referrer" },
+        ],
+      },
     ];
   },
 };

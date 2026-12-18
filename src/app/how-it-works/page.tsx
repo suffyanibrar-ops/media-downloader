@@ -12,8 +12,8 @@ export const metadata = pageMetadata({
 
 const STACK = [
   ["Frontend", "Next.js App Router, React, TypeScript, Tailwind CSS, shadcn/ui, Motion"],
-  ["Job API", "Next.js route handlers backed by PostgreSQL, or the FastAPI service (services/api)"],
-  ["Queue", "PostgreSQL job table with FOR UPDATE SKIP LOCKED, or Redis + Celery in the Docker topology"],
+  ["Job API", "Next.js route handlers backed by embedded SQLite"],
+  ["Queue", "Atomic SQLite transactions with guarded, single-owner job claims"],
   ["Engine", "yt-dlp with yt-dlp-ejs and a JavaScript runtime (Node 22+) for YouTube challenges"],
   ["Processing", "FFmpeg + ffprobe binaries — stream copy merges, optional MP3 conversion"],
   ["Storage", "Per-job temporary directories with server-generated names and automatic expiry"],

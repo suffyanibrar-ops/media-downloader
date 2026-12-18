@@ -100,10 +100,8 @@ def test_download_accepts_binary_payload_past_the_guard(monkeypatch, settings, v
     """A binary payload passes the HTML guard; the next gate (ffprobe) is what fails here."""
     job_dir = tmp_path / "job"
     job_dir.mkdir()
-    real = Path(__file__).parent / "fixtures" / "tiny.mp4"
-    real.parent.mkdir(parents=True, exist_ok=True)
-    if not real.exists():
-        real.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+    real = tmp_path / "tiny.mp4"
+    real.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
     monkeypatch.setattr(
         YouTubeAdapter, "_fetch", _fake_fetch_returning(real.read_bytes())
     )

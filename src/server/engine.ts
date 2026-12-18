@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import fs from "node:fs/promises";
+import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 import { config } from "./config";
@@ -67,8 +68,10 @@ function engineEnv(): Record<string, string> {
     LC_ALL: "C.UTF-8",
     MEDIA_RUNTIME_DIR: config.runtimeDir,
     MEDIA_STORAGE_DIR: config.storageDir,
-    MEDIA_JS_RUNTIME: "node",
-    MEDIA_NODE_PATH: process.execPath,
+    MEDIA_JS_RUNTIME: process.env.MEDIA_JS_RUNTIME ?? "node",
+    MEDIA_JS_RUNTIME_PATH: process.env.MEDIA_JS_RUNTIME_PATH ?? "",
+    MEDIA_NODE_PATH: process.env.MEDIA_NODE_PATH ?? process.execPath,
+    MEDIA_DENO_PATH: process.env.MEDIA_DENO_PATH ?? "",
     MEDIA_MAX_HEIGHT: process.env.MEDIA_MAX_HEIGHT ?? "2160",
     MEDIA_MAX_DURATION_SECONDS: process.env.MEDIA_MAX_DURATION_SECONDS ?? "3600",
     MEDIA_MAX_FILESIZE_BYTES: process.env.MEDIA_MAX_FILESIZE_BYTES ?? String(1024 * 1024 * 1500),
@@ -77,18 +80,23 @@ function engineEnv(): Record<string, string> {
   };
   const ffmpeg = path.join(config.runtimeBinDir, "ffmpeg");
   const ffprobe = path.join(config.runtimeBinDir, "ffprobe");
-  if (existsSync(ffmpeg)) env.MEDIA_FFMPEG_PATH = process.env.MEDIA_FFMPEG_PATH ?? ffmpeg;
-  if (existsSync(ffprobe)) env.MEDIA_FFPROBE_PATH = process.env.MEDIA_FFPROBE_PATH ?? ffprobe;
+  // Explicit operator paths must survive even when no vendored binary exists.
+  env.MEDIA_FFMPEG_PATH = process.env.MEDIA_FFMPEG_PATH ?? (existsSync(ffmpeg) ? ffmpeg : "");
+  env.MEDIA_FFPROBE_PATH = process.env.MEDIA_FFPROBE_PATH ?? (existsSync(ffprobe) ? ffprobe : "");
   return env;
 }
 
 function mapCliError(error: NonNullable<CliEnvelope["error"]>): AppError {
   const code = isErrorCode(error.code) ? error.code : ErrorCode.EXTRACTOR_FAILURE;
   return new AppError(code, {
-    message: error.message ?? undefined,
-    detail: error.detail ?? "no detail from engine",
-    retryable: Boolean(error.retryable),
+    message: typeof error.message === "string" && error.message.trim() ? error.message : undefined,
+    detail: typeof error.detail === "string" && error.detail.trim() ? error.detail : "no detail from engine",
+    retryable: error.retryable === true,
   });
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
 type RunOptions = {
@@ -103,8 +111,13 @@ type RunOptions = {
 async function runCli({ args, timeoutMs, signal, progressFile, onProgress }: RunOptions): Promise<{
   stdout: string;
   stderr: string;
+  exitCode: number | null;
 }> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new AppError(ErrorCode.JOB_CANCELLED, { detail: "cancelled before engine start" }));
+      return;
+    }
     const child = spawn(config.pythonBin, ["-m", "media_core.cli", ...args], {
       env: engineEnv() as unknown as NodeJS.ProcessEnv,
       cwd: config.servicesDir,
@@ -119,12 +132,16 @@ async function runCli({ args, timeoutMs, signal, progressFile, onProgress }: Run
     let stderr = "";
     let settled = false;
     let progressTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
     let progressOffset = 0;
     let progressBuffer = "";
+    let progressReading = false;
+    let terminationError: AppError | null = null;
 
     const cleanup = () => {
       if (progressTimer) clearInterval(progressTimer);
       clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
       signal?.removeEventListener("abort", onAbort);
     };
 
@@ -143,14 +160,23 @@ async function runCli({ args, timeoutMs, signal, progressFile, onProgress }: Run
       }
     };
 
-    const timeoutTimer = setTimeout(() => {
+    const terminate = (error: AppError) => {
+      if (settled || terminationError) return;
+      terminationError = error;
       kill();
-      finish(() => reject(new AppError(ErrorCode.TIMEOUT, { detail: `engine timed out after ${timeoutMs}ms` })));
-    }, timeoutMs);
+      // Normally `close` follows SIGKILL immediately. Keep a bounded fallback so
+      // a broken child can never leave its job pending forever. Waiting for the
+      // close also means workers never delete files under a running process.
+      killTimer = setTimeout(() => finish(() => reject(error)), 2_000);
+    };
+
+    const timeoutTimer = setTimeout(
+      () => terminate(new AppError(ErrorCode.TIMEOUT, { detail: `engine timed out after ${timeoutMs}ms`, retryable: true })),
+      timeoutMs,
+    );
 
     const onAbort = () => {
-      kill();
-      finish(() => reject(new AppError(ErrorCode.JOB_CANCELLED, { detail: "cancelled by client" })));
+      terminate(new AppError(ErrorCode.JOB_CANCELLED, { detail: "cancelled by client" }));
     };
     if (signal) {
       if (signal.aborted) {
@@ -173,32 +199,43 @@ async function runCli({ args, timeoutMs, signal, progressFile, onProgress }: Run
 
     if (progressFile && onProgress) {
       progressTimer = setInterval(() => {
+        if (progressReading || settled) return;
+        progressReading = true;
         void (async () => {
+          let handle: FileHandle | undefined;
           try {
-            const stat = await fs.stat(progressFile);
-            if (stat.size <= progressOffset) return;
-            const handle = await fs.open(progressFile, "r");
-            try {
-              const length = stat.size - progressOffset;
-              const buffer = Buffer.alloc(length);
-              await handle.read(buffer, 0, length, progressOffset);
-              progressOffset = stat.size;
-              progressBuffer += buffer.toString("utf8");
-              const lines = progressBuffer.split("\n");
-              progressBuffer = lines.pop() ?? "";
-              for (const line of lines) {
-                if (!line.trim()) continue;
-                try {
-                  onProgress(JSON.parse(line) as ProgressEvent);
-                } catch {
-                  /* ignore malformed progress line */
-                }
+            handle = await fs.open(progressFile, "r");
+            const stat = await handle.stat();
+            if (stat.size < progressOffset) {
+              // The engine restarted its progress file within this attempt.
+              progressOffset = 0;
+              progressBuffer = "";
+            }
+            if (stat.size === progressOffset || settled) return;
+            const length = stat.size - progressOffset;
+            const buffer = Buffer.alloc(length);
+            const { bytesRead } = await handle.read(buffer, 0, length, progressOffset);
+            if (bytesRead === 0 || settled) return;
+            progressOffset += bytesRead;
+            progressBuffer += buffer.subarray(0, bytesRead).toString("utf8");
+            const lines = progressBuffer.split("\n");
+            progressBuffer = lines.pop() ?? "";
+            // A malformed producer must not grow memory without bound.
+            if (progressBuffer.length > 64 * 1024) progressBuffer = "";
+            for (const line of lines) {
+              if (!line.trim() || settled) continue;
+              try {
+                const event: unknown = JSON.parse(line);
+                if (isObject(event)) onProgress(event as ProgressEvent);
+              } catch {
+                /* ignore malformed progress line */
               }
-            } finally {
-              await handle.close();
             }
           } catch {
-            /* progress file not created yet */
+            /* progress file not created yet or temporarily unavailable */
+          } finally {
+            await handle?.close().catch(() => undefined);
+            progressReading = false;
           }
         })();
       }, 350);
@@ -207,19 +244,23 @@ async function runCli({ args, timeoutMs, signal, progressFile, onProgress }: Run
     child.on("error", (error) => {
       finish(() =>
         reject(
-          new AppError(ErrorCode.EXTRACTOR_UNAVAILABLE, {
-            message: "The media engine could not be started on this server.",
-            detail: `${error.message}. Run scripts/bootstrap-runtime.sh to install the runtime.`,
-          }),
+          terminationError ??
+            new AppError(ErrorCode.EXTRACTOR_UNAVAILABLE, {
+              message: "The media engine could not be started on this server.",
+              detail: `${error.message}. Run scripts/bootstrap-runtime.sh to install the runtime.`,
+            }),
         ),
       );
     });
 
-    child.on("close", (code, exitSignal) => {
-      finish(() => resolve({ stdout: `${stdout}\n${stderr}`, stderr: `${stderr}` }));
-      if (code === null && exitSignal) {
-        // killed - timeout/abort handlers already rejected
-      }
+    child.on("close", (code) => {
+      finish(() => {
+        if (terminationError) {
+          reject(terminationError);
+          return;
+        }
+        resolve({ stdout: `${stdout}\n${stderr}`, stderr: `${stderr}`, exitCode: code });
+      });
     });
   });
 }
@@ -227,7 +268,9 @@ async function runCli({ args, timeoutMs, signal, progressFile, onProgress }: Run
 async function readEnvelope(resultFile: string, fallbackOutput: string): Promise<CliEnvelope> {
   try {
     const raw = await fs.readFile(resultFile, "utf8");
-    return JSON.parse(raw) as CliEnvelope;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isObject(parsed) || typeof parsed.ok !== "boolean") throw new Error("invalid engine envelope");
+    return parsed as CliEnvelope;
   } catch {
     const tail = fallbackOutput.trim().slice(-1500);
     return {
@@ -235,10 +278,29 @@ async function readEnvelope(resultFile: string, fallbackOutput: string): Promise
       error: {
         code: ErrorCode.EXTRACTOR_FAILURE,
         message: "The media engine stopped unexpectedly.",
-        detail: tail || "engine produced no result file",
+        detail: tail || "engine produced no valid result file",
+        retryable: true,
       },
     };
   }
+}
+
+function envelopeData(envelope: CliEnvelope, exitCode: number | null): Record<string, unknown> {
+  if (!envelope.ok) throw mapCliError(envelope.error ?? {});
+  if (exitCode !== 0) {
+    throw new AppError(ErrorCode.EXTRACTOR_FAILURE, {
+      message: "The media engine stopped unexpectedly.",
+      detail: `engine exited with code ${String(exitCode)} despite a success envelope`,
+      retryable: true,
+    });
+  }
+  if (!isObject(envelope.data)) {
+    throw new AppError(ErrorCode.EXTRACTOR_FAILURE, {
+      detail: "engine success envelope did not contain an object",
+      retryable: true,
+    });
+  }
+  return envelope.data;
 }
 
 export type ExtractedMedia = Record<string, unknown>;
@@ -254,10 +316,7 @@ export async function extractMedia(
     signal: options.signal,
   });
   const envelope = await readEnvelope(options.resultFile, `${output.stdout}\n${output.stderr}`);
-  if (!envelope.ok || !envelope.data) {
-    throw mapCliError(envelope.error ?? {});
-  }
-  return envelope.data as ExtractedMedia;
+  return envelopeData(envelope, output.exitCode) as ExtractedMedia;
 }
 
 export type DownloadResult = {
@@ -306,10 +365,14 @@ export async function downloadMedia(options: {
     onProgress: options.onProgress,
   });
   const envelope = await readEnvelope(options.resultFile, `${output.stdout}\n${output.stderr}`);
-  if (!envelope.ok || !envelope.data) {
-    throw mapCliError(envelope.error ?? {});
+  const data = envelopeData(envelope, output.exitCode);
+  if (typeof data.storedPath !== "string" || !data.storedPath.trim()) {
+    throw new AppError(ErrorCode.EXTRACTOR_FAILURE, {
+      detail: "engine result is missing storedPath",
+      retryable: true,
+    });
   }
-  return envelope.data as DownloadResult;
+  return data as unknown as DownloadResult;
 }
 
 export type EngineCapabilities = {
@@ -331,19 +394,20 @@ export type EngineCapabilities = {
 };
 
 let capabilityCache: { value: EngineCapabilities; expiresAt: number } | null = null;
+let capabilityRequest: Promise<EngineCapabilities | null> | null = null;
 
-/** Engine diagnostics (cached briefly). Never exposes server filesystem paths. */
-export async function engineCapabilities(): Promise<EngineCapabilities | null> {
-  if (capabilityCache && capabilityCache.expiresAt > Date.now()) return capabilityCache.value;
-  const tempFile = path.join(config.runtimeDir, `capabilities-${process.pid}.json`);
+async function loadCapabilities(): Promise<EngineCapabilities | null> {
+  // Unique names allow independent processes/tests to run without sharing or
+  // deleting each other's result files.
+  const tempFile = path.join(config.runtimeDir, `capabilities-${process.pid}-${randomUUID()}.json`);
   try {
     const output = await runCli({
       args: ["capabilities", "--result-file", tempFile],
       timeoutMs: 20_000,
     });
     const envelope = await readEnvelope(tempFile, output.stdout);
-    if (!envelope.ok || !envelope.data) return null;
-    const value = envelope.data as EngineCapabilities;
+    const data = envelopeData(envelope, output.exitCode);
+    const value = data as unknown as EngineCapabilities;
     capabilityCache = { value, expiresAt: Date.now() + 60_000 };
     return value;
   } catch {
@@ -351,4 +415,15 @@ export async function engineCapabilities(): Promise<EngineCapabilities | null> {
   } finally {
     await fs.rm(tempFile, { force: true });
   }
+}
+
+/** Engine diagnostics (cached and de-duplicated). Never exposes filesystem paths. */
+export async function engineCapabilities(): Promise<EngineCapabilities | null> {
+  if (capabilityCache && capabilityCache.expiresAt > Date.now()) return capabilityCache.value;
+  if (!capabilityRequest) {
+    capabilityRequest = loadCapabilities().finally(() => {
+      capabilityRequest = null;
+    });
+  }
+  return capabilityRequest;
 }

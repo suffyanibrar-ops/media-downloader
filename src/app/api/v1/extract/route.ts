@@ -1,9 +1,6 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
-import { db } from "@/db";
-import { mediaJobs } from "@/db/schema";
 import { config } from "@/server/config";
 import { AppError, ErrorCode, isErrorCode, toAppError } from "@/server/errors";
 import {
@@ -15,13 +12,7 @@ import {
   readJsonBody,
   sha256,
 } from "@/server/http";
-import {
-  ACTIVE_STATUSES,
-  assertRateLimits,
-  createJob,
-  generateJobToken,
-  toJobDto,
-} from "@/server/jobs";
+import { createJob, generateJobToken, toJobDto } from "@/server/jobs";
 import { getWorker } from "@/server/worker";
 import { validateMediaUrl } from "@/lib/url";
 
@@ -57,8 +48,6 @@ export async function POST(request: Request) {
     }
 
     const client = clientHash(request);
-    await assertRateLimits(client);
-
     const body = await readJsonBody(request);
     const rawUrl = typeof body.url === "string" ? body.url : "";
     if (!rawUrl.trim()) throw new AppError(ErrorCode.INVALID_URL, { detail: "missing url field" });
@@ -71,26 +60,6 @@ export async function POST(request: Request) {
       });
     }
     const { platform, normalizedUrl } = validated.value;
-
-    // Duplicate guard: one in-flight job per client + URL.
-    const existing = await db
-      .select({ id: mediaJobs.id })
-      .from(mediaJobs)
-      .where(
-        and(
-          eq(mediaJobs.clientHash, client),
-          eq(mediaJobs.normalizedUrl, normalizedUrl),
-          inArray(mediaJobs.status, ACTIVE_STATUSES),
-        ),
-      )
-      .orderBy(desc(mediaJobs.createdAt))
-      .limit(1);
-    if (existing.length > 0) {
-      throw new AppError(ErrorCode.RATE_LIMITED, {
-        message: "That link is already being processed. Wait for it to finish, then try again.",
-        detail: `duplicate active job ${existing[0].id}`,
-      });
-    }
 
     const jobToken = generateJobToken();
     const row = await createJob({

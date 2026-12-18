@@ -6,7 +6,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-STUB_DIR="$ROOT/scripts/e2e-stub"
+STUB_DIR="$ROOT/tests/fixtures/e2e-stub"
 WORK="${E2E_WORK_DIR:-/tmp/e2e-medialift}"
 PORT="${E2E_PORT:-3111}"
 BASE="http://127.0.0.1:$PORT"
@@ -35,13 +35,14 @@ expect_eq() { # expect_eq <description> <actual> <expected>
 }
 
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print(d$1)" 2>/dev/null; }
+header() { tr -d '\r' < "$1" | awk -F': ' -v key="$2" 'tolower($1) == tolower(key) { print $2; exit }'; }
 
 start_server() {
   ( cd "$ROOT" && exec env \
       SQLITE_DATABASE_PATH="$WORK/medialift.sqlite" \
       MEDIA_STORAGE_DIR="$WORK/jobs" \
       MEDIA_SERVICES_DIR="$STUB_DIR" \
-      MEDIA_PYDEPS_DIR="$ROOT/.runtime/pydeps" \
+      MEDIA_PYDEPS_DIR="$STUB_DIR" \
       MEDIA_EXTRA_HOSTS="example.com" \
       MEDIA_WORKER_POLL_MS="300" \
       CLIENT_HASH_SALT="e2e-test-salt" \
@@ -79,11 +80,18 @@ rm -rf "$WORK"
 mkdir -p "$WORK/jobs"
 : > "$WORK/server.log"
 
-# Preflight: make sure no previous run left a server on the port.
-pkill -f "next/dist/bin/next start" 2>/dev/null || true
-sleep 2
+# Build the exact code under test unless the caller deliberately reuses .next.
+if [ "${E2E_SKIP_BUILD:-0}" != "1" ]; then
+  (cd "$ROOT" && npm run build) || exit 1
+fi
 
-echo "-- 1. clean state: start production server (no PostgreSQL anywhere) --"
+# Never kill unrelated Next.js processes. Fail loudly if our selected port is busy.
+if curl -fsS --max-time 2 "$BASE/api/health/live" >/dev/null 2>&1; then
+  echo "Port $PORT already serves a MediaLift instance; set E2E_PORT to a free port." >&2
+  exit 1
+fi
+
+echo "-- 1. clean state: start production server (embedded SQLite only) --"
 start_server
 wait_for_health; check "server becomes healthy" $?
 
@@ -109,7 +117,47 @@ expect_eq "GET /api/health/live -> 200" "$liveness" "200"
 caps=$(curl -fsS "$BASE/api/capabilities" 2>/dev/null | json "['engineReady']" || echo missing)
 expect_eq "engine ready via stub" "$caps" "True"
 
-echo "-- 2. full job lifecycle: create -> extract -> download -> file --"
+cleanup_race_winners() { # cleanup_race_winners <file-prefix> <expected-winners> <label>
+  local prefix="$1" expected="$2" label="$3"
+  local winners=0 cleaned=0 code_file response_file race_id race_token cleanup_code
+  for code_file in "$WORK"/${prefix}-*.code; do
+    [ "$(cat "$code_file")" = "202" ] || continue
+    winners=$((winners + 1))
+    response_file="${code_file%.code}.json"
+    race_id=$(json "['job']['id']" < "$response_file" || echo "")
+    race_token=$(json "['jobToken']" < "$response_file" || echo "")
+    cleanup_code=$(curl -sS -o /dev/null -w "%{http_code}" -X DELETE \
+      "$BASE/api/v1/jobs/$race_id" -H "X-Job-Token: $race_token" || echo fail)
+    [ "$cleanup_code" = "200" ] && cleaned=$((cleaned + 1))
+  done
+  expect_eq "$label race winner count" "$winners" "$expected"
+  expect_eq "$label race winners cancelled before the next check" "$cleaned" "$expected"
+}
+
+echo "-- 2. concurrent admission: duplicate and active-job races --"
+for i in 1 2 3 4 5 6; do
+  (curl -sS -o "$WORK/duplicate-$i.json" -w "%{http_code}\n" \
+    -X POST "$BASE/api/v1/extract" -H "Content-Type: application/json" \
+    -d '{"url":"https://example.com/watch/concurrent-duplicate"}' \
+    > "$WORK/duplicate-$i.code") &
+done
+wait
+duplicate_codes=$(cat "$WORK"/duplicate-*.code | sort | tr '\n' ' ' | sed 's/ $//')
+expect_eq "six identical concurrent extracts yield one 202 and five 429s" "$duplicate_codes" "202 429 429 429 429 429"
+cleanup_race_winners duplicate 1 duplicate
+
+for i in 1 2 3 4 5; do
+  (curl -sS -o "$WORK/ceiling-$i.json" -w "%{http_code}\n" \
+    -X POST "$BASE/api/v1/extract" -H "Content-Type: application/json" \
+    -d "{\"url\":\"https://example.com/watch/concurrent-ceiling-$i\"}" \
+    > "$WORK/ceiling-$i.code") &
+done
+wait
+ceiling_codes=$(cat "$WORK"/ceiling-*.code | sort | tr '\n' ' ' | sed 's/ $//')
+expect_eq "five distinct concurrent extracts obey the three-active-job ceiling" "$ceiling_codes" "202 202 202 429 429"
+cleanup_race_winners ceiling 3 ceiling
+
+echo "-- 3. full job lifecycle: create -> extract -> download -> file --"
 create_code=$(curl -fsS -o "$WORK/create.json" -w "%{http_code}" -X POST "$BASE/api/v1/extract" \
   -H "Content-Type: application/json" \
   -d '{"url":"https://example.com/watch/stub-video-1"}' || echo fail)
@@ -148,12 +196,27 @@ expect_eq "job reaches 'completed' after download" "$completed_status" "complete
 file_size=$(json "['job']['file']['sizeBytes']" < "$WORK/job.json" || echo missing)
 expect_eq "completed file size reported" "$file_size" "69632"
 
-file_code=$(curl -fsS -o "$WORK/file.mp4" -w "%{http_code}" "$BASE/api/v1/jobs/$job_id/file?token=$job_token" || echo fail)
+file_code=$(curl -fsS -D "$WORK/file-headers.txt" -o "$WORK/file.mp4" -w "%{http_code}" "$BASE/api/v1/jobs/$job_id/file?token=$job_token" || echo fail)
 expect_eq "GET /file -> 200" "$file_code" "200"
+expect_eq "file responses are private and not cached" "$(header "$WORK/file-headers.txt" Cache-Control)" "no-store, private"
+expect_eq "file responses suppress referrers" "$(header "$WORK/file-headers.txt" Referrer-Policy)" "no-referrer"
 actual_bytes=$(wc -c < "$WORK/file.mp4" 2>/dev/null | tr -d ' ' || echo 0)
 expect_eq "downloaded file bytes" "$actual_bytes" "69632"
 
-echo "-- 3. cancel + authz paths --"
+range_code=$(curl -sS -D "$WORK/range-headers.txt" -o "$WORK/range.bin" -w "%{http_code}" -H "Range: bytes=0-99" "$BASE/api/v1/jobs/$job_id/file?token=$job_token" || echo fail)
+expect_eq "GET Range -> 206" "$range_code" "206"
+expect_eq "range response bytes" "$(wc -c < "$WORK/range.bin" 2>/dev/null | tr -d ' ')" "100"
+expect_eq "GET Range reports exact bounds" "$(header "$WORK/range-headers.txt" Content-Range)" "bytes 0-99/69632"
+head_range_code=$(curl -sS -I -o "$WORK/head.txt" -w "%{http_code}" -H "Range: bytes=0-99" "$BASE/api/v1/jobs/$job_id/file?token=$job_token" || echo fail)
+expect_eq "HEAD Range -> 206" "$head_range_code" "206"
+expect_eq "HEAD Range reports exact bounds" "$(header "$WORK/head.txt" Content-Range)" "bytes 0-99/69632"
+expect_eq "HEAD keeps the artifact cache policy" "$(header "$WORK/head.txt" Cache-Control)" "no-store, private"
+expect_eq "HEAD keeps the artifact referrer policy" "$(header "$WORK/head.txt" Referrer-Policy)" "no-referrer"
+invalid_range_code=$(curl -sS -D "$WORK/invalid-range-headers.txt" -o /dev/null -w "%{http_code}" -H "Range: bytes=999999-" "$BASE/api/v1/jobs/$job_id/file?token=$job_token" || echo fail)
+expect_eq "unsatisfiable Range -> 416" "$invalid_range_code" "416"
+expect_eq "416 reports the complete file size" "$(header "$WORK/invalid-range-headers.txt" Content-Range)" "bytes */69632"
+
+echo "-- 4. cancel + authz paths --"
 create2=$(curl -fsS -X POST "$BASE/api/v1/extract" -H "Content-Type: application/json" \
   -d '{"url":"https://example.com/watch/cancel-me"}' || echo "{}")
 job2=$(echo "$create2" | json "['job']['id']" || echo "")
@@ -164,7 +227,7 @@ expect_eq "DELETE job -> 200" "$del_code" "200"
 unauth=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/v1/jobs/$job_id" -H "X-Job-Token: wrong-token" || echo fail)
 expect_eq "wrong token rejected (403)" "$unauth" "403"
 
-echo "-- 4. restart: jobs must survive (persistence on persistent path) --"
+echo "-- 5. restart: jobs must survive (persistence on persistent path) --"
 stop_server
 start_server
 wait_for_health; check "server healthy after restart" $?
