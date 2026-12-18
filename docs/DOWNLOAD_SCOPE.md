@@ -117,22 +117,32 @@ Render is the most prepared path because `render.yaml` already defines the all-i
 persistent disk. Fly.io and generic Docker/VPS manifests are also present. The deployed origin must
 then pass the acceptance checks below before it is called production-ready.
 
-## Verification performed in this workspace
+## Verification performed
 
-- Production Next.js build: passed.
-- ESLint and strict TypeScript: passed.
+Local results at commit `2c152c0`:
+
+- Production Next.js build, ESLint and strict TypeScript: passed.
 - Vitest: **100 passed, 0 failed**.
-- Python pytest: **131 passed, 10 skipped, 0 failed**. The skips require unavailable real
-  FFmpeg/ffprobe integration facilities; CI is configured to install FFmpeg and run them.
+- Python pytest: **131 passed, 10 skipped, 0 failed**. Local FFmpeg/ffprobe integration facilities
+  were incomplete; the hosted Engine job installs both tools.
 - Production HTTP/SQLite lifecycle: **45 passed, 0 failed**, using the deterministic engine fixture.
   This includes parallel admission races, exact file bytes, GET/HEAD ranges, 416 metadata, artifact
   cache/referrer headers, authorization, cancellation and restart persistence.
 - Deployment self-check with real media disabled: **10/10 passed**.
 - Chromium: **not run locally** because the browser download was blocked by the sandbox TLS connection.
-  The CI workflow retains the real Playwright step.
-- Real external-platform extraction/download: **not verified here**. Fixture success is not evidence
-  that YouTube, Instagram, Pinterest, Facebook, LinkedIn or any additional platform works from a
-  production host.
+
+Hosted GitHub Actions result at commit `faee2eb`:
+
+- [Run 50393447534](https://github.com/suffyanibrar-ops/media-downloader/actions/runs/50393447534):
+  **all four jobs passed**—Web (clean install, lint, types, unit tests and build), Engine (pytest with
+  FFmpeg/ffprobe installed), E2E (production SQLite lifecycle, Chromium installation, deployment
+  self-check and Playwright), and Docker (image build and health/capabilities smoke test).
+- Job conclusions were verified through GitHub. A subsequent detailed-log download failed with a
+  network EOF, so this document does not quote unverified hosted pytest or Playwright test counts.
+
+Real external-platform extraction/download remains **unverified**. Fixture, FFmpeg, Chromium and Docker
+success are not evidence that YouTube, Instagram, Pinterest, Facebook, LinkedIn or any additional
+platform works from a production host.
 
 ## Go/no-go acceptance checklist
 
