@@ -7,7 +7,7 @@
  *   node scripts/verify-env.mjs --ci       # skips checks that require real infra
  *
  * Catches the mistakes that otherwise surface as confusing runtime errors after
- * deployment: missing DATABASE_URL, a malformed NEXT_PUBLIC_API_BASE_URL, an
+ * deployment: a mislocated SQLITE_DATABASE_PATH, a malformed NEXT_PUBLIC_API_BASE_URL, an
  * unusable CORS origin, the in-process worker disabled with no remote backend,
  * or a missing extraction runtime.
  */
@@ -69,14 +69,30 @@ const isHttpUrl = (value) => {
 };
 
 /* ---------------------------------------------------------------- database */
-const databaseUrl = env.DATABASE_URL ?? "";
-if (!databaseUrl) {
-  error(
-    "DATABASE_URL is not set. The job store requires PostgreSQL (postgresql://user:password@host:5432/db). " +
-      "Set it in .env for local development or in the hosting provider's environment settings.",
-  );
-} else if (!/^postgres(ql)?:\/\//.test(databaseUrl)) {
-  error("DATABASE_URL must start with postgresql:// (or postgres://).");
+// The job store is an embedded SQLite database: no external database service and
+// no connection URL. The only thing worth validating is where the file lives.
+const explicitDbPath = (env.SQLITE_DATABASE_PATH ?? "").trim();
+const storageDirForDb = (env.MEDIA_STORAGE_DIR ?? "").trim();
+const resolvedDbPath =
+  explicitDbPath ||
+  (storageDirForDb ? dirname(storageDirForDb) : join(root, ".runtime"));
+
+if (explicitDbPath && !/^\//.test(explicitDbPath)) {
+  warn(`SQLITE_DATABASE_PATH is relative ("${explicitDbPath}"); deployments should point at persistent storage, for example /var/lib/media/medialift.sqlite.`);
+}
+if (!ci && explicitDbPath) {
+  try {
+    accessSync(dirname(explicitDbPath), existsSync(dirname(explicitDbPath)) ? constants.W_OK : constants.F_OK);
+  } catch {
+    warn(`SQLITE_DATABASE_PATH parent directory does not exist yet: ${dirname(explicitDbPath)} (the app creates it at startup; make sure the volume is mounted).`);
+  }
+}
+note(`Embedded SQLite database path: ${explicitDbPath || (storageDirForDb ? join(dirname(storageDirForDb), "medialift.sqlite") : join(root, ".runtime", "medialift.sqlite"))}`);
+
+// Historical variable: with the embedded store it must no longer be required,
+// but flag a stale value so operators clean up their environment.
+if (env.DATABASE_URL) {
+  note("DATABASE_URL is set but the primary app no longer uses PostgreSQL. It is only read by the optional FastAPI/Celery topology.");
 }
 
 /* ------------------------------------------------------------- split deploy */
