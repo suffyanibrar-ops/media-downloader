@@ -15,6 +15,15 @@ tsconfig.tsbuildinfo
 # local media runtime (FFmpeg binaries, vendored Python deps, job storage)
 .runtime/
 
+# embedded SQLite database files (never commit databases)
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+
 # test + tooling artifacts
 test-results/
 playwright-report/
