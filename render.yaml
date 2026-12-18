@@ -6,13 +6,13 @@
 #        psql "$DATABASE_URL" -f drizzle/0000_init.sql
 #      (or run `npx drizzle-kit push --force` locally against the external URL).
 #
-# The free instance type sleeps after inactivity, which stops the worker and
-# drops temporary files; use a paid instance for real use.
+# Use a paid database and web instance for a production downloader: the worker must
+# remain alive and the media files need a persistent disk. The free web tier sleeps.
 databases:
   - name: medialift-db
     databaseName: medialift
     user: medialift
-    plan: free
+    plan: basic
 
 services:
   - type: web
