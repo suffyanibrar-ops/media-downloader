@@ -1,0 +1,937 @@
+"""Platform adapters over the maintained yt-dlp extraction engine.
+
+Design rules
+------------
+* yt-dlp is the only extraction engine; we never re-implement platform APIs.
+* Adapter-specific behaviour is isolated so one platform breaking cannot affect
+  another (each adapter maps its own failures to structured errors).
+* yt-dlp options come from a controlled allowlist built here. No user input
+  reaches option values except the validated URL and server-generated format
+  selectors.
+* Never: cookies, browser cookie extraction, credentials, plugins, external
+  downloaders, exec hooks, user-controlled output templates or paths.
+* A produced file is verified (streams + duration) before it can be reported as
+  a success. A truncated or stream-less result is an error, never a download.
+"""
+from __future__ import annotations
+
+import importlib.util
+import logging
+import re
+import secrets
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from .config import Settings
+from .errors import ErrorCode, MediaError, map_extractor_error
+from .ffmpeg import (
+    convert_audio_to_mp3,
+    describe,
+    duration_is_plausible,
+    free_space_bytes,
+    looks_like_error_document,
+    merge_streams,
+    probe_image,
+    remux_to_mp4,
+)
+from .formats import IMAGE_EXTS, build_formats, find_option
+from .normalize import normalize_media, safe_text
+from .opengraph import (
+    PageFetchError,
+    build_info as build_open_graph_info,
+    download_direct,
+    fetch_public_page,
+    looks_like_login_wall,
+)
+from .platforms import Platform, ValidatedUrl
+
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+log = logging.getLogger("media_core.extractors")
+
+# Guard for the merge fallback: Matroska accepts almost any codec combination
+# without re-encoding, so it is the safe container when MP4/WebM copy muxing
+# fails for an exotic stream pair.
+FALLBACK_CONTAINER = "mkv"
+
+
+class _CaptureLogger:
+    """Collects yt-dlp diagnostics for server logs instead of stderr."""
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+        self.errors: list[str] = []
+
+    def debug(self, msg: str) -> None:
+        self._push(msg)
+
+    def info(self, msg: str) -> None:
+        self._push(msg)
+
+    def warning(self, msg: str) -> None:
+        self._push(msg)
+
+    def error(self, msg: str) -> None:
+        self._push(msg)
+        self.errors.append(str(msg))
+
+    def _push(self, msg: str) -> None:
+        text = str(msg).strip()
+        if not text:
+            return
+        self.messages.append(text[:500])
+        del self.messages[:-40]
+
+
+def _ytdlp():
+    try:
+        from yt_dlp import YoutubeDL
+        from yt_dlp.utils import DownloadError, ExtractorError, UnsupportedError
+    except ImportError as exc:  # pragma: no cover - environment issue
+        raise MediaError(
+            ErrorCode.EXTRACTOR_UNAVAILABLE,
+            detail=f"yt-dlp is not importable: {exc}",
+        ) from exc
+    return YoutubeDL, (DownloadError, ExtractorError, UnsupportedError)
+
+
+def _impersonate_target(name: str | None):
+    """Return an ``ImpersonateTarget`` only when curl_cffi is installed.
+
+    This is a TLS/browser-fingerprint setting for *public* requests. It never
+    supplies credentials, cookies or a session, and it is skipped entirely when
+    the optional dependency is missing.
+
+    yt-dlp's Python API requires an ``ImpersonateTarget`` instance: passing the
+    CLI-style string (``"chrome"``) raises AssertionError inside YoutubeDL.
+    """
+    if not name:
+        return None
+    if importlib.util.find_spec("curl_cffi") is None:
+        return None
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+    except Exception:  # pragma: no cover - engine API change
+        return None
+    try:
+        target = ImpersonateTarget.from_str(name)
+    except ValueError:
+        return None
+    if not target.client:
+        return None
+    return target
+
+
+def ytdlp_base_options(settings: Settings, logger: _CaptureLogger, *, impersonate: str | None = None) -> dict[str, Any]:
+    """Allowlisted yt-dlp settings shared by extraction and downloading."""
+    options: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "color": "never",
+        "logger": logger,
+        "cachedir": False,
+        "socket_timeout": 20,
+        "retries": 2,
+        "extractor_retries": 1,
+        "fragment_retries": 3,
+        "consoletitle": False,
+        "restrictfilenames": True,
+        "windowsfilenames": False,
+        "trim_file_name": 60,
+        "nopart": False,
+        "overwrites": True,
+        "concurrent_fragment_downloads": 1,
+        "ignoreerrors": False,
+        "geo_bypass": False,
+        "allow_unplayable_formats": False,
+    }
+    if settings.has_js_runtime and settings.js_runtime:
+        options["js_runtimes"] = {settings.js_runtime: {"path": settings.js_runtime_path}}
+    if settings.ffmpeg:
+        options["ffmpeg_location"] = settings.ffmpeg
+    target = _impersonate_target(impersonate)
+    if target is not None:
+        # An ImpersonateTarget object, never the CLI string (see _impersonate_target).
+        options["impersonate"] = target
+    return options
+
+
+def _playlist_options(validated: ValidatedUrl, settings: Settings) -> dict[str, Any]:
+    """Playlist handling: single media stays single, lists stay bounded."""
+    if validated.platform is Platform.YOUTUBE and validated.kind in ("video", "short"):
+        return {"noplaylist": True}
+    if validated.platform is Platform.YOUTUBE and validated.kind == "playlist":
+        return {"noplaylist": False, "playlistend": settings.max_playlist_items, "extract_flat": True}
+    # Instagram carousels and multi-image Pins are represented as playlists by
+    # the extractor, so they must stay enabled but bounded.
+    return {"noplaylist": False, "playlistend": settings.max_playlist_items}
+
+
+def _format_by_id(entry: dict[str, Any], format_id: str) -> dict[str, Any] | None:
+    for fmt in entry.get("formats") or []:
+        if isinstance(fmt, dict) and str(fmt.get("format_id")) == str(format_id):
+            return fmt
+    return None
+
+
+def _expected_streams(option: dict[str, Any], entry: dict[str, Any]) -> tuple[bool, bool]:
+    """Which streams a correctly produced file must contain for this option."""
+    kind = option.get("kind")
+    expects_video = kind == "video"
+    expects_audio = (
+        kind == "audio" or bool(option.get("requiresTranscode")) or bool(option.get("requiresMerge"))
+    )
+    for token in re.findall(r"[A-Za-z0-9_-]+", str(option.get("selector") or "")):
+        fmt = _format_by_id(entry, token)
+        if fmt is None:
+            continue
+        acodec = str(fmt.get("acodec") or "")
+        if acodec and acodec != "none":
+            expects_audio = True
+    return expects_video, expects_audio
+
+
+def _require_disk_space(job_dir: Path, settings: Settings) -> None:
+    """Refuse to start a download that cannot fit in temporary storage."""
+    needed = min(settings.max_filesize_bytes, 2 * 1024**3)
+    try:
+        free = free_space_bytes(job_dir)
+    except OSError:  # pragma: no cover - platform specific
+        return
+    if free < needed:
+        raise MediaError(
+            ErrorCode.STORAGE_LIMIT,
+            detail=f"free space {free} bytes is below the required {needed} bytes",
+        )
+
+
+def _verify_output(
+    output_info: dict[str, Any],
+    *,
+    kind: str,
+    expects_video: bool,
+    expects_audio: bool,
+    expected_duration: float | None,
+) -> None:
+    """Never report a file as ready when it is truncated or missing streams."""
+    if output_info.get("verified") is False:
+        return  # ffprobe unavailable on this server; nothing to assert
+
+    if kind == "image":
+        if not output_info.get("width") or not output_info.get("height"):
+            raise MediaError(
+                ErrorCode.FFMPEG_FAILURE,
+                message="The downloaded image could not be decoded.",
+                detail=f"image probe returned no dimensions: {output_info}",
+            )
+        return
+
+    if expects_video and not output_info.get("hasVideo"):
+        raise MediaError(
+            ErrorCode.FFMPEG_FAILURE,
+            message="The requested format produced a file without a video stream.",
+            detail=f"expected video, probe={output_info}",
+        )
+    if expects_audio and not output_info.get("hasAudio"):
+        raise MediaError(
+            ErrorCode.FFMPEG_FAILURE,
+            message="The requested format produced a file without an audio stream.",
+            detail=f"expected audio, probe={output_info}",
+        )
+    if not duration_is_plausible(output_info.get("durationSeconds"), expected_duration):
+        raise MediaError(
+            ErrorCode.EXTRACTOR_FAILURE,
+            message="The downloaded file appears incomplete and was discarded.",
+            detail=(
+                f"duration mismatch: produced {output_info.get('durationSeconds')}s, "
+                f"source reports {expected_duration}s"
+            ),
+            retryable=True,
+        )
+
+
+@dataclass
+class DownloadOutcome:
+    stored_path: Path
+    display_name: str
+    mime_type: str
+    size_bytes: int
+    output_info: dict[str, Any]
+    container: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "storedPath": str(self.stored_path),
+            "fileName": self.display_name,
+            "mimeType": self.mime_type,
+            "sizeBytes": self.size_bytes,
+            "outputInfo": self.output_info,
+            "container": self.container,
+        }
+
+
+class ExtractorAdapter(Protocol):
+    platform: Platform
+
+    def extract(self, validated: ValidatedUrl, settings: Settings) -> dict[str, Any]: ...
+
+    def download(
+        self,
+        validated: ValidatedUrl,
+        option_id: str,
+        item_index: int | None,
+        job_dir: Path,
+        settings: Settings,
+        progress: ProgressCallback,
+    ) -> DownloadOutcome: ...
+
+
+class YtDlpAdapter:
+    """Generic adapter: yt-dlp extraction + downloading for one platform."""
+
+    platform: Platform = Platform.GENERIC
+    display_name = "Supported site"
+    #: Optional TLS-fingerprint impersonation target (only used when curl_cffi
+    #: is installed). Enabled per platform where the extractor needs it.
+    impersonate: str | None = None
+    #: When yt-dlp finds no downloadable media, fall back to the public page's
+    #: link-preview metadata (Open Graph / Twitter cards / JSON-LD). Used only
+    #: where the platform publishes media that way (Facebook photo posts,
+    #: LinkedIn image/article posts).
+    open_graph_fallback: bool = False
+    #: Platform-specific message when a sign-in wall is encountered.
+    login_wall_message: str | None = None
+
+    # --- extraction -------------------------------------------------------
+    def _probe_raw(self, validated: ValidatedUrl, settings: Settings, *, extra: dict[str, Any] | None) -> dict[str, Any]:
+        YoutubeDL, errors = _ytdlp()
+        logger = _CaptureLogger()
+        options = ytdlp_base_options(settings, logger, impersonate=self.impersonate)
+        options.update(_playlist_options(validated, settings))
+        options["skip_download"] = True
+        options["extract_flat"] = options.get("extract_flat", False)
+        if extra:
+            options.update(extra)
+        try:
+            with YoutubeDL(options) as ydl:
+                info = ydl.extract_info(validated.url, download=False)
+        except errors as exc:
+            raise self._map_error(str(exc), logger) from exc
+        except MediaError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - defensive: never leak raw errors
+            raise MediaError(
+                ErrorCode.EXTRACTOR_FAILURE,
+                detail=f"{type(exc).__name__}: {exc}\n{logger.messages[-1] if logger.messages else ''}",
+            ) from exc
+        if not isinstance(info, dict):
+            raise MediaError(ErrorCode.EXTRACTOR_FAILURE, detail="extractor returned no metadata")
+        return info
+
+    def probe_info(self, validated: ValidatedUrl, settings: Settings, *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Extract metadata. Impersonation is attempted once, then dropped.
+
+        The fallback only triggers on client-configuration failures (missing
+        impersonation target), never on extraction errors — a permanent platform
+        failure is never retried against a second strategy.
+        """
+        try:
+            return self._probe_raw(validated, settings, extra=extra)
+        except MediaError as exc:
+            detail = (exc.detail or "").lower()
+            impersonation_failure = (
+                "impersonate" in detail
+                or "curl_cffi" in detail
+                or "curl-cffi" in detail
+                or detail.startswith("assertionerror")
+            )
+            if self.impersonate and impersonation_failure:
+                log.warning("impersonation unavailable for %s; retrying as the default client", self.platform.value)
+                seen = self.impersonate
+                self.impersonate = None
+                try:
+                    return self._probe_raw(validated, settings, extra=extra)
+                finally:
+                    self.impersonate = seen
+            raise
+
+    def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
+        detail = "\n".join(logger.messages[-12:]) or raw
+        mapped = map_extractor_error(raw)
+        mapped.detail = f"{mapped.detail or raw}\n--- extractor log ---\n{detail}"
+        return mapped
+
+    def extract(self, validated: ValidatedUrl, settings: Settings) -> dict[str, Any]:
+        info = self._extract_info_with_fallback(validated, settings)
+        return normalize_media(info, self.platform, validated, settings)
+
+    def _extract_info_with_fallback(self, validated: ValidatedUrl, settings: Settings) -> dict[str, Any]:
+        """yt-dlp first; Open Graph metadata only when the engine found no media.
+
+        Shared by extraction and download, so a format chosen from Open Graph
+        metadata can be downloaded again later.
+        """
+        try:
+            return self.probe_info(validated, settings)
+        except MediaError as exc:
+            if not self.open_graph_fallback or not self._should_try_open_graph(exc):
+                raise
+            return self._open_graph_info(validated, settings, exc)
+
+    #: Engine errors that mean "yt-dlp has no extractor for this media shape",
+    #: as opposed to a transient failure or a definitive platform refusal.
+    _OPEN_GRAPH_FALLBACK_CODES = (
+        ErrorCode.UNSUPPORTED_CONTENT,
+        ErrorCode.CONTENT_UNAVAILABLE,
+        ErrorCode.EXTRACTOR_FAILURE,
+    )
+
+    def _should_try_open_graph(self, error: MediaError) -> bool:
+        if error.code not in self._OPEN_GRAPH_FALLBACK_CODES:
+            return False
+        detail = (error.detail or "").lower()
+        # Rate limits, timeouts and auth problems are definitive: do not fetch the
+        # page again for those.
+        return not any(
+            token in detail
+            for token in ("429", "too many requests", "timed out", "timeout", "rate-limit")
+        )
+
+    def _open_graph_info(
+        self, validated: ValidatedUrl, settings: Settings, original_error: MediaError
+    ) -> dict[str, Any]:
+        """Fallback for public pages that publish media only in link-preview metadata."""
+        try:
+            final_url, html = fetch_public_page(validated.url, timeout=20.0)
+        except PageFetchError as fetch_error:
+            if fetch_error.status in (401, 403) or (fetch_error.status or 0) >= 400:
+                raise MediaError(
+                    ErrorCode.LOGIN_REQUIRED,
+                    message=self.login_wall_message
+                    or "This content is not available to a signed-out request.",
+                    detail=f"public page fetch failed ({fetch_error}); engine said: {original_error.code}",
+                ) from fetch_error
+            raise original_error
+
+        if looks_like_login_wall(html, final_url, self.platform.value):
+            raise MediaError(
+                ErrorCode.LOGIN_REQUIRED,
+                message=self.login_wall_message
+                or "This content requires a signed-in session, which we never collect or reuse.",
+                detail="public page returned a sign-in wall",
+            )
+
+        info = build_open_graph_info(
+            html, final_url, platform=self.platform.value, source_url=validated.url
+        )
+        if not info.get("formats"):
+            raise original_error
+        return info
+
+    # --- downloading ------------------------------------------------------
+    def download(
+        self,
+        validated: ValidatedUrl,
+        option_id: str,
+        item_index: int | None,
+        job_dir: Path,
+        settings: Settings,
+        progress: ProgressCallback,
+    ) -> DownloadOutcome:
+        if not job_dir.is_dir():
+            raise MediaError(ErrorCode.INTERNAL_ERROR, detail="job directory missing")
+        progress({"stage": "extracting", "indeterminate": True, "detail": "Refreshing media URLs"})
+        _require_disk_space(job_dir, settings)
+        info = self._extract_info_with_fallback(validated, settings)
+
+        entry = info
+        if item_index is not None:
+            entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+            if item_index < 0 or item_index >= len(entries):
+                raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail=f"gallery item {item_index} not present")
+            entry = entries[item_index]
+
+        options = build_formats(entry, settings, item_index=item_index)
+        option = find_option(options, option_id)
+        if option is None:
+            raise MediaError(
+                ErrorCode.FORMAT_UNAVAILABLE,
+                message="That format is no longer offered for this media. Re-check the available formats.",
+                detail=f"option {option_id} not in regenerated options: {[o['id'] for o in options]}",
+            )
+
+        if str(entry.get("_source") or "") == "opengraph":
+            return self._execute_direct_download(option, entry, job_dir, settings, progress)
+        return self._execute_download(validated, option, entry, item_index, job_dir, settings, progress)
+
+    def _resolve_direct_format(self, entry: dict[str, Any], option: dict[str, Any]) -> dict[str, Any]:
+        """Pick the concrete media URL behind an Open Graph sourced format option."""
+        formats = [fmt for fmt in (entry.get("formats") or []) if isinstance(fmt, dict) and fmt.get("url")]
+        if not formats:
+            raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="open graph entry has no media urls")
+        by_id = {str(fmt.get("format_id")): fmt for fmt in formats}
+        selector = str(option.get("selector") or "")
+        if selector in by_id:
+            return by_id[selector]
+        is_image = option.get("kind") == "image"
+        pool = [fmt for fmt in formats if (str(fmt.get("ext") or "").lower() in IMAGE_EXTS) == is_image] or formats
+
+        def score(fmt: dict[str, Any]) -> tuple[int, int, int]:
+            return (
+                int(fmt.get("height") or 0),
+                int(fmt.get("width") or 0),
+                int(fmt.get("filesize") or 0),
+            )
+
+        return sorted(pool, key=score, reverse=True)[0]
+
+    def _execute_direct_download(
+        self,
+        option: dict[str, Any],
+        entry: dict[str, Any],
+        job_dir: Path,
+        settings: Settings,
+        progress: ProgressCallback,
+    ) -> DownloadOutcome:
+        """Download a single media URL taken from public page metadata."""
+        fmt = self._resolve_direct_format(entry, option)
+        kind = option.get("kind") or "image"
+        ext = str(fmt.get("ext") or ("jpg" if kind == "image" else "mp4")).lower()
+        src_dir = job_dir / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_hex(4)
+        _require_disk_space(job_dir, settings)
+
+        progress({"stage": "downloading", "indeterminate": True, "detail": "Media file"})
+        produced = download_direct(
+            str(fmt["url"]),
+            src_dir,
+            stem=f"og-{token}",
+            expected_ext=ext,
+            settings=settings,
+            progress=progress,
+        )
+        final_path = job_dir / f"media-{token}.{ext}"
+        produced.replace(final_path)
+
+        progress({"stage": "processing", "indeterminate": True, "detail": "Verifying the output file"})
+        if kind == "image":
+            output_info = probe_image(final_path, settings) if settings.has_ffmpeg else _image_fallback(final_path)
+        elif settings.has_ffmpeg:
+            output_info = describe(final_path, settings)
+        else:
+            output_info = _basic_file_info(final_path)
+
+        expects_video, expects_audio = _expected_streams(option, entry)
+        _verify_output(
+            output_info,
+            kind="video" if kind != "image" else "image",
+            expects_video=expects_video if kind != "image" else False,
+            expects_audio=expects_audio if kind != "image" else False,
+            expected_duration=entry.get("duration"),
+        )
+
+        size_bytes = final_path.stat().st_size
+        if size_bytes > settings.max_filesize_bytes:
+            final_path.unlink(missing_ok=True)
+            raise MediaError(ErrorCode.FILE_TOO_LARGE, detail=f"file size {size_bytes} exceeds limit")
+        progress({"stage": "completed", "percent": 100.0, "indeterminate": False, "detail": "File ready"})
+        return DownloadOutcome(
+            stored_path=final_path,
+            display_name=self._display_name(option, entry, ext),
+            mime_type=_mime_for(ext, kind),
+            size_bytes=size_bytes,
+            output_info=output_info,
+            container=ext,
+        )
+
+    def _execute_download(
+        self,
+        validated: ValidatedUrl,
+        option: dict[str, Any],
+        entry: dict[str, Any],
+        item_index: int | None,
+        job_dir: Path,
+        settings: Settings,
+        progress: ProgressCallback,
+    ) -> DownloadOutcome:
+        selector: str = option["selector"]
+        requires_merge = bool(option.get("requiresMerge"))
+        container = option.get("container") or "mp4"
+        kind = option.get("kind") or "video"
+        src_dir = job_dir / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_hex(4)
+        duration = entry.get("duration") or None
+        expects_video, expects_audio = _expected_streams(option, entry)
+        container_note: str | None = None
+
+        pair = None
+        if requires_merge and "+" in selector and "[" not in selector and "/" not in selector:
+            video_id, _, audio_id = selector.partition("+")
+            if video_id and audio_id:
+                pair = (video_id.strip(), audio_id.strip())
+
+        if pair is not None:
+            video_id, audio_id = pair
+            video_path = self._fetch(validated, settings, fmt=video_id, dest=src_dir / f"v-{token}.%(ext)s", item_index=item_index, progress=progress, label="video stream", weight=(0.0, 0.85))
+            audio_path = self._fetch(validated, settings, fmt=audio_id, dest=src_dir / f"a-{token}.%(ext)s", item_index=item_index, progress=progress, label="audio stream", weight=(0.85, 0.97))
+            progress({"stage": "processing", "indeterminate": True, "detail": "Merging video and audio streams with FFmpeg"})
+            final_path = job_dir / f"media-{token}.{container}"
+            try:
+                merge_streams(video_path, audio_path, final_path, container, settings)
+            except MediaError as primary:
+                if container == FALLBACK_CONTAINER:
+                    raise
+                # Codec/container incompatibility: remux (still stream copy, no
+                # re-encode) into Matroska, which accepts the same streams.
+                log.warning("merge into %s failed (%s); retrying as %s", container, primary.detail, FALLBACK_CONTAINER)
+                fallback_path = job_dir / f"media-{token}.{FALLBACK_CONTAINER}"
+                try:
+                    merge_streams(video_path, audio_path, fallback_path, FALLBACK_CONTAINER, settings)
+                except MediaError:
+                    raise primary
+                final_path = fallback_path
+                container = FALLBACK_CONTAINER
+                container_note = (
+                    f"Streams were muxed into Matroska because {option.get('container', 'mp4').upper()} "
+                    "cannot hold this codec pair without re-encoding."
+                )
+                progress({"stage": "processing", "indeterminate": True, "detail": container_note})
+            for leftover in (video_path, audio_path):
+                leftover.unlink(missing_ok=True)
+        else:
+            produced = self._fetch(
+                validated,
+                settings,
+                fmt=selector,
+                dest=src_dir / f"raw-{token}.%(ext)s",
+                item_index=item_index,
+                progress=progress,
+                label="media",
+                weight=(0.0, 0.97),
+                merge_container=container if requires_merge else None,
+            )
+            if option.get("requiresTranscode") and option.get("convertTo") == "mp3":
+                progress({"stage": "processing", "indeterminate": True, "detail": "Converting audio to MP3 with FFmpeg"})
+                final_path = job_dir / f"media-{token}.mp3"
+                convert_audio_to_mp3(produced, final_path, settings)
+                produced.unlink(missing_ok=True)
+            else:
+                actual_ext = produced.suffix.lstrip(".").lower() or container
+                final_path = job_dir / f"media-{token}.{actual_ext}"
+                produced.replace(final_path)
+
+        # Validate (and opportunistically remux to MP4 when requested but not delivered).
+        # First: make sure the payload is media at all. A signed CDN URL that has
+        # expired returns an HTML/JSON error page with HTTP 200, which would
+        # otherwise be probed (and could be mistaken for an image).
+        if looks_like_error_document(final_path):
+            final_path.unlink(missing_ok=True)
+            raise MediaError(
+                ErrorCode.EXTRACTOR_FAILURE,
+                message="The platform returned a web page instead of media.",
+                detail="downloaded payload starts with an HTML/JSON document prefix",
+                retryable=True,
+            )
+
+        progress({"stage": "processing", "indeterminate": True, "detail": "Verifying the output file"})
+        if kind == "image":
+            output_info = probe_image(final_path, settings) if settings.has_ffmpeg else _image_fallback(final_path)
+        else:
+            if settings.has_ffmpeg:
+                output_info = describe(final_path, settings)
+                if container == "mp4" and final_path.suffix.lower() != ".mp4" and not option.get("requiresTranscode") and not container_note:
+                    remux_target = final_path.with_suffix(".mp4")
+                    try:
+                        remux_to_mp4(final_path, remux_target, settings)
+                        final_path.unlink(missing_ok=True)
+                        final_path = remux_target
+                        output_info = describe(final_path, settings)
+                    except MediaError:
+                        log.warning("remux to mp4 failed for %s; keeping original container", final_path.name)
+            else:
+                output_info = _basic_file_info(final_path)
+
+        if container_note and isinstance(output_info, dict):
+            output_info = {**output_info, "note": container_note}
+
+        _verify_output(
+            output_info,
+            kind=kind,
+            expects_video=expects_video,
+            expects_audio=expects_audio,
+            expected_duration=duration,
+        )
+
+        size_bytes = final_path.stat().st_size
+        if size_bytes > settings.max_filesize_bytes:
+            final_path.unlink(missing_ok=True)
+            raise MediaError(
+                ErrorCode.FILE_TOO_LARGE,
+                detail=f"file size {size_bytes} exceeds limit {settings.max_filesize_bytes}",
+            )
+        ext = final_path.suffix.lstrip(".").lower()
+        mime = _mime_for(ext, kind)
+        display = self._display_name(option, entry, ext)
+        progress({"stage": "completed", "percent": 100.0, "indeterminate": False, "detail": "File ready"})
+        return DownloadOutcome(
+            stored_path=final_path,
+            display_name=display,
+            mime_type=mime,
+            size_bytes=size_bytes,
+            output_info=output_info,
+            container=ext,
+        )
+
+    def _display_name(self, option: dict[str, Any], entry: dict[str, Any], ext: str) -> str:
+        """User-visible filename: derived from the title, never used as a path."""
+        title = safe_text(entry.get("title") or "", 120) or "media"
+        slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in title)
+        slug = "_".join(part for part in slug.split("_") if part)[:60].strip("_") or "media"
+        suffix = ""
+        if option.get("height"):
+            suffix = f"_{option['height']}p"
+        elif option.get("kind") == "audio":
+            suffix = "_audio"
+        return f"{slug}{suffix}.{ext}"
+
+    def _fetch(
+        self,
+        validated: ValidatedUrl,
+        settings: Settings,
+        *,
+        fmt: str,
+        dest: Path,
+        item_index: int | None,
+        progress: ProgressCallback,
+        label: str,
+        weight: tuple[float, float],
+        merge_container: str | None = None,
+    ) -> Path:
+        """Run one real yt-dlp download into `dest`, reporting real progress."""
+        YoutubeDL, errors = _ytdlp()
+        logger = _CaptureLogger()
+        options = ytdlp_base_options(settings, logger, impersonate=self.impersonate)
+        options.update(_playlist_options(validated, settings))
+        options.update(
+            {
+                "skip_download": False,
+                "format": fmt,
+                "outtmpl": {"default": str(dest)},
+                "max_filesize": settings.max_filesize_bytes,
+                "noplaylist": item_index is None and options.get("noplaylist", False),
+            }
+        )
+        if item_index is not None:
+            options["playlist_items"] = str(item_index + 1)
+            options["noplaylist"] = False
+        if merge_container:
+            options["merge_output_format"] = merge_container
+
+        low, high = weight
+        span = max(high - low, 0.01)
+
+        def hook(status: dict[str, Any]) -> None:
+            if status.get("status") != "downloading":
+                return
+            downloaded = status.get("downloaded_bytes") or 0
+            total = status.get("total_bytes") or status.get("total_bytes_estimate")
+            percent = None
+            if total:
+                percent = round((downloaded / total) * 100, 1)
+            overall = round((low + (percent / 100.0) * span) * 100, 1) if percent is not None else None
+            progress(
+                {
+                    "stage": "downloading",
+                    "percent": overall,
+                    "downloadedBytes": downloaded,
+                    "totalBytes": total,
+                    "indeterminate": overall is None,
+                    "detail": label.capitalize(),
+                }
+            )
+
+        options["progress_hooks"] = [hook]
+        started = time.time()
+        try:
+            with YoutubeDL(options) as ydl:
+                ydl.download([validated.url])
+        except errors as exc:
+            raise self._map_error(str(exc), logger) from exc
+        except MediaError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise MediaError(ErrorCode.EXTRACTOR_FAILURE, detail=f"{type(exc).__name__}: {exc}") from exc
+        log.info("download finished in %.1fs (fmt=%s)", time.time() - started, fmt)
+
+        produced = _pick_produced_file(dest)
+        if produced is None:
+            raise MediaError(
+                ErrorCode.EXTRACTOR_FAILURE,
+                message="The download finished but no file was produced.",
+                detail="\n".join(logger.messages[-8:]) or "no output file",
+            )
+        return produced
+
+
+class YouTubeAdapter(YtDlpAdapter):
+    platform = Platform.YOUTUBE
+    display_name = "YouTube"
+
+
+class InstagramAdapter(YtDlpAdapter):
+    platform = Platform.INSTAGRAM
+    display_name = "Instagram"
+    # Public posts/reels: browser-fingerprint parity for signed-out requests.
+    impersonate = "chrome"
+
+    def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
+        mapped = super()._map_error(raw, logger)
+        lowered = raw.lower()
+        if any(token in lowered for token in ("empty media response", "no media found", "unable to extract", "shareddata")):
+            return MediaError(
+                ErrorCode.UNSUPPORTED_CONTENT,
+                message="Instagram did not return accessible media for this link. It may be private, deleted, or require a signed-in session.",
+                detail=mapped.detail,
+            )
+        return mapped
+
+
+class PinterestAdapter(YtDlpAdapter):
+    platform = Platform.PINTEREST
+    display_name = "Pinterest"
+
+    def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
+        mapped = super()._map_error(raw, logger)
+        lowered = raw.lower()
+        if "no video could be found" in lowered or "no formats" in lowered:
+            return MediaError(
+                ErrorCode.UNSUPPORTED_CONTENT,
+                message="This Pin only links to an external page and does not host a downloadable image or video.",
+                detail=mapped.detail,
+            )
+        return mapped
+
+
+class FacebookAdapter(YtDlpAdapter):
+    """Facebook videos, Reels and public posts.
+
+    Videos and Reels are read by yt-dlp's maintained Facebook extractors. Photo
+    and text posts are not yt-dlp's domain, so when the engine reports no media
+    the public page's link-preview metadata is tried (the same metadata
+    Facebook publishes for link sharing). Sign-in walls are reported honestly.
+    """
+
+    platform = Platform.FACEBOOK
+    display_name = "Facebook"
+    open_graph_fallback = True
+    login_wall_message = (
+        "Facebook did not serve this post to a signed-out request. Only public videos, Reels "
+        "and posts are accessible — we never use accounts or cookies."
+    )
+
+    def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
+        mapped = super()._map_error(raw, logger)
+        lowered = raw.lower()
+        if "no video found" in lowered or "no video could be found" in lowered:
+            return MediaError(
+                ErrorCode.UNSUPPORTED_CONTENT,
+                message="No downloadable video was found in that Facebook link. Photo posts are supported when Facebook serves them publicly.",
+                detail=mapped.detail,
+            )
+        if "cannot parse data" in lowered:
+            return MediaError(
+                ErrorCode.EXTRACTOR_FAILURE,
+                message="Facebook changed its page structure and the extractor could not read it.",
+                detail=mapped.detail,
+                retryable=True,
+            )
+        return mapped
+
+
+class LinkedInAdapter(YtDlpAdapter):
+    """Public LinkedIn posts (native video) with link-preview metadata fallback."""
+
+    platform = Platform.LINKEDIN
+    display_name = "LinkedIn"
+    open_graph_fallback = True
+    login_wall_message = (
+        "LinkedIn shows this post only to signed-in visitors. Only public posts can be processed, "
+        "and we never collect accounts or session cookies."
+    )
+
+    def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
+        mapped = super()._map_error(raw, logger)
+        lowered = raw.lower()
+        if "unable to extract video" in lowered or "no video formats found" in lowered:
+            return MediaError(
+                ErrorCode.UNSUPPORTED_CONTENT,
+                message="No native video was found in that LinkedIn post. Public image and article posts are checked separately.",
+                detail=mapped.detail,
+            )
+        return mapped
+
+
+class GenericAdapter(YtDlpAdapter):
+    """Adapter for additional hosts explicitly enabled via MEDIA_EXTRA_HOSTS."""
+
+    platform = Platform.GENERIC
+    display_name = "Supported site"
+
+
+_ADAPTERS: dict[Platform, ExtractorAdapter] = {
+    Platform.YOUTUBE: YouTubeAdapter(),
+    Platform.INSTAGRAM: InstagramAdapter(),
+    Platform.PINTEREST: PinterestAdapter(),
+    Platform.FACEBOOK: FacebookAdapter(),
+    Platform.LINKEDIN: LinkedInAdapter(),
+    Platform.GENERIC: GenericAdapter(),
+}
+
+
+def get_adapter(platform: Platform) -> ExtractorAdapter:
+    adapter = _ADAPTERS.get(platform)
+    if adapter is None:
+        raise MediaError(ErrorCode.UNSUPPORTED_PLATFORM, detail=f"no adapter registered for {platform}")
+    return adapter
+
+
+def supported_platforms() -> list[str]:
+    return [platform.value for platform in _ADAPTERS]
+
+
+def _pick_produced_file(dest: Path) -> Path | None:
+    """yt-dlp writes `<stem>.<ext>` next to `dest`; pick the largest candidate."""
+    stem = dest.name.split("%(")[0]
+    candidates = [
+        path
+        for path in dest.parent.glob(f"{stem}*")
+        if path.is_file() and not path.name.endswith((".part", ".ytdl", ".temp"))
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_size)
+
+
+def _mime_for(ext: str, kind: str) -> str:
+    from .formats import MIME_BY_EXT
+
+    if ext in MIME_BY_EXT:
+        return MIME_BY_EXT[ext]
+    if ext == "webm":
+        return "audio/webm" if kind == "audio" else "video/webm"
+    if ext == "mkv":
+        return "video/x-matroska"
+    return "application/octet-stream"
+
+
+def _basic_file_info(path: Path) -> dict[str, Any]:
+    return {"sizeBytes": path.stat().st_size, "verified": False}
+
+
+def _image_fallback(path: Path) -> dict[str, Any]:
+    return {"sizeBytes": path.stat().st_size, "verified": False}

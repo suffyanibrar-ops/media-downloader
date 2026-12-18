@@ -1,0 +1,31 @@
+# Everything the image does not need. The build stage copies the repository and
+# runs `npm run build`, which restores the font binaries from their .b64 backups.
+node_modules
+.next
+.runtime
+.git
+.github
+.gitignore
+.env
+.env.local
+.env.*
+test-results
+playwright-report
+blob-report
+coverage
+.pytest_cache
+__pycache__
+*.pyc
+*.log
+*.zip
+docs
+tests
+vitest.config.ts
+playwright.config.ts
+.github
+Dockerfile
+.dockerignore
+fly.toml
+render.yaml
+cloudbuild.yaml
+docker-compose.yml

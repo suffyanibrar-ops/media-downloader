@@ -1,0 +1,503 @@
+"""Public-page Open Graph fallback extractor.
+
+Some platforms do not publish a maintained yt-dlp extractor for *image* posts
+(Facebook photo posts, LinkedIn image/article posts). yt-dlp is still used first
+for every URL; this module is only consulted when yt-dlp reports that it found no
+downloadable media.
+
+What it does — and does not do:
+
+* Fetches the public page HTML as a signed-out visitor would: no cookies, no
+  credentials, no login, no attempts to defeat an access wall.
+* Re-validates the URL and every redirect with the same SSRF guard used for
+  user input (scheme, host, DNS → public address only).
+* Reads standard metadata the page publishes for link previews: Open Graph
+  (`og:image`, `og:video`, `og:title`, `og:description`), Twitter cards,
+  `<link rel="image_src">` and schema.org JSON-LD images.
+* Detects sign-in walls and reports them honestly (`LOGIN_REQUIRED`) instead of
+  pretending the content is downloadable.
+
+Media URLs found this way are downloaded directly with a bounded, streaming
+fetch (size cap, timeout, redirect re-validation, HTML/JSON payload rejection).
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import re
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urljoin, urlsplit
+
+from .config import Settings
+from .errors import ErrorCode, MediaError
+from .ffmpeg import looks_like_error_document
+from .urlguard import check_url
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+MAX_REDIRECTS = 5
+MAX_PAGE_BYTES = 3_000_000
+MAX_MEDIA_BYTES_CAP = 512 * 1024 * 1024  # absolute ceiling for direct downloads
+CHUNK = 256 * 1024
+
+IMAGE_EXTS = ("jpg", "jpeg", "png", "webp", "avif", "gif")
+VIDEO_EXTS = ("mp4", "webm", "mov", "m4v")
+
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+
+class PageFetchError(Exception):
+    """A public page could not be fetched (status, network, size)."""
+
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class PageMetadata:
+    title: str | None = None
+    description: str | None = None
+    site_name: str | None = None
+    canonical: str | None = None
+    images: list[dict[str, Any]] = field(default_factory=list)
+    videos: list[dict[str, Any]] = field(default_factory=list)
+    page_title: str | None = None
+
+    @property
+    def usable(self) -> bool:
+        return bool(self.images or self.videos)
+
+
+# --------------------------------------------------------------------------- fetch
+
+
+def _open(url: str, timeout: float) -> tuple[http.client.HTTPConnection, int, Any]:
+    parts = urlsplit(url)
+    connection_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    connection = connection_cls(parts.hostname or "", parts.port, timeout=timeout)
+    target = parts.path or "/"
+    if parts.query:
+        target = f"{target}?{parts.query}"
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "identity",
+    }
+    connection.request("GET", target, headers=headers)
+    response = connection.getresponse()
+    return connection, response.status, response
+
+
+def fetch_public_page(url: str, *, timeout: float = 20.0, max_bytes: int = MAX_PAGE_BYTES) -> tuple[str, str]:
+    """Fetch a public HTML page. Returns (final_url, html_text).
+
+    Every hop is re-validated; the response is size-capped and decoded with the
+    declared charset (defaulting to UTF-8 with replacement).
+    """
+    current = check_url(url).url
+    for _ in range(MAX_REDIRECTS + 1):
+        try:
+            connection, status, response = _open(current, timeout)
+        except OSError as exc:
+            raise PageFetchError(f"network error: {exc}") from exc
+        try:
+            location = response.getheader("location")
+            if status in (301, 302, 303, 307, 308) and location:
+                current = check_url(urljoin(current, location)).url
+                continue
+            if status >= 400:
+                raise PageFetchError(f"HTTP {status}", status=status)
+            charset = "utf-8"
+            content_type = response.getheader("content-type") or ""
+            match = re.search(r"charset=([\w-]+)", content_type, re.I)
+            if match:
+                charset = match.group(1)
+            raw = response.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raw = raw[:max_bytes]
+            try:
+                html = raw.decode(charset, "replace")
+            except LookupError:
+                html = raw.decode("utf-8", "replace")
+            return current, html
+        finally:
+            connection.close()
+    raise PageFetchError("too many redirects")
+
+
+# --------------------------------------------------------------------------- parse
+
+
+class _MetadataParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.meta: list[tuple[str, str, str]] = []  # (kind, key, content)
+        self.title = ""
+        self._in_title = False
+        self.json_ld: list[str] = []
+        self._in_ld = False
+        self._ld_buffer: list[str] = []
+        self.links: list[tuple[str, str]] = []  # (rel, href)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {key.lower(): (value or "") for key, value in attrs}
+        if tag == "meta":
+            key = values.get("property") or values.get("name") or values.get("itemprop") or ""
+            content = values.get("content") or ""
+            if key and content:
+                self.meta.append((tag, key.lower(), content))
+        elif tag == "title":
+            self._in_title = True
+        elif tag == "link":
+            rel = (values.get("rel") or "").lower()
+            href = values.get("href") or ""
+            if rel and href:
+                self.links.append((rel, href))
+        elif tag == "script":
+            if (values.get("type") or "").lower() == "application/ld+json":
+                self._in_ld = True
+                self._ld_buffer = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "title":
+            self._in_title = False
+        elif tag == "script" and self._in_ld:
+            self._in_ld = False
+            self.json_ld.append("".join(self._ld_buffer))
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title += data
+        if self._in_ld:
+            self._ld_buffer.append(data)
+
+
+def _absolute(url: str | None, base: str) -> str | None:
+    if not url:
+        return None
+    candidate = url.strip()
+    if not candidate or candidate.startswith(("data:", "javascript:", "blob:")):
+        return None
+    absolute = urljoin(base, candidate)
+    try:
+        parts = urlsplit(absolute)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    return absolute
+
+
+def _guess_ext(url: str, default: str) -> str:
+    path = urlsplit(url).path.lower()
+    for ext in IMAGE_EXTS + VIDEO_EXTS:
+        if path.endswith(f".{ext}"):
+            return "jpg" if ext == "jpeg" else ext
+    return default
+
+
+def _dedupe(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    result = []
+    for item in items:
+        url = item.get("url")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        result.append(item)
+    return result
+
+
+def parse_page_metadata(html: str, base_url: str) -> PageMetadata:
+    """Extract link-preview metadata a public page publishes."""
+    parser = _MetadataParser()
+    try:
+        parser.feed(html)
+    except Exception:  # noqa: BLE001 - malformed HTML must not crash extraction
+        pass
+    meta = parser.meta
+
+    def first(*keys: str) -> str | None:
+        for _, key, content in meta:
+            if key in keys and content.strip():
+                return content.strip()
+        return None
+
+    def all_of(*keys: str) -> list[str]:
+        return [content.strip() for _, key, content in meta if key in keys and content.strip()]
+
+    width = first("og:image:width", "twitter:image:width")
+    height = first("og:image:height", "twitter:image:height")
+
+    images: list[dict[str, Any]] = []
+    for url in all_of("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src", "image"):
+        absolute = _absolute(url, base_url)
+        if absolute:
+            images.append(
+                {
+                    "url": absolute,
+                    "ext": _guess_ext(absolute, "jpg"),
+                    "width": _int(width),
+                    "height": _int(height),
+                }
+            )
+    for rel, href in parser.links:
+        if rel in ("image_src", "apple-touch-icon", "icon"):
+            absolute = _absolute(href, base_url)
+            if absolute and rel == "image_src":
+                images.append({"url": absolute, "ext": _guess_ext(absolute, "jpg"), "width": None, "height": None})
+
+    videos: list[dict[str, Any]] = []
+    for key in ("og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"):
+        for url in all_of(key):
+            absolute = _absolute(url, base_url)
+            if absolute:
+                videos.append(
+                    {
+                        "url": absolute,
+                        "ext": _guess_ext(absolute, "mp4"),
+                        "width": _int(first("og:video:width")),
+                        "height": _int(first("og:video:height")),
+                    }
+                )
+
+    # schema.org VideoObject / ImageObject blocks carry direct content URLs.
+    for block in parser.json_ld:
+        for node in _json_ld_nodes(block):
+            content_url = node.get("contentUrl") or node.get("thumbnailUrl")
+            absolute = _absolute(content_url if isinstance(content_url, str) else None, base_url)
+            if not absolute:
+                continue
+            is_video = str(node.get("@type", "")).lower() in ("videoobject", "video")
+            target = videos if is_video else images
+            target.append(
+                {
+                    "url": absolute,
+                    "ext": _guess_ext(absolute, "mp4" if is_video else "jpg"),
+                    "width": _int(node.get("width")),
+                    "height": _int(node.get("height")),
+                }
+            )
+
+    title = first("og:title", "twitter:title", "title") or (parser.title.strip() or None)
+    return PageMetadata(
+        title=title,
+        description=first("og:description", "twitter:description", "description"),
+        site_name=first("og:site_name"),
+        canonical=_absolute(first("og:url"), base_url),
+        images=_dedupe(images)[:8],
+        videos=_dedupe(videos)[:4],
+        page_title=(parser.title.strip() or None),
+    )
+
+
+def _int(value: Any) -> int | None:
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _json_ld_nodes(block: str) -> list[dict[str, Any]]:
+    try:
+        parsed = json.loads(block.strip())
+    except (json.JSONDecodeError, ValueError):
+        return []
+    nodes: list[dict[str, Any]] = []
+    stack = [parsed]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            nodes.append(item)
+            for value in item.values():
+                if isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return nodes
+
+
+# --------------------------------------------------------------------------- walls
+
+
+_LOGIN_URL_MARKERS = ("/login", "/authwall", "/checkpoint", "/signup", "/sign-up")
+_LOGIN_TITLE_MARKERS = (
+    "log in or sign up",
+    "log into facebook",
+    "facebook – log in",
+    "sign up | linkedin",
+    "linkedin login",
+    "sign in | linkedin",
+)
+
+
+def looks_like_login_wall(html: str, final_url: str, platform: str) -> bool:
+    """True when the platform served a sign-in page instead of the content."""
+    lowered_url = final_url.lower()
+    if any(marker in lowered_url for marker in _LOGIN_URL_MARKERS):
+        return True
+    metadata = parse_page_metadata(html, final_url)
+    titles = [t.lower() for t in (metadata.title, metadata.page_title) if t]
+    if any(marker in title for title in titles for marker in _LOGIN_TITLE_MARKERS):
+        return True
+    head = html[:4000].lower()
+    if platform == "facebook" and ('id="loginform"' in head or "name=\"login_form\"" in head):
+        return True
+    if platform == "linkedin" and ("authwall" in head or "session_redirect" in head):
+        return True
+    return False
+
+
+# --------------------------------------------------------------------------- info dict
+
+
+def build_info(html: str, final_url: str, *, platform: str, source_url: str) -> dict[str, Any]:
+    """Convert page metadata into the yt-dlp-shaped info dict used downstream."""
+    metadata = parse_page_metadata(html, final_url)
+    formats: list[dict[str, Any]] = []
+    for index, image in enumerate(metadata.images):
+        formats.append(
+            {
+                "format_id": f"og-{index}",
+                "url": image["url"],
+                "ext": image["ext"],
+                "width": image.get("width"),
+                "height": image.get("height"),
+                "vcodec": None,
+                "acodec": None,
+                "filesize": None,
+                "protocol": "https",
+            }
+        )
+    offset = len(formats)
+    for index, video in enumerate(metadata.videos):
+        formats.append(
+            {
+                "format_id": f"og-{offset + index}",
+                "url": video["url"],
+                "ext": video["ext"],
+                "width": video.get("width"),
+                "height": video.get("height"),
+                "vcodec": "unknown",
+                "acodec": None,
+                "filesize": None,
+                "protocol": "https",
+            }
+        )
+
+    title = metadata.title
+    if title:
+        # Article/post titles on social platforms are often "Headline | Author".
+        cleaned = title.split(" | ")[0].strip() if title.count(" | ") >= 1 else title
+        title = cleaned or title
+    return {
+        "_type": "video",
+        "_source": "opengraph",
+        "id": urlsplit(final_url).path.strip("/") or "page",
+        "title": title or final_url,
+        "description": metadata.description,
+        "uploader": metadata.site_name,
+        "webpage_url": metadata.canonical or final_url,
+        "thumbnail": metadata.images[0]["url"] if metadata.images else None,
+        "formats": formats,
+        "extractor_key": "OpenGraph",
+        "extractor": platform,
+    }
+
+
+# --------------------------------------------------------------------------- direct download
+
+
+def download_direct(
+    url: str,
+    job_dir: Path,
+    *,
+    stem: str,
+    expected_ext: str,
+    settings: Settings,
+    progress: ProgressCallback,
+) -> Path:
+    """Download a single media URL found in page metadata.
+
+    Streaming, size-capped, redirect-revalidated, and the payload is rejected if
+    it looks like an HTML/JSON error document.
+    """
+    checked = check_url(url)
+    current = checked.url
+    max_bytes = min(settings.max_filesize_bytes, MAX_MEDIA_BYTES_CAP)
+    dest = job_dir / f"{stem}.{expected_ext}"
+    temp = dest.with_suffix(dest.suffix + ".part")
+    written = 0
+
+    for _ in range(MAX_REDIRECTS + 1):
+        connection, status, response = _open(current, timeout=30.0)
+        try:
+            location = response.getheader("location")
+            if status in (301, 302, 303, 307, 308) and location:
+                current = check_url(urljoin(current, location)).url
+                continue
+            if status >= 400:
+                raise MediaError(
+                    ErrorCode.EXTRACTOR_FAILURE,
+                    message="The platform refused to serve this media file.",
+                    detail=f"direct download HTTP {status} for host {urlsplit(current).hostname}",
+                )
+            total_header = response.getheader("content-length")
+            total = _int(total_header)
+            if total and total > max_bytes:
+                raise MediaError(
+                    ErrorCode.FILE_TOO_LARGE,
+                    detail=f"announced size {total} exceeds limit {max_bytes}",
+                )
+            with temp.open("wb") as handle:
+                while True:
+                    chunk = response.read(CHUNK)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        handle.close()
+                        temp.unlink(missing_ok=True)
+                        raise MediaError(
+                            ErrorCode.FILE_TOO_LARGE,
+                            detail=f"download exceeded limit {max_bytes} bytes",
+                        )
+                    handle.write(chunk)
+                    percent = round((written / total) * 100, 1) if total else None
+                    progress(
+                        {
+                            "stage": "downloading",
+                            "percent": percent,
+                            "downloadedBytes": written,
+                            "totalBytes": total,
+                            "indeterminate": percent is None,
+                            "detail": "Media file",
+                        }
+                    )
+            break
+        finally:
+            connection.close()
+    else:
+        raise MediaError(ErrorCode.EXTRACTOR_FAILURE, detail="too many redirects while fetching media")
+
+    if written == 0 or not temp.is_file():
+        temp.unlink(missing_ok=True)
+        raise MediaError(ErrorCode.EXTRACTOR_FAILURE, message="The media file was empty.", detail="0 bytes written")
+    if looks_like_error_document(temp):
+        temp.unlink(missing_ok=True)
+        raise MediaError(
+            ErrorCode.EXTRACTOR_FAILURE,
+            message="The platform returned a web page instead of media.",
+            detail="direct download payload starts with an HTML/JSON document prefix",
+            retryable=True,
+        )
+    temp.replace(dest)
+    return dest

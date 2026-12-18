@@ -1,0 +1,65 @@
+name: Live platform smoke (manual / weekly)
+
+# These checks contact YouTube, Instagram and Pinterest. They are deliberately
+# NOT part of CI on every commit: they are slow, rate-limit sensitive, and
+# upstream platforms change without notice. Run them manually before a release
+# or depend on the weekly schedule.
+on:
+  workflow_dispatch:
+    inputs:
+      require:
+        description: "Fail the run when a required platform cannot be extracted"
+        type: boolean
+        default: true
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Real extraction smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Install FFmpeg / ffprobe
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install pinned engine dependencies
+        run: pip install -r services/requirements-runtime.txt
+      - name: Probe platforms
+        env:
+          MEDIA_STORAGE_DIR: ${{ github.workspace }}/.runtime/tmp/smoke
+          MEDIA_JS_RUNTIME: node
+        run: |
+          python3 services/healthcheck.py --json-out health.jsonl --require
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-health-report
+          path: health.jsonl
+          retention-days: 30
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f health.jsonl ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          report = json.loads(open("health.jsonl").read().strip().splitlines()[-1])
+          print(f"### Engine: yt-dlp {report['engine']['ytDlp']} · ejs {report['engine']['ejs']} · ffmpeg={report['engine']['ffmpeg']} · js={report['engine']['jsRuntime']}")
+          print("\n| Platform | Required | Result | Detail |")
+          print("| --- | --- | --- | --- |")
+          for row in report["results"]:
+              detail = row.get("title") or row.get("code", "")
+              detail = str(detail).replace("|", "/")[:80]
+              print(f"| {row['platform']} | {'yes' if row['required'] else 'no'} | {'PASS' if row['ok'] else 'FAIL'} | {detail} |")
+          PY
+          fi

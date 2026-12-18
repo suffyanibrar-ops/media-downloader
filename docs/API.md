@@ -1,0 +1,229 @@
+# MediaLift API reference
+
+Base URL: your deployment origin (e.g. `http://localhost:3000`). All endpoints are same-origin and
+never emit CORS headers unless the FastAPI service is configured with `MEDIA_CORS_ORIGINS`.
+
+Responses are JSON with `Cache-Control: no-store`, and every `/api/*` response carries
+`X-Robots-Tag: noindex, nofollow`. Errors share one envelope:
+
+```json
+{ "ok": false, "error": { "code": "CONTENT_UNAVAILABLE", "message": "…", "retryable": false },
+  "correlationId": "b0e1…" }
+```
+
+Diagnostics stay in server logs (`correlationId` links them); stack traces are never returned.
+`429` and `503` responses include `Retry-After: <seconds>`.
+
+### Authentication model
+
+Every job call requires the per-job bearer token issued once by `POST /api/v1/extract`:
+
+* `X-Job-Token: <jobToken>` — required for `GET /jobs/{id}`, `POST /download`, `GET /progress`,
+  `DELETE /jobs/{id}`.
+* `?token=<jobToken>` — accepted **only** by `GET|HEAD /jobs/{id}/file`, because a browser
+  navigation cannot attach headers. Tokens are stored server-side as SHA-256 only.
+
+---
+
+## POST /api/v1/extract
+
+Queues a metadata-extraction job.
+
+**Body** `{ "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw" }` (≤ 8 KiB).
+
+**202**
+
+```json
+{ "ok": true,
+  "job": { "id": "uuid", "status": "queued", "stage": "Waiting for an extraction slot",
+           "platform": "youtube", "sourceUrl": "https://www.youtube.com/watch?v=…",
+           "createdAt": "…", "updatedAt": "…", "expiresAt": "…",
+           "progress": null, "media": null, "selectedFormat": null, "error": null, "file": null },
+  "jobToken": "32-byte-base64url" }
+```
+
+**Errors**: `INVALID_URL` (400), `BLOCKED_HOST` (422), `UNSUPPORTED_PLATFORM` (422),
+`UNSUPPORTED_CONTENT` (422), `LOGIN_REQUIRED` (403), `RATE_LIMITED` (429, with `Retry-After`),
+`QUEUE_OVERLOAD` (503), `EXTRACTOR_UNAVAILABLE` (503).
+
+Duplicate guard: a second extract for the same URL while one is active for the same client returns
+`429 RATE_LIMITED` ("That link is already being processed…").
+
+## GET /api/v1/jobs/{job_id}
+
+Header `X-Job-Token`. Returns the full job, including `media` once extraction finished.
+
+```json
+{ "ok": true, "job": { …,
+  "media": { "platform": "youtube", "platformLabel": "YouTube", "kind": "video",
+             "title": "…", "creator": "…", "durationSeconds": 19,
+             "thumbnailUrl": "https://i.ytimg.com/…", "isPlaylist": false, "itemCount": 1,
+             "formats": [ { "id": "v240", "label": "240p · MP4 · video + audio merged",
+                            "kind": "video", "container": "mp4", "selector": "230+140",
+                            "height": 240, "codecs": "H.264 / AAC", "sizeBytes": 123,
+                            "sizeIsEstimate": true, "requiresMerge": true,
+                            "requiresTranscode": false, "labelKind": "source",
+                            "note": "…" } ],
+             "items": [] },
+  "file": { "name": "Title_1080p.mp4", "sizeBytes": 12345678, "mimeType": "video/mp4",
+            "info": { "container": "mov,mp4,…", "durationSeconds": 212.4, "hasVideo": true, … } } } }
+```
+
+For playlists, `media.isPlaylist` is `true`, `media.formats` is empty and `media.items[]` carries
+`title`, `durationSeconds`, `thumbnailUrl` and `entryUrl` (re-submit that URL to extract the single
+video). For carousels/multi-image Pins, `media.kind` is `"gallery"` and each `items[]` entry has its
+own `formats[]`; option ids are prefixed `e<index>-`.
+
+## POST /api/v1/jobs/{job_id}/download
+
+Header `X-Job-Token`. Body `{ "formatId": "v240" }`.
+
+Transitions `ready → downloading` and lets the worker claim the job. **202** with the updated job.
+
+**Errors**: `FORMAT_UNAVAILABLE` (422, unknown/vanished option), `JOB_STATE_CONFLICT` (409, job is
+not `ready` or a download is already running), `JOB_EXPIRED` (410), `JOB_CANCELLED` (409).
+
+## GET /api/v1/jobs/{job_id}/progress
+
+Header `X-Job-Token` (query tokens rejected here). Cheap polling endpoint for the UI.
+
+```json
+{ "ok": true, "id": "uuid", "status": "downloading", "stage": "Preparing download",
+  "progress": { "stage": "downloading", "percent": 42.5, "downloadedBytes": 5242880,
+                "totalBytes": 12345678, "indeterminate": false, "detail": "Video stream",
+                "updatedAt": "…" },
+  "error": null, "file": null, "expiresAt": "…", "updatedAt": "…" }
+```
+
+`progress.indeterminate` is `true` whenever exact bytes are unavailable (queueing, FFmpeg merge or
+conversion). The server never interpolates a fake percentage: a stalled download reports the same
+percentage until it advances.
+
+## GET | HEAD /api/v1/jobs/{job_id}/file
+
+Header `X-Job-Token` **or** `?token=<jobToken>`.
+
+Streams the completed file with `Content-Disposition: attachment`, `Content-Length`,
+`Accept-Ranges: bytes`, `Content-Type`, `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, `Cache-Control: no-store, private`.
+
+* `Range: bytes=start-end` (or `bytes=start-`, `bytes=-suffix`) → **206** with
+  `Content-Range: bytes start-end/size`.
+* Unsatisfiable or malformed ranges → **416** with `Content-Range: bytes */size`.
+* `HEAD` returns the same headers without a body (Next omits `Content-Length` on bodyless
+  responses; use a `Range: bytes=0-0` GET to read the total size from `Content-Range`).
+* **Errors**: `JOB_STATE_CONFLICT` (not completed), `JOB_EXPIRED` (file removed), `JOB_UNAUTHORIZED`.
+
+## DELETE /api/v1/jobs/{job_id}
+
+Header `X-Job-Token`. Cancels a `queued`, `extracting`, `ready`, `downloading` or `processing` job,
+kills the running engine process group, and deletes the job directory (immediately for `ready` jobs,
+by the worker/cleanup loop otherwise).
+
+## GET /api/capabilities
+
+Public diagnostics: supported platforms, engine (`yt-dlp` version, `yt-dlp-ejs` version, FFmpeg and
+ffprobe availability, JS runtime, whether `curl_cffi` impersonation is available), maintainer
+extractor availability per platform, limits (`maxHeight`, `maxDurationSeconds`, `maxFilesizeBytes`,
+`jobTtlSeconds`, `workerConcurrency`), worker mode and a health summary. Never exposes filesystem
+paths.
+
+## GET /api/v1/health/platforms
+
+7-day aggregates from real job outcomes (`platform_health_events`). Aggregates only — no job ids,
+URLs or client identifiers.
+
+```json
+{ "ok": true, "windowDays": 7,
+  "criteria": { "healthyAtOrAbovePercent": 70, "minimumSamples": 5 },
+  "platforms": [ { "platform": "youtube", "operation": "extract", "total": 6, "successes": 5,
+                   "failures": 1, "successRate": 83.3, "avgDurationMs": 3600,
+                   "avgQueueDelayMs": 420, "lastFailureAt": "…",
+                   "topErrors": [{ "code": "CONTENT_UNAVAILABLE", "count": 1 }],
+                   "status": "healthy" } ],
+  "engine": { "engine": "yt-dlp", "engineVersion": "2026.12.12", "ejsVersion": "0.9.0",
+              "jsRuntime": "node", "ffmpeg": true, "impersonation": true,
+              "platformExtractors": { "youtube": { "available": true, "…": "…" } } } }
+```
+
+`status` is `insufficient-data` below 5 samples, `healthy` at ≥ 70 % success, otherwise `degraded`.
+
+## POST /api/internal/maintenance
+
+Ops-only. Disabled (**404**) unless `MEDIA_MAINTENANCE_TOKEN` is set. Requires
+`X-Maintenance-Token: <token>` (constant-time comparison).
+
+Runs the same routine as the in-process timer: crash recovery (requeue or fail abandoned jobs),
+expiry, terminal cleanup with metadata redaction, row/telemetry retention, orphan-directory cleanup.
+
+```json
+{ "ok": true,
+  "maintenance": { "requeued": 1, "failed": 1, "expired": 1, "cleaned": 2, "pruned": 0 },
+  "correlationId": "…" }
+```
+
+## GET /api/health
+
+`{ "ok": true, "database": true, "engine": true, "worker": true, "timestamp": "…" }`
+(HTTP 500 when the database check fails).
+
+---
+
+## Job states
+
+```
+queued ──► extracting ──► ready ──► downloading ──► processing ──► completed
+   │            │            │            │               │
+   └────────────┴────────────┴────────────┴───────────────┴──► failed / cancelled
+                                                  completed ──► expired
+```
+
+Crash recovery moves an abandoned `extracting`/`downloading`/`processing` job back to `queued` or
+`downloading` while `attempts < MEDIA_MAX_ATTEMPTS`, and to `failed` (`TIMEOUT`) afterwards.
+
+## Error codes
+
+| Code | HTTP | Meaning |
+| --- | --- | --- |
+| `INVALID_URL` | 400 | Malformed, too long, non-http(s) or credentialed URL |
+| `BLOCKED_HOST` | 422 | Private/internal destination, IP literal, disallowed port |
+| `UNSUPPORTED_PLATFORM` | 422 | Host not on the allowlist |
+| `UNSUPPORTED_CONTENT` | 422 | Valid host, but not a single downloadable media item |
+| `PRIVATE_CONTENT` | 403 | Private / unauthorized media |
+| `LOGIN_REQUIRED` | 403 | Platform demands a signed-in session (never bypassed) |
+| `CONTENT_UNAVAILABLE` | 404 | Deleted, region-blocked, age-restricted, or verification challenge |
+| `EXTRACTOR_FAILURE` | 502 | Extractor error (also used when a produced file fails verification) |
+| `EXTRACTOR_UNAVAILABLE` | 503 | Engine not installed on the server |
+| `RATE_LIMITED` | 429 | Client window / concurrency / hourly limits, or the platform rate-limited us |
+| `QUEUE_OVERLOAD` | 503 | Global concurrency cap reached |
+| `TIMEOUT` | 504 | Engine, FFmpeg, or a crashed worker exceeded its budget |
+| `FORMAT_UNAVAILABLE` | 422 | Requested option is not offered (any more) |
+| `FFMPEG_FAILURE` | 500 | Merge/conversion failed or the output is missing expected streams |
+| `STORAGE_LIMIT` / `FILE_TOO_LARGE` | 507 / 413 | Disk-space guard or size cap |
+| `DURATION_LIMIT` | 422 | Media longer than the configured limit |
+| `JOB_NOT_FOUND` | 404 | Unknown job id |
+| `JOB_UNAUTHORIZED` | 403 | Missing/wrong job or maintenance token |
+| `JOB_STATE_CONFLICT` | 409 | Invalid state transition |
+| `JOB_EXPIRED` | 410 | Expired and cleaned up |
+| `JOB_CANCELLED` | 409 | Cancelled |
+| `INTERNAL_ERROR` | 500 | Unexpected failure (logged with a correlation ID) |
+
+## Example: full flow with curl
+
+```bash
+JOB=$(curl -s -X POST localhost:3000/api/v1/extract \
+  -H 'content-type: application/json' \
+  -d '{"url":"https://www.youtube.com/watch?v=jNQXAC9IVRw"}')
+ID=$(echo "$JOB" | python3 -c 'import sys,json;print(json.load(sys.stdin)["job"]["id"])')
+TOKEN=$(echo "$JOB" | python3 -c 'import sys,json;print(json.load(sys.stdin)["jobToken"])')
+
+curl -s localhost:3000/api/v1/jobs/$ID/progress -H "X-Job-Token: $TOKEN"
+
+curl -s -X POST localhost:3000/api/v1/jobs/$ID/download \
+  -H "X-Job-Token: $TOKEN" -H 'content-type: application/json' -d '{"formatId":"best"}'
+
+curl -s -OJ "localhost:3000/api/v1/jobs/$ID/file?token=$TOKEN"
+curl -s -r 0-99 -D - -o /dev/null "localhost:3000/api/v1/jobs/$ID/file?token=$TOKEN"   # 206 + Content-Range
+
+curl -s -X DELETE localhost:3000/api/v1/jobs/$ID -H "X-Job-Token: $TOKEN"
+```

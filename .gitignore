@@ -1,0 +1,35 @@
+# dependencies
+node_modules/
+
+# build output
+.next/
+out/
+next-env.d.ts
+tsconfig.tsbuildinfo
+
+# local environment / secrets
+.env
+.env.local
+.env.*.local
+
+# local media runtime (FFmpeg binaries, vendored Python deps, job storage)
+.runtime/
+
+# test + tooling artifacts
+test-results/
+playwright-report/
+blob-report/
+coverage/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.log
+
+# release archives
+*.zip
+
+# editor / OS metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

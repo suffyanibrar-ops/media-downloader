@@ -1,0 +1,8 @@
+# FastAPI service + Celery worker runtime dependencies (Docker images).
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+celery[redis]==5.4.0
+redis==5.2.1
+psycopg[binary,pool]==3.2.3
+pydantic==2.10.4
+yt-dlp[default]==2026.12.12

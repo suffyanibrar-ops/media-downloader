@@ -1,0 +1,155 @@
+from __future__ import annotations
+
+import pytest
+
+from media_core.errors import ErrorCode, MediaError
+from media_core.platforms import Platform, normalize_url
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "kind"),
+    [
+        ("https://www.youtube.com/watch?v=abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk", "video"),
+        ("https://youtu.be/abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk", "video"),
+        ("https://www.youtube.com/shorts/abcdefghijk?feature=share", "https://www.youtube.com/watch?v=abcdefghijk", "short"),
+        ("https://m.youtube.com/watch?v=abcdefghijk&list=PLabcdefghijklmnop", "https://www.youtube.com/watch?v=abcdefghijk", "video"),
+        ("https://www.youtube.com/live/abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk", "video"),
+        ("https://www.youtube.com/embed/abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk", "video"),
+        ("youtube.com/watch?v=abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk", "video"),
+        ("https://www.youtube.com/playlist?list=PLabcdefghijklmnop", "https://www.youtube.com/playlist?list=PLabcdefghijklmnop", "playlist"),
+        ("https://www.instagram.com/reel/AbCdEf12345/?igsh=xyz", "https://www.instagram.com/reel/AbCdEf12345/", "video"),
+        ("https://www.instagram.com/p/AbCdEf12345/", "https://www.instagram.com/p/AbCdEf12345/", "post"),
+        ("https://www.pinterest.com/pin/123456789012345678/", "https://www.pinterest.com/pin/123456789012345678/", "pin"),
+        ("https://de.pinterest.com/pin/1234567890/", "https://www.pinterest.com/pin/1234567890/", "pin"),
+        # --- Facebook ---
+        ("https://www.facebook.com/watch/?v=10153231379946729", "https://www.facebook.com/watch/?v=10153231379946729", "video"),
+        ("https://www.facebook.com/watch?v=10153231379946729&ref=sharing", "https://www.facebook.com/watch/?v=10153231379946729", "video"),
+        ("https://www.facebook.com/reel/1943984979901727", "https://www.facebook.com/reel/1943984979901727/", "video"),
+        ("https://m.facebook.com/reel/1943984979901727/?ref=1", "https://www.facebook.com/reel/1943984979901727/", "video"),
+        ("https://fb.watch/abc123XYZ/", "https://fb.watch/abc123XYZ/", "video"),
+        ("https://www.facebook.com/share/r/AbCd1234/", "https://www.facebook.com/share/r/AbCd1234/", "video"),
+        ("https://www.facebook.com/nasa/videos/10153231379946729/", "https://www.facebook.com/nasa/videos/10153231379946729/", "video"),
+        (
+            "https://www.facebook.com/lidlbulgaria/posts/pfbid0MW5S6ETQoHH2i63SNLUwdG7SoeKyrQvvHz1zh4MyGKxzgR3RwHepLS43wVPeS49Rl?rdid=1",
+            "https://www.facebook.com/lidlbulgaria/posts/pfbid0MW5S6ETQoHH2i63SNLUwdG7SoeKyrQvvHz1zh4MyGKxzgR3RwHepLS43wVPeS49Rl/",
+            "post",
+        ),
+        ("https://www.facebook.com/photo/?fbid=1580109494162175&set=a.123", "https://www.facebook.com/photo/?fbid=1580109494162175", "post"),
+        ("https://www.facebook.com/photo.php?fbid=1580109494162175", "https://www.facebook.com/photo/?fbid=1580109494162175", "post"),
+        (
+            "https://www.facebook.com/permalink.php?story_fbid=1234567890&id=100000000000000",
+            "https://www.facebook.com/permalink.php?story_fbid=1234567890&id=100000000000000",
+            "post",
+        ),
+        # --- LinkedIn ---
+        (
+            "https://www.linkedin.com/posts/jane-doe_product-launch-activity-7215634000000000000-AbCd?utm_source=share",
+            "https://www.linkedin.com/posts/jane-doe_product-launch-activity-7215634000000000000-AbCd",
+            "post",
+        ),
+        (
+            "https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/?utm_source=share&utm_medium=ios",
+            "https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/",
+            "post",
+        ),
+        (
+            "https://www.linkedin.com/feed/update/urn:li:ugcPost:7215634000000000000/",
+            "https://www.linkedin.com/feed/update/urn:li:ugcPost:7215634000000000000/",
+            "post",
+        ),
+        (
+            "https://www.linkedin.com/events/7215634000000000000/comments/",
+            "https://www.linkedin.com/events/7215634000000000000/",
+            "post",
+        ),
+    ],
+)
+def test_supported_urls_are_normalized(settings, raw, expected, kind):
+    result = normalize_url(raw, settings)
+    assert result.url == expected
+    assert result.kind == kind
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        ("file:///etc/passwd", ErrorCode.INVALID_URL),
+        ("javascript:alert(1)", ErrorCode.INVALID_URL),
+        ("ftp://youtube.com/watch?v=abcdefghijk", ErrorCode.INVALID_URL),
+        ("https://user:pass@www.youtube.com/watch?v=abcdefghijk", ErrorCode.INVALID_URL),
+        ("http://127.0.0.1/watch?v=abcdefghijk", ErrorCode.BLOCKED_HOST),
+        ("http://169.254.169.254/latest/meta-data/", ErrorCode.BLOCKED_HOST),
+        ("http://[::1]/watch?v=abcdefghijk", ErrorCode.BLOCKED_HOST),
+        ("https://www.youtube.com:8443/watch?v=abcdefghijk", ErrorCode.BLOCKED_HOST),
+        ("https://www.youtube.com.evil.com/watch?v=abcdefghijk", ErrorCode.UNSUPPORTED_PLATFORM),
+        ("https://evil.example.com/watch?v=abcdefghijk", ErrorCode.UNSUPPORTED_PLATFORM),
+        ("https://www.youtube.com/channel/UCabcdefghijk", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://www.youtube.com/results?search_query=test", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://www.instagram.com/", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://www.instagram.com/stories/someone/123/", ErrorCode.LOGIN_REQUIRED),
+        ("https://www.pinterest.com/board/abc/", ErrorCode.UNSUPPORTED_CONTENT),
+        ("", ErrorCode.INVALID_URL),
+        ("not a url", ErrorCode.INVALID_URL),
+        ("https://www.youtube.com/" + "a" * 3000, ErrorCode.INVALID_URL),
+        # Facebook: profiles, groups, bare watch pages and NaN ids are not media links
+        ("https://www.facebook.com/nasa", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://www.facebook.com/groups/123456789", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://www.facebook.com/watch/", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://www.facebook.com/reel/not-a-number", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://www.facebook.com/photo/", ErrorCode.UNSUPPORTED_CONTENT),
+        # LinkedIn: profiles, company pages, malformed posts, session-gated short links
+        ("https://www.linkedin.com/in/jane-doe", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://www.linkedin.com/company/acme/", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://www.linkedin.com/posts/johndoe", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://www.linkedin.com/feed/update/urn:li:share:123/", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://lnkd.in/AbCdEfG", ErrorCode.UNSUPPORTED_CONTENT),
+    ],
+)
+def test_unsafe_or_unsupported_urls_are_rejected(settings, raw, code):
+    with pytest.raises(MediaError) as excinfo:
+        normalize_url(raw, settings)
+    assert excinfo.value.code == code
+
+
+@pytest.mark.parametrize("host", ["intranet.youtube.com", "metadata.pinterest.com", "loopback.instagram.com"])
+def test_ssrf_dns_rebinding_hosts_are_blocked(settings, host):
+    with pytest.raises(MediaError) as excinfo:
+        normalize_url(f"https://{host}/watch?v=abcdefghijk", settings)
+    assert excinfo.value.code == ErrorCode.BLOCKED_HOST
+
+
+def test_pin_it_short_links_are_resolved_and_revalidated(settings, monkeypatch):
+    from media_core import platforms
+
+    monkeypatch.setattr(
+        platforms,
+        "resolve_redirects",
+        lambda url, is_allowed_host, max_hops=5: "https://www.pinterest.com/pin/987654321098765432/",
+    )
+    result = normalize_url("https://pin.it/AbCdEf123", settings)
+    assert result.platform is Platform.PINTEREST
+    assert result.url == "https://www.pinterest.com/pin/987654321098765432/"
+
+
+def test_extra_allowlisted_hosts_use_the_generic_adapter(settings):
+    result = normalize_url("https://media.example.com/watch/123?x=1", settings)
+    assert result.platform is Platform.GENERIC
+    assert result.url == "https://media.example.com/watch/123?x=1"
+
+
+def test_lnkd_short_links_explain_the_sign_in_gate(settings):
+    import pytest
+
+    with pytest.raises(MediaError) as excinfo:
+        normalize_url("https://lnkd.in/AbCdEfG", settings)
+    assert excinfo.value.code == ErrorCode.UNSUPPORTED_CONTENT
+    assert "sign-in gate" in excinfo.value.to_public_dict()["message"]
+
+
+def test_facebook_and_linkedin_platforms_are_identified(settings):
+    assert normalize_url("https://www.facebook.com/reel/1943984979901727", settings).platform is Platform.FACEBOOK
+    assert normalize_url("https://fb.watch/abc123XYZ/", settings).platform is Platform.FACEBOOK
+    assert (
+        normalize_url("https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/", settings).platform
+        is Platform.LINKEDIN
+    )

@@ -1,0 +1,274 @@
+"""Open Graph fallback: parsing, sign-in wall detection and direct downloads.
+
+All tests are fixture-based: no network access.
+"""
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+
+from media_core import opengraph
+from media_core.errors import ErrorCode, MediaError
+from media_core.opengraph import (
+    PageFetchError,
+    build_info,
+    download_direct,
+    fetch_public_page,
+    looks_like_login_wall,
+    parse_page_metadata,
+)
+
+LINKEDIN_HTML = """
+<!doctype html><html><head>
+<title>FDA approves a new blood test | Bill Gates | 354 comments</title>
+<meta property="og:title" content="FDA approves a new blood test to detect signs of Alzheimer\u2019s | Bill Gates | 354 comments" />
+<meta property="og:description" content="A new blood test can detect early signs." />
+<meta property="og:site_name" content="LinkedIn" />
+<meta property="og:url" content="https://www.linkedin.com/feed/update/urn:li:activity:7501466755261820928" />
+<meta property="og:image" content="https://media.licdn.com/dms/image/sync/v2/photo.jpg?e=1&amp;v=beta" />
+<meta property="og:image:width" content="800" />
+<meta property="og:image:height" content="464" />
+<meta name="twitter:image" content="https://media.licdn.com/dms/image/sync/v2/twitter.jpg" />
+</head><body></body></html>
+"""
+
+FACEBOOK_HTML = """
+<!doctype html><html><head>
+<meta property="og:type" content="video.other" />
+<meta property="og:title" content="How to share with just friends. | Facebook" />
+<meta property="og:description" content="How to share with just friends." />
+<meta property="og:url" content="https://www.facebook.com/reel/10153231379946729/" />
+<meta property="og:image" content="https://scontent.xx.fbcdn.net/v/t15/thumb.jpg" />
+<meta property="og:video:url" content="https://video.xx.fbcdn.net/v/clip.mp4" />
+<meta property="og:video:width" content="720" />
+<meta property="og:video:height" content="1280" />
+</head><body></body></html>
+"""
+
+JSON_LD_HTML = """
+<!doctype html><html><head>
+<title>Article</title>
+<script type="application/ld+json">
+{"@context": "https://schema.org", "@type": "NewsArticle",
+ "image": [{"@type": "ImageObject", "contentUrl": "https://cdn.example.com/a.jpg", "width": 1200, "height": 630}],
+ "video": {"@type": "VideoObject", "contentUrl": "https://cdn.example.com/v.mp4", "width": 1920, "height": 1080}}
+</script>
+</head><body></body></html>
+"""
+
+LOGIN_WALL_LINKEDIN = """
+<!doctype html><html><head>
+<title>Sign Up | LinkedIn</title>
+<meta property="og:title" content="Sign Up | LinkedIn" />
+<meta property="og:image" content="https://static.licdn.com/sc/h/logo" />
+</head><body></body></html>
+"""
+
+LOGIN_WALL_FACEBOOK = """
+<!doctype html><html><head><title>Log in or sign up to view</title></head>
+<body><form id="loginform" action="/login/device-based/regular/login/"></form></body></html>
+"""
+
+
+# --------------------------------------------------------------------------- parsing
+
+
+def test_parse_linkedin_like_metadata():
+    metadata = parse_page_metadata(LINKEDIN_HTML, "https://www.linkedin.com/feed/update/urn:li:activity:1/")
+    assert metadata.title and "FDA approves" in metadata.title
+    assert metadata.description == "A new blood test can detect early signs."
+    assert metadata.site_name == "LinkedIn"
+    assert [image["url"] for image in metadata.images] == [
+        "https://media.licdn.com/dms/image/sync/v2/photo.jpg?e=1&v=beta",
+        "https://media.licdn.com/dms/image/sync/v2/twitter.jpg",
+    ]
+    assert metadata.images[0]["width"] == 800 and metadata.images[0]["height"] == 464
+    assert metadata.usable is True
+
+
+def test_parse_facebook_like_metadata_includes_video():
+    metadata = parse_page_metadata(FACEBOOK_HTML, "https://www.facebook.com/reel/10153231379946729/")
+    assert metadata.images[0]["url"].endswith("thumb.jpg")
+    assert metadata.videos[0]["url"].endswith("clip.mp4")
+    assert metadata.videos[0]["width"] == 720 and metadata.videos[0]["height"] == 1280
+    assert metadata.canonical == "https://www.facebook.com/reel/10153231379946729/"
+
+
+def test_parse_json_ld_images_and_videos():
+    metadata = parse_page_metadata(JSON_LD_HTML, "https://example.com/article")
+    assert metadata.images and metadata.images[0]["url"] == "https://cdn.example.com/a.jpg"
+    assert metadata.videos and metadata.videos[0]["url"] == "https://cdn.example.com/v.mp4"
+
+
+def test_parse_rejects_unsafe_or_relative_urls():
+    html = """<html><head>
+    <meta property="og:image" content="javascript:alert(1)" />
+    <meta property="og:image" content="data:image/png;base64,AAAA" />
+    <meta property="og:image" content="/relative/path.jpg" />
+    </head></html>"""
+    metadata = parse_page_metadata(html, "https://www.linkedin.com/post/1")
+    assert [image["url"] for image in metadata.images] == ["https://www.linkedin.com/relative/path.jpg"]
+
+
+def test_parse_survives_malformed_html():
+    metadata = parse_page_metadata("<html><head><meta property='og:title' content='Broken", "https://x.example/")
+    assert isinstance(metadata.title, str | None)
+
+
+def test_parse_ignores_non_http_scheme_hosts():
+    metadata = parse_page_metadata('<meta property="og:image" content="ftp://example.com/a.jpg">', "https://x.example/")
+    assert metadata.images == []
+
+
+# --------------------------------------------------------------------------- build_info
+
+
+def test_build_info_shapes_formats_for_images_and_video():
+    info = build_info(FACEBOOK_HTML, "https://www.facebook.com/reel/10153231379946729/", platform="facebook", source_url="x")
+    assert info["_source"] == "opengraph"
+    assert info["extractor_key"] == "OpenGraph"
+    assert info["title"] == "How to share with just friends."
+    ids = [fmt["format_id"] for fmt in info["formats"]]
+    assert ids == ["og-0", "og-1"]
+    assert info["formats"][0]["ext"] == "jpg"
+    assert info["formats"][1]["ext"] == "mp4"
+    assert info["thumbnail"] == info["formats"][0]["url"]
+
+
+def test_build_info_image_only_post():
+    info = build_info(LINKEDIN_HTML, "https://www.linkedin.com/feed/update/urn:li:activity:1/", platform="linkedin", source_url="x")
+    assert info["title"] == "FDA approves a new blood test to detect signs of Alzheimer\u2019s"
+    assert [fmt["ext"] for fmt in info["formats"]] == ["jpg", "jpg"]
+    assert info["uploader"] == "LinkedIn"
+
+
+def test_build_info_without_media_is_not_usable():
+    info = build_info("<html><head><title>Nothing</title></head></html>", "https://www.linkedin.com/posts/x", platform="linkedin", source_url="x")
+    assert info["formats"] == []
+
+
+# --------------------------------------------------------------------------- login walls
+
+
+def test_detects_linkedin_sign_in_wall():
+    assert looks_like_login_wall(LOGIN_WALL_LINKEDIN, "https://www.linkedin.com/posts/x", "linkedin") is True
+    assert looks_like_login_wall(LINKEDIN_HTML, "https://www.linkedin.com/feed/update/urn:li:activity:1/", "linkedin") is False
+
+
+def test_detects_facebook_login_wall():
+    assert looks_like_login_wall(LOGIN_WALL_FACEBOOK, "https://www.facebook.com/photo/?fbid=1", "facebook") is True
+    assert looks_like_login_wall(FACEBOOK_HTML, "https://www.facebook.com/reel/1/", "facebook") is False
+
+
+def test_detects_wall_from_redirect_target():
+    assert looks_like_login_wall(FACEBOOK_HTML, "https://www.facebook.com/login/?next=/photo/", "facebook") is True
+    assert looks_like_login_wall(LINKEDIN_HTML, "https://www.linkedin.com/authwall?trk=1", "linkedin") is True
+
+
+# --------------------------------------------------------------------------- fetch + direct download
+
+
+class _FakeResponse:
+    def __init__(self, *, status: int, body: bytes = b"", headers: dict[str, str] | None = None):
+        self.status = status
+        self._body = body
+        self._offset = 0
+        self._headers = headers or {}
+
+    def getheader(self, name: str, default: str | None = None):
+        return self._headers.get(name.lower(), default)
+
+    def read(self, amount: int = -1) -> bytes:
+        if self._offset >= len(self._body):
+            return b""
+        if amount is None or amount < 0:
+            chunk = self._body[self._offset :]
+            self._offset = len(self._body)
+            return chunk
+        chunk = self._body[self._offset : self._offset + amount]
+        self._offset += len(chunk)
+        return chunk
+
+
+class _FakeConnection:
+    def __init__(self, response: _FakeResponse):
+        self._response = response
+
+    def close(self) -> None:  # pragma: no cover - trivial
+        return None
+
+
+def _stub_open(monkeypatch, responses):
+    queue = list(responses)
+
+    def fake_open(url: str, timeout: float):
+        status, body, headers = queue.pop(0)
+        return _FakeConnection(_FakeResponse(status=status, body=body, headers=headers)), status, _FakeResponse(
+            status=status, body=body, headers=headers
+        )
+
+    monkeypatch.setattr(opengraph, "_open", fake_open)
+
+
+def test_fetch_public_page_returns_html(monkeypatch):
+    _stub_open(monkeypatch, [(200, LINKEDIN_HTML.encode(), {"content-type": "text/html; charset=utf-8"})])
+    url, html = fetch_public_page("https://www.linkedin.com/feed/update/urn:li:activity:1/")
+    assert url.startswith("https://www.linkedin.com/")
+    assert "FDA approves" in html
+
+
+def test_fetch_public_page_raises_with_status(monkeypatch):
+    _stub_open(monkeypatch, [(403, b"forbidden", {"content-type": "text/html"})])
+    with pytest.raises(PageFetchError) as excinfo:
+        fetch_public_page("https://www.linkedin.com/foo")
+    assert excinfo.value.status == 403
+
+
+def test_fetch_public_page_follows_and_revalidates_redirects(monkeypatch):
+    # A redirect to a non-allowlisted/unsafe scheme must be rejected by the URL guard.
+    _stub_open(monkeypatch, [(302, b"", {"location": "file:///etc/passwd"})])
+    with pytest.raises(MediaError) as excinfo:
+        fetch_public_page("https://www.linkedin.com/foo")
+    assert excinfo.value.code in (ErrorCode.INVALID_URL, ErrorCode.BLOCKED_HOST)
+
+
+def test_direct_download_writes_file_and_reports_progress(monkeypatch, settings, tmp_path):
+    payload = b"\xff\xd8\xff\xe0" + b"JFIF-data" * 200
+    _stub_open(monkeypatch, [(200, payload, {"content-type": "image/jpeg", "content-length": str(len(payload))})])
+    events: list[dict] = []
+    path = download_direct(
+        "https://media.licdn.com/image.jpg", tmp_path, stem="og-test", expected_ext="jpg", settings=settings, progress=events.append
+    )
+    assert path.name == "og-test.jpg" and path.stat().st_size == len(payload)
+    assert events and events[-1]["percent"] == 100.0 and events[-1]["stage"] == "downloading"
+
+
+def test_direct_download_rejects_html_payload(monkeypatch, settings, tmp_path):
+    _stub_open(monkeypatch, [(200, b"<!DOCTYPE html><html>403</html>", {"content-type": "text/html"})])
+    with pytest.raises(MediaError) as excinfo:
+        download_direct(
+            "https://media.licdn.com/image.jpg", tmp_path, stem="og-test", expected_ext="jpg", settings=settings, progress=lambda _e: None
+        )
+    assert excinfo.value.code == ErrorCode.EXTRACTOR_FAILURE
+    assert "web page instead of media" in excinfo.value.to_public_dict()["message"]
+    assert not list(tmp_path.glob("og-test*"))
+
+
+def test_direct_download_enforces_size_limit(monkeypatch, settings, tmp_path):
+    small = dataclasses.replace(settings, max_filesize_bytes=16)
+    _stub_open(monkeypatch, [(200, b"x" * 64, {"content-type": "image/jpeg", "content-length": "64"})])
+    with pytest.raises(MediaError) as excinfo:
+        download_direct(
+            "https://media.licdn.com/image.jpg", tmp_path, stem="og-big", expected_ext="jpg", settings=small, progress=lambda _e: None
+        )
+    assert excinfo.value.code == ErrorCode.FILE_TOO_LARGE
+
+
+def test_direct_download_reports_refused_status(monkeypatch, settings, tmp_path):
+    _stub_open(monkeypatch, [(403, b"", {"content-type": "text/html"})])
+    with pytest.raises(MediaError) as excinfo:
+        download_direct(
+            "https://media.licdn.com/image.jpg", tmp_path, stem="og-deny", expected_ext="jpg", settings=settings, progress=lambda _e: None
+        )
+    assert excinfo.value.code == ErrorCode.EXTRACTOR_FAILURE

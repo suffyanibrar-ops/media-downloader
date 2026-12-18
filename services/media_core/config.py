@@ -1,0 +1,109 @@
+"""Central runtime configuration. Everything is env-driven and allowlisted.
+
+No user input ever reaches these values: the API/worker only passes URLs,
+job directories and server-generated format selectors to the core.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _find_binary(name: str, env_var: str) -> str | None:
+    explicit = os.environ.get(env_var)
+    if explicit:
+        path = Path(explicit)
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    runtime_dir = Path(os.environ.get("MEDIA_RUNTIME_DIR", str(REPO_ROOT / ".runtime")))
+    candidate = runtime_dir / "bin" / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return shutil.which(name)
+
+
+def _find_js_runtime(preferred: str, explicit: str | None) -> tuple[str | None, str | None]:
+    """Return (runtime_name, executable_path)."""
+    order = [preferred] + [rt for rt in ("node", "deno") if rt != preferred]
+    for runtime in order:
+        if runtime not in ("node", "deno"):
+            continue
+        env_path = explicit if runtime == preferred and explicit else os.environ.get(f"MEDIA_{runtime.upper()}_PATH")
+        if env_path and Path(env_path).is_file() and os.access(env_path, os.X_OK):
+            return runtime, env_path
+        found = shutil.which(runtime)
+        if found:
+            return runtime, found
+    return None, None
+
+
+@dataclass(frozen=True)
+class Settings:
+    storage_root: Path
+    ffmpeg: str | None
+    ffprobe: str | None
+    js_runtime: str | None
+    js_runtime_path: str | None
+    max_height: int
+    max_duration_seconds: int
+    max_filesize_bytes: int
+    max_playlist_items: int
+    extract_timeout_seconds: int
+    download_timeout_seconds: int
+    merge_timeout_seconds: int
+    job_ttl_seconds: int
+    extra_hosts: tuple[str, ...]
+
+    @property
+    def has_ffmpeg(self) -> bool:
+        return bool(self.ffmpeg and self.ffprobe)
+
+    @property
+    def has_js_runtime(self) -> bool:
+        return bool(self.js_runtime)
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        preferred_runtime = os.environ.get("MEDIA_JS_RUNTIME", "node").strip().lower() or "node"
+        runtime_name, runtime_path = _find_js_runtime(preferred_runtime, os.environ.get("MEDIA_JS_RUNTIME_PATH"))
+        extra_hosts = tuple(
+            host.strip().lower()
+            for host in os.environ.get("MEDIA_EXTRA_HOSTS", "").split(",")
+            if host.strip()
+        )
+        return cls(
+            storage_root=Path(os.environ.get("MEDIA_STORAGE_DIR", str(REPO_ROOT / ".runtime" / "tmp" / "jobs"))),
+            ffmpeg=_find_binary("ffmpeg", "MEDIA_FFMPEG_PATH"),
+            ffprobe=_find_binary("ffprobe", "MEDIA_FFPROBE_PATH"),
+            js_runtime=runtime_name,
+            js_runtime_path=runtime_path,
+            max_height=_env_int("MEDIA_MAX_HEIGHT", 2160),
+            max_duration_seconds=_env_int("MEDIA_MAX_DURATION_SECONDS", 3600),
+            max_filesize_bytes=_env_int("MEDIA_MAX_FILESIZE_BYTES", 1024 * 1024 * 1500),
+            max_playlist_items=_env_int("MEDIA_MAX_PLAYLIST_ITEMS", 12),
+            extract_timeout_seconds=_env_int("MEDIA_EXTRACT_TIMEOUT_SECONDS", 60),
+            download_timeout_seconds=_env_int("MEDIA_DOWNLOAD_TIMEOUT_SECONDS", 900),
+            merge_timeout_seconds=_env_int("MEDIA_MERGE_TIMEOUT_SECONDS", 300),
+            job_ttl_seconds=_env_int("MEDIA_JOB_TTL_SECONDS", 900),
+            extra_hosts=extra_hosts,
+        )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings.from_env()

@@ -1,0 +1,386 @@
+/**
+ * URL validation, platform detection and normalization.
+ *
+ * This is the fast, dependency-free mirror of `services/media_core/platforms.py`.
+ * The browser uses it for instant feedback; the API uses it to reject bad input
+ * before a job is queued. The Python core re-validates authoritatively,
+ * including DNS resolution (SSRF guard), before any network request is made.
+ */
+export type PlatformKey = "youtube" | "instagram" | "pinterest" | "facebook" | "linkedin" | "generic";
+
+export type UrlKind = "video" | "short" | "playlist" | "post" | "pin" | "media";
+
+export type DetectedUrl = {
+  platform: PlatformKey;
+  platformLabel: string;
+  normalizedUrl: string;
+  kind: UrlKind;
+};
+
+export type UrlValidation =
+  | { ok: true; value: DetectedUrl }
+  | { ok: false; code: string; message: string };
+
+export const PLATFORM_LABELS: Record<PlatformKey, string> = {
+  youtube: "YouTube",
+  instagram: "Instagram",
+  pinterest: "Pinterest",
+  facebook: "Facebook",
+  linkedin: "LinkedIn",
+  generic: "Supported site",
+};
+
+const MAX_URL_LENGTH = 2048;
+const YT_ID = /^[A-Za-z0-9_-]{11}$/;
+const YT_LIST = /^[A-Za-z0-9_-]{10,64}$/;
+const IG_CODE = /^[A-Za-z0-9_-]{5,32}$/;
+const PIN_ID = /^\d{5,25}$/;
+const FB_ID = /^\d{5,25}$/;
+const FB_CODE = /^[A-Za-z0-9_-]{4,64}$/;
+const FB_TOKEN = /^[A-Za-z0-9_-]{8,120}$/;
+const LI_URN = /^urn:li:(activity|ugcPost):\d{10,25}$/;
+const LI_ACTIVITY = /activity-\d{10,25}/;
+const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+const MESSAGES = {
+  invalid: "That does not look like a valid link. Paste a full https:// link to a supported post or video.",
+  scheme: "Only http and https links are supported.",
+  credentials: "Links with a username or password in them are not accepted.",
+  host: "This address points to a private or internal destination and cannot be fetched.",
+  platform:
+    "This platform is not supported. We currently support YouTube, Instagram and Pinterest links.",
+  youtube:
+    "Paste a link to a single YouTube video, Short or playlist — channels, search and clip pages are not supported.",
+  instagram:
+    "Paste a link to an Instagram post, Reel or carousel — profile and explore pages are not supported.",
+  instagramStories:
+    "Instagram Stories need a signed-in session, which we never collect or reuse.",
+  pinterest: "Paste a link to a Pinterest Pin — boards and profile pages are not supported.",
+  facebook:
+    "Paste a link to a single Facebook video, Reel, photo or post — profile, page and group pages are not supported.",
+  linkedin: "Paste a link to a single LinkedIn post — profile, company and feed pages are not supported.",
+  linkedinShort:
+    "lnkd.in short links redirect through a LinkedIn sign-in gate. Open the post and copy its full linkedin.com URL.",
+} as const;
+
+type Failure = { ok: false; code: string; message: string };
+const fail = (code: string, message: string): Failure => ({ ok: false, code, message });
+
+function hostMatches(host: string, suffix: string): boolean {
+  return host === suffix || host.endsWith(`.${suffix}`);
+}
+
+export function detectPlatform(
+  host: string,
+  extraHosts: readonly string[] = [],
+): PlatformKey | null {
+  const normalized = host.toLowerCase().replace(/\.$/, "");
+  if (
+    hostMatches(normalized, "youtube.com") ||
+    hostMatches(normalized, "youtu.be") ||
+    hostMatches(normalized, "youtube-nocookie.com")
+  ) {
+    return "youtube";
+  }
+  if (hostMatches(normalized, "instagram.com")) return "instagram";
+  if (hostMatches(normalized, "pinterest.com") || normalized === "pin.it") return "pinterest";
+  if (
+    hostMatches(normalized, "facebook.com") ||
+    hostMatches(normalized, "fb.watch") ||
+    hostMatches(normalized, "fb.com") ||
+    normalized === "fb.me"
+  ) {
+    return "facebook";
+  }
+  if (hostMatches(normalized, "linkedin.com") || hostMatches(normalized, "lnkd.in")) return "linkedin";
+  for (const extra of extraHosts) {
+    const clean = extra.trim().toLowerCase();
+    if (clean && hostMatches(normalized, clean)) return "generic";
+  }
+  return null;
+}
+
+function normalizeYouTube(url: URL): UrlValidation {
+  const host = url.hostname.toLowerCase();
+  const segments = url.pathname.split("/").filter(Boolean);
+
+  const watch = (id: string): UrlValidation => {
+    if (!YT_ID.test(id)) return fail("INVALID_URL", "That YouTube video ID is not valid.");
+    return {
+      ok: true,
+      value: {
+        platform: "youtube",
+        platformLabel: PLATFORM_LABELS.youtube,
+        normalizedUrl: `https://www.youtube.com/watch?v=${id}`,
+        kind: "video",
+      },
+    };
+  };
+
+  if (hostMatches(host, "youtu.be")) {
+    if (segments.length === 0) return fail("UNSUPPORTED_CONTENT", MESSAGES.youtube);
+    return watch(segments[0]);
+  }
+  if (segments[0] === "watch") {
+    const videoId = url.searchParams.get("v");
+    if (videoId) return watch(videoId);
+    const list = url.searchParams.get("list");
+    if (list && YT_LIST.test(list)) {
+      return {
+        ok: true,
+        value: {
+          platform: "youtube",
+          platformLabel: PLATFORM_LABELS.youtube,
+          normalizedUrl: `https://www.youtube.com/playlist?list=${list}`,
+          kind: "playlist",
+        },
+      };
+    }
+    return fail("UNSUPPORTED_CONTENT", MESSAGES.youtube);
+  }
+  if (segments[0] === "playlist") {
+    const list = url.searchParams.get("list");
+    if (list && YT_LIST.test(list)) {
+      return {
+        ok: true,
+        value: {
+          platform: "youtube",
+          platformLabel: PLATFORM_LABELS.youtube,
+          normalizedUrl: `https://www.youtube.com/playlist?list=${list}`,
+          kind: "playlist",
+        },
+      };
+    }
+    return fail("UNSUPPORTED_CONTENT", MESSAGES.youtube);
+  }
+  if (segments[0] === "shorts" && segments[1]) {
+    const result = watch(segments[1]);
+    if (result.ok) result.value.kind = "short";
+    return result;
+  }
+  if ((segments[0] === "live" || segments[0] === "embed" || segments[0] === "v" || segments[0] === "e") && segments[1]) {
+    return watch(segments[1]);
+  }
+  return fail("UNSUPPORTED_CONTENT", MESSAGES.youtube);
+}
+
+function normalizeInstagram(url: URL): UrlValidation {
+  const segments = url.pathname.split("/").filter(Boolean);
+  if (segments[0] === "stories") return fail("LOGIN_REQUIRED", MESSAGES.instagramStories);
+  const kindSegment = segments[0];
+  if (kindSegment && ["p", "reel", "reels", "tv"].includes(kindSegment) && segments[1]) {
+    const code = segments[1];
+    if (!IG_CODE.test(code)) return fail("INVALID_URL", "That Instagram link is not valid.");
+    const base = kindSegment === "reels" ? "reel" : kindSegment;
+    return {
+      ok: true,
+      value: {
+        platform: "instagram",
+        platformLabel: PLATFORM_LABELS.instagram,
+        normalizedUrl: `https://www.instagram.com/${base}/${code}/`,
+        kind: base === "p" ? "post" : "video",
+      },
+    };
+  }
+  return fail("UNSUPPORTED_CONTENT", MESSAGES.instagram);
+}
+
+function normalizePinterest(url: URL): UrlValidation {
+  const host = url.hostname.toLowerCase();
+  if (host === "pin.it") {
+    // Short links are resolved server-side (with redirect re-validation)
+    // before a job is created; the browser only checks the shape.
+    const code = url.pathname.split("/").filter(Boolean)[0];
+    if (!code || !/^[A-Za-z0-9]{4,32}$/.test(code)) {
+      return fail("INVALID_URL", "That Pinterest short link is not valid.");
+    }
+    return {
+      ok: true,
+      value: {
+        platform: "pinterest",
+        platformLabel: PLATFORM_LABELS.pinterest,
+        normalizedUrl: `https://pin.it/${code}`,
+        kind: "pin",
+      },
+    };
+  }
+  const segments = url.pathname.split("/").filter(Boolean);
+  const pinIndex = segments.indexOf("pin");
+  const pinId = pinIndex >= 0 ? segments[pinIndex + 1] : undefined;
+  if (!pinId || !PIN_ID.test(pinId)) return fail("UNSUPPORTED_CONTENT", MESSAGES.pinterest);
+  return {
+    ok: true,
+    value: {
+      platform: "pinterest",
+      platformLabel: PLATFORM_LABELS.pinterest,
+      normalizedUrl: `https://www.pinterest.com/pin/${pinId}/`,
+      kind: "pin",
+    },
+  };
+}
+
+
+function normalizeFacebook(url: URL): UrlValidation {
+  const host = url.hostname.toLowerCase();
+  const segments = url.pathname.split("/").filter(Boolean);
+  const param = (...keys: string[]) => {
+    for (const key of keys) {
+      const value = url.searchParams.get(key);
+      if (value && value.trim()) return value.trim();
+    }
+    return null;
+  };
+  const ok = (normalizedUrl: string, kind: UrlKind): UrlValidation => ({
+    ok: true,
+    value: {
+      platform: "facebook",
+      platformLabel: PLATFORM_LABELS.facebook,
+      normalizedUrl,
+      kind,
+    },
+  });
+
+  if (hostMatches(host, "fb.watch") || host === "fb.me") {
+    const code = segments[0];
+    if (!code || !FB_CODE.test(code)) return fail("INVALID_URL", "That Facebook short link is not valid.");
+    return ok(`https://fb.watch/${code}/`, "video");
+  }
+
+  if (segments[0] === "watch") {
+    const videoId = param("v");
+    if (videoId && FB_ID.test(videoId)) return ok(`https://www.facebook.com/watch/?v=${videoId}`, "video");
+    return fail("UNSUPPORTED_CONTENT", MESSAGES.facebook);
+  }
+
+  if (segments[0] === "reel" && segments[1]) {
+    if (FB_ID.test(segments[1])) return ok(`https://www.facebook.com/reel/${segments[1]}/`, "video");
+    return fail("UNSUPPORTED_CONTENT", MESSAGES.facebook);
+  }
+
+  if (segments[0] === "share" && segments.length >= 3) {
+    const [, kindSegment, code] = segments;
+    if (["v", "r", "p", "video"].includes(kindSegment) && FB_CODE.test(code)) {
+      return ok(`https://www.facebook.com/share/${kindSegment}/${code}/`, kindSegment === "p" ? "post" : "video");
+    }
+    return fail("UNSUPPORTED_CONTENT", MESSAGES.facebook);
+  }
+
+  const videosIndex = segments.indexOf("videos");
+  if (videosIndex >= 0 && segments[videosIndex + 1] && FB_ID.test(segments[videosIndex + 1])) {
+    const path = segments.slice(0, videosIndex + 2).join("/");
+    return ok(`https://www.facebook.com/${path}/`, "video");
+  }
+
+  if (segments[0] === "photo" || segments[0] === "photo.php") {
+    const photoId = param("fbid");
+    if (photoId && FB_ID.test(photoId)) return ok(`https://www.facebook.com/photo/?fbid=${photoId}`, "post");
+    return fail("UNSUPPORTED_CONTENT", MESSAGES.facebook);
+  }
+
+  if (segments[0] === "permalink.php" || segments[0] === "story.php") {
+    const storyId = param("story_fbid");
+    const ownerId = param("id");
+    if (storyId && FB_TOKEN.test(storyId) && ownerId && FB_ID.test(ownerId)) {
+      return ok(`https://www.facebook.com/${segments[0]}?story_fbid=${storyId}&id=${ownerId}`, "post");
+    }
+    return fail("UNSUPPORTED_CONTENT", MESSAGES.facebook);
+  }
+
+  const postsIndex = segments.indexOf("posts");
+  if (postsIndex >= 0 && segments[postsIndex + 1] && FB_TOKEN.test(segments[postsIndex + 1])) {
+    const path = segments.slice(0, postsIndex + 2).join("/");
+    return ok(`https://www.facebook.com/${path}/`, "post");
+  }
+
+  return fail("UNSUPPORTED_CONTENT", MESSAGES.facebook);
+}
+
+function normalizeLinkedIn(url: URL): UrlValidation {
+  const host = url.hostname.toLowerCase();
+  const segments = url.pathname.split("/").filter(Boolean);
+  const ok = (normalizedUrl: string): UrlValidation => ({
+    ok: true,
+    value: {
+      platform: "linkedin",
+      platformLabel: PLATFORM_LABELS.linkedin,
+      normalizedUrl,
+      kind: "post",
+    },
+  });
+
+  if (hostMatches(host, "lnkd.in")) return fail("UNSUPPORTED_CONTENT", MESSAGES.linkedinShort);
+
+  if (segments[0] === "feed" && segments[1] === "update" && segments[2]) {
+    if (LI_URN.test(segments[2])) return ok(`https://www.linkedin.com/feed/update/${segments[2]}/`);
+    return fail("UNSUPPORTED_CONTENT", MESSAGES.linkedin);
+  }
+
+  if (segments[0] === "posts" && segments[1]) {
+    if (LI_ACTIVITY.test(segments[1])) return ok(`https://www.linkedin.com/posts/${segments[1]}`);
+    return fail("UNSUPPORTED_CONTENT", MESSAGES.linkedin);
+  }
+
+  if (segments[0] === "events" && segments[1] && FB_ID.test(segments[1])) {
+    return ok(`https://www.linkedin.com/events/${segments[1]}/`);
+  }
+
+  if (segments[0] === "pulse" && segments[1] && FB_CODE.test(segments[1])) {
+    return ok(`https://www.linkedin.com/pulse/${segments[1]}/`);
+  }
+
+  return fail("UNSUPPORTED_CONTENT", MESSAGES.linkedin);
+}
+
+/** Validate + normalize a pasted media URL. */
+export function validateMediaUrl(raw: string, extraHosts: readonly string[] = []): UrlValidation {
+  if (typeof raw !== "string") return fail("INVALID_URL", MESSAGES.invalid);
+  let candidate = raw.trim();
+  if (!candidate) return fail("INVALID_URL", MESSAGES.invalid);
+  if (candidate.length > MAX_URL_LENGTH) return fail("INVALID_URL", MESSAGES.invalid);
+  if (/[\u0000-\u001f\u007f]/.test(candidate)) return fail("INVALID_URL", MESSAGES.invalid);
+
+  if (!candidate.includes("://")) {
+    if (!/^[\w.-]+\.[a-z]{2,}(\/|$|\?)/i.test(candidate)) return fail("INVALID_URL", MESSAGES.invalid);
+    candidate = `https://${candidate}`;
+  }
+
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return fail("INVALID_URL", MESSAGES.invalid);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return fail("INVALID_URL", MESSAGES.scheme);
+  if (url.username || url.password) return fail("INVALID_URL", MESSAGES.credentials);
+  if (!url.hostname) return fail("INVALID_URL", MESSAGES.invalid);
+  if (IPV4.test(url.hostname) || url.hostname.startsWith("[")) return fail("BLOCKED_HOST", MESSAGES.host);
+  if (url.port && url.port !== "80" && url.port !== "443") return fail("BLOCKED_HOST", MESSAGES.host);
+
+  const host = url.hostname.toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) {
+    return fail("BLOCKED_HOST", MESSAGES.host);
+  }
+  const platform = detectPlatform(host, extraHosts);
+  if (!platform) return fail("UNSUPPORTED_PLATFORM", MESSAGES.platform);
+
+  if (platform === "youtube") return normalizeYouTube(url);
+  if (platform === "instagram") return normalizeInstagram(url);
+  if (platform === "pinterest") return normalizePinterest(url);
+  if (platform === "facebook") return normalizeFacebook(url);
+  if (platform === "linkedin") return normalizeLinkedIn(url);
+  return {
+    ok: true,
+    value: {
+      platform,
+      platformLabel: PLATFORM_LABELS[platform],
+      normalizedUrl: `${url.protocol}//${url.host}${url.pathname}`,
+      kind: "media",
+    },
+  };
+}
+
+/** Client-side convenience: which platform would this paste be routed to? */
+export function peekPlatform(raw: string, extraHosts: readonly string[] = []): PlatformKey | null {
+  const result = validateMediaUrl(raw, extraHosts);
+  return result.ok ? result.value.platform : null;
+}

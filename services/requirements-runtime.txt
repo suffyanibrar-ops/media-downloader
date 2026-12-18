@@ -1,0 +1,7 @@
+# Runtime-only Python dependencies for the media worker (media_core).
+# Pinned: yt-dlp[default] pulls in the matching yt-dlp-ejs release, which the
+# current YouTube extractor requires together with a JS runtime (node >= 22).
+yt-dlp[default]==2026.12.12
+# TLS/browser fingerprint impersonation. yt-dlp's Instagram extractor needs it
+# for reliable signed-out extraction of public posts (2026.07.04 rewrite).
+curl-cffi==0.13.0

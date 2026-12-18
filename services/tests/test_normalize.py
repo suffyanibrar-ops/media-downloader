@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import copy
+import dataclasses
+
+import pytest
+
+from media_core.errors import ErrorCode, MediaError
+from media_core.normalize import normalize_media, safe_https_url, safe_text
+from media_core.platforms import Platform
+
+
+def test_metadata_is_sanitized(sample_info, settings, validated):
+    media = normalize_media(sample_info, Platform.YOUTUBE, validated, settings)
+    assert "<script>" not in media["title"]
+    assert "\x07" not in media["title"]
+    assert media["title"].startswith("Test Video")
+    assert media["creator"] == "Test Channel"
+    assert media["durationSeconds"] == 212
+    assert media["thumbnailUrl"].startswith("https://i.ytimg.com/")
+    assert media["kind"] == "video"
+    assert media["isPlaylist"] is False
+
+
+def test_safe_text_and_url_helpers():
+    assert safe_text("  hello \n world  ") == "hello world"
+    assert safe_text("<b>bold</b>") == "bold"
+    assert safe_text(None) is None
+    assert safe_text("x" * 400)[:1] == "x" and len(safe_text("x" * 400)) == 300
+    assert safe_https_url("javascript:alert(1)") is None
+    assert safe_https_url("http://127.0.0.1/steal") is None
+    assert safe_https_url("https://i.ytimg.com/vi/x/hq.jpg") == "https://i.ytimg.com/vi/x/hq.jpg"
+    assert safe_https_url(None) is None
+
+
+def test_live_streams_are_rejected(sample_info, settings, validated):
+    info = copy.deepcopy(sample_info)
+    info["live_status"] = "is_live"
+    with pytest.raises(MediaError) as excinfo:
+        normalize_media(info, Platform.YOUTUBE, validated, settings)
+    assert excinfo.value.code == ErrorCode.UNSUPPORTED_CONTENT
+
+
+def test_duration_limit_is_enforced(sample_info, settings, validated):
+    info = copy.deepcopy(sample_info)
+    info["duration"] = 99_999
+    with pytest.raises(MediaError) as excinfo:
+        normalize_media(info, Platform.YOUTUBE, validated, settings)
+    assert excinfo.value.code == ErrorCode.DURATION_LIMIT
+
+
+def test_playlist_is_bounded_and_entries_link_back(settings, validated):
+    info = {
+        "_type": "playlist",
+        "title": "My playlist",
+        "playlist_count": 250,
+        "entries": [
+            {"id": "abcdefghijk", "title": "One", "duration": 100, "url": "abcdefghijk"},
+            {"id": "bcdefghijkl", "title": "Two", "duration": 200, "url": "bcdefghijkl"},
+        ]
+        + [{"id": "cdefghijklm", "title": f"N{i}", "duration": 10, "url": "cdefghijklm"} for i in range(200)],
+    }
+    media = normalize_media(info, Platform.YOUTUBE, validated, settings)
+    assert media["isPlaylist"] is True
+    assert media["itemCount"] == 250
+    assert len(media["items"]) == settings.max_playlist_items
+    assert media["items"][0]["entryUrl"] == "https://www.youtube.com/watch?v=abcdefghijk"
+    assert media["formats"] == []
+
+
+def test_gallery_items_keep_their_own_formats(settings, validated):
+    info = {
+        "title": "Carousel post",
+        "entries": [
+            {"title": "Image 1", "formats": [{"format_id": "0", "ext": "jpg", "width": 1080, "height": 1350, "filesize": 200_000}]},
+            {
+                "title": "Video 2",
+                "duration": 12,
+                "formats": [
+                    {"format_id": "v", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "width": 1280, "filesize": 2_000_000}
+                ],
+            },
+        ],
+    }
+    media = normalize_media(info, Platform.INSTAGRAM, validated, settings)
+    assert media["kind"] == "gallery"
+    assert media["itemCount"] == 2
+    assert media["formats"] == []
+    assert media["items"][0]["kind"] == "image"
+    assert media["items"][0]["formats"][0]["id"] == "e0-img-0"
+    assert media["items"][1]["kind"] == "video"
+    video_ids = [option["id"] for option in media["items"][1]["formats"]]
+    assert "e1-best" in video_ids and "e1-pv" in video_ids
+    progressive = next(option for option in media["items"][1]["formats"] if option["id"] == "e1-pv")
+    assert progressive["requiresMerge"] is False and progressive["height"] == 720
+
+
+def test_empty_formats_raise_unsupported_content(settings, validated):
+    info = {"title": "Nothing here", "formats": [{"format_id": "x", "ext": "mhtml", "vcodec": "none", "acodec": "none"}]}
+    with pytest.raises(MediaError) as excinfo:
+        normalize_media(info, Platform.PINTEREST, validated, settings)
+    assert excinfo.value.code == ErrorCode.UNSUPPORTED_CONTENT
