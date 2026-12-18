@@ -136,6 +136,14 @@ describe("URL normalization", () => {
       "https://www.pinterest.com/pin/1234567890/",
     );
     expect(normalized("https://pin.it/AbCdEf123")).toBe("https://pin.it/AbCdEf123");
+    expect(normalized("https://pin.it/L5_GtHW")).toBe("https://pin.it/L5_GtHW");
+    expect(normalized("https://pin.it/abc-def12")).toBe("https://pin.it/abc-def12");
+    expect(normalized("https://www.pinterest.com/pin/blue-lagoon--2885187256207927/")).toBe(
+      "https://www.pinterest.com/pin/2885187256207927/",
+    );
+    expect(normalized("https://pinterest.co.uk/pin/1234567890/")).toBe(
+      "https://www.pinterest.com/pin/1234567890/",
+    );
   });
 });
 
@@ -162,6 +170,9 @@ describe("rejection of unsafe or unsupported input", () => {
     ["https://www.instagram.com/", "UNSUPPORTED_CONTENT"],
     ["https://www.instagram.com/stories/someone/123/", "LOGIN_REQUIRED"],
     ["https://www.pinterest.com/board/my-board/", "UNSUPPORTED_CONTENT"],
+    ["https://pin.it/abc", "INVALID_URL"],
+    ["https://pin.it/abc!", "INVALID_URL"],
+    ["https://pin.it/AbCdEf123/extra", "INVALID_URL"],
     ["https://www.facebook.com/nasa", "UNSUPPORTED_CONTENT"],
     ["https://www.facebook.com/groups/123456789", "UNSUPPORTED_CONTENT"],
     ["https://www.facebook.com/watch/", "UNSUPPORTED_CONTENT"],
