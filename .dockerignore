@@ -27,5 +27,4 @@ Dockerfile
 .dockerignore
 fly.toml
 render.yaml
-cloudbuild.yaml
 docker-compose.yml

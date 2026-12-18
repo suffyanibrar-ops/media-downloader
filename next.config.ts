@@ -1,6 +1,10 @@
 import type { NextConfig } from "next";
 
 const isProd = process.env.NODE_ENV === "production";
+// Arena live previews embed the app on an e2b.app origin. Opt in explicitly for
+// a disposable sandbox only; production keeps the default non-embeddable policy.
+const isSandboxPreview = process.env.MEDIA_SANDBOX_PREVIEW === "1";
+const frameAncestors = isSandboxPreview ? "'self' https://*.e2b.app" : "'none'";
 
 /**
  * Split deployment: when NEXT_PUBLIC_API_BASE_URL points at a remote backend,
@@ -33,13 +37,14 @@ const contentSecurityPolicy = [
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
-  "frame-ancestors 'none'",
+  `frame-ancestors ${frameAncestors}`,
 ].join("; ");
 
 const securityHeaders = [
   { key: "Content-Security-Policy", value: contentSecurityPolicy },
   { key: "X-Content-Type-Options", value: "nosniff" },
-  { key: "X-Frame-Options", value: "DENY" },
+  // X-Frame-Options: DENY would override the preview CSP exception in browsers.
+  ...(isSandboxPreview ? [] : [{ key: "X-Frame-Options", value: "DENY" }]),
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
   { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
   { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
@@ -57,6 +62,16 @@ const nextConfig: NextConfig = {
         headers: [
           { key: "Cache-Control", value: "no-store" },
           { key: "X-Robots-Tag", value: "noindex, nofollow" },
+        ],
+      },
+      {
+        // Next applies config headers after route headers. Repeat the artifact-
+        // specific policy here so the broad rules above cannot replace it.
+        // File URLs carry a bearer token and must never leak it via Referer.
+        source: "/api/v1/jobs/:jobId/file",
+        headers: [
+          { key: "Cache-Control", value: "no-store, private" },
+          { key: "Referrer-Policy", value: "no-referrer" },
         ],
       },
     ];

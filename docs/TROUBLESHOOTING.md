@@ -1,301 +1,142 @@
-# Deployment troubleshooting guide
+# Troubleshooting
 
-Common deployment failures for MediaLift, their real cause, and the fix. Items marked
-**observed** happened during development of this repository; the rest are the failures this
-architecture can produce.
+Always collect the HTTP status, structured error `code` and `correlationId`. Server logs contain the
+safe diagnostic detail; public responses intentionally omit paths, SQL, secrets and stack traces.
 
----
+## Build and installation
 
-## Build failures
+### `npm ci` reports that the lockfile is out of sync
 
-### `DATABASE_URL is required` during `next build` (observed on Vercel)
+Use the committed Node version (`.nvmrc`, Node 22), then run `npm ci` again. If dependencies were
+intentionally changed, run `npm install` once, review both `package.json` and `package-lock.json`, and
+commit them together. Do not hand-edit lockfile integrity hashes.
 
-**Symptom**
+### Font file not found
 
-```
-Error: Failed to collect configuration for /api/capabilities
-[cause]: Error: DATABASE_URL is required   at src/db/index.ts
-> Build error occurred: Failed to collect page data for /api/capabilities
-```
+Run `node scripts/ensure-fonts.mjs`. The binary fonts in `src/app/fonts/` must be committed; the
+script can restore them from their text backups. If both forms are absent, restore the files from the
+repository rather than disabling the font check.
 
-**Cause.** The database module used to create its pool at import time and throw when `DATABASE_URL`
-was absent. `next build` imports every route module to collect page data, so any route touching
-`@/db` aborted the build. It never reproduced locally because Next loads the gitignored `.env`;
-Vercel has no `.env` and does not inject runtime secrets into the build.
+### better-sqlite3 will not load
 
-**Fix (already applied).** `src/db/index.ts` is lazy: importing it is side-effect free, the pool is
-created on first query, and a missing URL raises `DatabaseNotConfiguredError` at request time,
-which the API maps to `503 SERVICE_UNAVAILABLE`.
+Confirm that the runtime uses the same Node ABI/architecture used for installation. In Docker, use the
+root multi-stage Dockerfile; it includes the documented source-build fallback. Rebuild the image after
+changing Node versions instead of copying `node_modules` between unlike images.
 
-**Verify locally (reproduces the Vercel condition exactly):**
+## SQLite and persistence
 
-```bash
-mv .env /tmp/env.backup && env -u DATABASE_URL npm run build; echo "rc=$?"; mv /tmp/env.backup .env
-# rc=0 expected after the fix
-```
+### `/api/health` returns non-200
 
-If you still see it, some module is instantiating the pool at import time. Do not `new Pool(...)` or
-`drizzle(...)` at module scope — use the exported `db`.
+Inspect the response fields and server log:
 
-**Related messages you may see instead (all healthy):**
+- `database:false`: the file could not be opened or queried.
+- `storage.schemaOk:false`: migrations/schema are missing or incompatible.
+- `storage.writable:false`: the volume is full, read-only or not writable by the `node` user.
+- `storage.journalMode` other than `wal`: investigate the filesystem and database initialization log.
 
-* `[media] local worker not started: DATABASE_URL is not configured on this deployment` — expected
-  on a host without a job store (e.g. a frontend-only Vercel deployment).
-* `GET /api/health` → 500 with `"databaseConfigured": false` — the job API is not usable until
-  `DATABASE_URL` is set.
-* `POST /api/v1/extract` → `503 SERVICE_UNAVAILABLE` — same cause, surfaced honestly.
+Confirm the volume is mounted at the exact `SQLITE_DATABASE_PATH` parent and that free disk/inodes are
+available. Liveness can remain 200 during these failures by design.
 
-### The Vercel build succeeds but the deployed site says downloads are unavailable
+### Jobs or files disappear after restart/redeploy
 
-The page shows a notice (`data-testid="engine-notice"`) explaining that this deployment has no media
-engine. Vercel serverless cannot run yt-dlp/FFmpeg, so the downloader needs the container backend.
-Either:
+The usual cause is ephemeral storage. Set `SQLITE_DATABASE_PATH` and `MEDIA_STORAGE_DIR` on a persistent
+volume and mount that same volume on every restart. One replica is required. Do not put the database on
+object-storage FUSE or an unreliable network lock filesystem.
 
-1. deploy the `Dockerfile` to Fly.io / Railway / Render / a VPS (recommended), or
-2. keep Vercel for the UI and set `NEXT_PUBLIC_API_BASE_URL` to that backend origin,
-   `MEDIA_WORKER_DISABLED=1`, and add the Vercel origin to the backend's `MEDIA_CORS_ORIGINS`.
+### `database is locked` / `SQLITE_BUSY`
 
-### npm install warnings you can ignore (and one you cannot) on Vercel
+Check for a second application replica, another writer, or a filesystem with broken POSIX locking.
+The app sets a bounded busy timeout; it does not retry forever. Scale back to one writer and fix the
+volume rather than disabling transactions.
 
-| Warning | Status |
-| --- | --- |
-| `Unknown env config "cache-dir"` | Comes from the build environment, not this repo. `cache-dir` is not an npm setting; the valid key is `cache`. Nothing to fix in the project. |
-| `deprecated @esbuild-kit/esm-loader` / `@esbuild-kit/core-utils` | Transitive to `drizzle-kit` (latest 0.31.11 still ships them). Dev-only. |
-| `deprecated eslint@9.39.4` | `eslint-config-next@16.4.6` ships plugins whose peer ranges stop at `^9`. ESLint 10 was tried: lint passed and all 7 plugins reported correctly, but `npm ci` then flagged inconsistent peers, so the supported pair is kept. Upgrade eslint together with `eslint-config-next`. |
-| `[DEP0205] module.register() is deprecated` | Emitted by Next/Turbopack internals on Node 22. No project-side action. |
-| `install-scripts ... not yet covered by allowScripts` | Fixed: `package.json` now carries pinned `allowScripts` entries for the three reviewed esbuild versions. If a new esbuild version appears, review and add it (`npm install-scripts ls`). |
+### Restoring a backup loses recent jobs
 
-### `The "middleware" file convention is deprecated` warning
+A main-file-only copy can omit committed WAL transactions. Use SQLite online backup, or stop the writer
+and preserve the complete database/WAL state. Restore with the app stopped, then run one replica.
 
-Next.js 16 renamed the convention: use `src/proxy.ts` and export a function named `proxy` (or a
-default export). Already migrated here. If you add middleware-like logic, put it in `src/proxy.ts`;
-the matcher syntax is unchanged. Verify with a preflight:
+### `DATABASE_URL` appears in configuration validation
 
-```bash
-curl -i -X OPTIONS http://localhost:3000/api/v1/extract \
-  -H "Origin: http://127.0.0.1:3100" -H "Access-Control-Request-Method: POST"
-```
+It is unused. Remove it from the environment. MediaLift automatically creates and migrates SQLite; do
+not run `psql`, Cloud SQL proxies or PostgreSQL Drizzle commands.
 
-### `Font file not found: .../plus-jakarta-sans-latin-var.woff2` (observed on Vercel)
+## Engine and media failures
 
-**Cause.** `next/font/local` resolves the font path relative to the file that calls it. The fonts
-originally lived in `public/fonts/` and were generated locally, so the deployment repository did not
-contain them. `public/` is also the folder people most often strip or replace.
+### `EXTRACTOR_UNAVAILABLE`
 
-**Fix (already applied).** Fonts now live in `src/app/fonts/` next to the layout, are committed
-twice — the `.woff2` binary and a `.woff2.b64` text copy — and `npm run build` runs
-`scripts/ensure-fonts.mjs` first, which restores a missing binary from the text copy offline. If
-both copies are missing the build stops with exact recovery instructions.
+Verify all of the following in the **runtime** environment:
 
-**Verify.**
+- `MEDIA_SERVICES_DIR` contains `media_core/cli.py`;
+- `MEDIA_PYDEPS_DIR` contains `yt_dlp`;
+- `MEDIA_PYTHON_BIN` is executable by the unprivileged container user.
 
-```bash
-ls -la src/app/fonts            # .woff2 and .woff2.b64 for both families
-node scripts/ensure-fonts.mjs   # prints "[fonts] ready"
-```
+For local development run `bash scripts/bootstrap-runtime.sh`. The root Docker image installs these
+dependencies itself. `GET /api/capabilities` should have `engineReady:true` and `ok:true`.
 
-**If you still see it:** confirm `src/app/fonts/*.woff2` is not caught by `.gitignore` or a global
-gitignore (`git check-ignore -v src/app/fonts/*.woff2`), and that the files were actually committed
-(`git ls-files src/app/fonts`).
+### Merge/convert options are absent or MP3 is unavailable
 
-### `DATABASE_URL is required`
+FFmpeg was not found or is not executable. Install FFmpeg **and ffprobe**, or set
+`MEDIA_FFMPEG_PATH` and `MEDIA_FFPROBE_PATH` to absolute executable paths. Restart the process after
+changing them. Single-file source formats can remain available without FFmpeg; merge/transcode options
+are intentionally hidden rather than offered with a guaranteed failure.
 
-`src/db/index.ts` throws when `DATABASE_URL` is missing. Set it in the hosting provider, or in
-`.env` for local development. CI sets a syntactically valid placeholder because the build never
-connects.
+### `CONTENT_UNAVAILABLE`, `LOGIN_REQUIRED` or `PRIVATE_CONTENT`
 
-### `Unknown env config "cache-dir"` (npm warning)
+The source deleted/region-blocked the media, issued a verification challenge, or requires authorization.
+The app does not bypass these controls. Test with a public/owner-authorized URL from the same network as
+the server; a successful browser session on your laptop does not prove the datacenter IP can access it.
 
-**Cause.** Something exports an npm configuration key that does not exist. The valid npm key is
-`cache`; `cache-dir` is not an npm setting (it is a pnpm/yarn-adjacent spelling). npm ≥ 11 prints
-this warning for unknown `npm_config_*` environment variables or unknown `.npmrc` keys.
+### `TIMEOUT`, truncated output or `FFMPEG_FAILURE`
 
-**Find it.**
+Check source responsiveness, CPU/memory, free disk and the configured extraction/download timeouts.
+The worker kills the entire engine process group on cancellation/timeout. Output must be a non-empty
+regular file and pass the configured stream/duration integrity checks. Retry only with a valid public
+source and adequate resources.
 
-```bash
-env | grep -i npm_config        # e.g. npm_config_cache_dir=...
-npm config ls -l | grep -i cache
-```
+## API and browser
 
-**Fix.** Remove the offending variable/key, or rename it: `NPM_CONFIG_CACHE=/tmp/.npm` (or
-`cache=/tmp/.npm` in `~/.npmrc`). This repository's `.npmrc` only contains valid keys, so the
-warning never originates here.
+### `JOB_UNAUTHORIZED`
 
-### `Ignored build scripts: esbuild` (observed when a global `ignore-scripts=true` is set)
+Use the exact `jobToken` returned by the extract call in `X-Job-Token`. Query tokens are accepted only
+for `GET|HEAD /file`. Tokens are not recoverable from the database; create a new job if the token is lost.
 
-**Cause.** npm skipped lifecycle scripts, so esbuild's `postinstall` did not run.
+### `JOB_STATE_CONFLICT`
 
-**Does it break the build?** No. esbuild ships its binary in the platform package
-(`@esbuild/linux-x64`), which is installed regardless; esbuild resolves that binary at runtime.
-Verified in this repo: `node -e "require('esbuild').transformSync('const x=1')"` works even with
-scripts skipped. Vitest/Vite builds are unaffected.
+The job changed state before the request arrived. Downloads start only from `ready`; only active/ready
+jobs can be cancelled. Poll the current job instead of retrying a stale transition indefinitely.
 
-**Fix.** The project `.npmrc` now sets `ignore-scripts=false`, which overrides user/global config.
-If you still see it, run `npm rebuild esbuild` once (do not blanket-approve every dependency:
-esbuild is the only package here that uses an install script).
+### `RATE_LIMITED` or `QUEUE_OVERLOAD`
 
-### Build runs out of memory / times out on a small host
+Wait for `Retry-After` and for active jobs to finish. Check duplicate submissions, per-client active and
+hourly limits, and the global active ceiling. If `TRUST_PROXY=1`, ensure only a trusted proxy can set
+forwarding headers; otherwise clients can evade or accidentally share rate-limit identities.
 
-`next build` peaks around 1 GB. Use a host with ≥ 2 GB, or build the Docker image in CI and push it.
+### Browser requests fail only in a split deployment
 
----
+Build the UI with the exact backend origin in `NEXT_PUBLIC_API_BASE_URL`. On the backend set
+`MEDIA_CORS_ORIGINS` to the exact UI origin, without a path or trailing slash. Use separate UI/backend
+builds and persistent backend storage. Check preflight responses and browser console CORS errors.
 
-## Runtime failures
+### Ranges or downloads behave differently through a proxy
 
-### `/api/health` returns `{"ok":false,"database":false}`
+Ensure the proxy forwards `Range`, `HEAD`, `Content-Range`, `Content-Length` and `Content-Disposition`,
+does not buffer/transform the media, and does not strip authorization query parameters. Test the app
+directly first, then the proxy. The production lifecycle suite covers 200, 206, 416, GET and HEAD.
 
-Postgres is unreachable from the app. Check `DATABASE_URL`, the database's health, and for managed
-providers whether the app's IP is allowed (Fly: `fly postgres attach`; Render: the blueprint injects
-the connection string).
+## Tests
 
-### `/api/health` is fine but `engine` is `false`, jobs fail with `EXTRACTOR_UNAVAILABLE`
+### Python FFmpeg tests are skipped
 
-The Python engine is not present where the server looks for it. Locally run
-`bash scripts/bootstrap-runtime.sh`. In Docker, the image installs deps to `/opt/media/pydeps`;
-make sure `MEDIA_PYDEPS_DIR=/opt/media/pydeps` and `MEDIA_SERVICES_DIR=/app/services` are set (the
-image sets them).
+Install real FFmpeg/ffprobe or set their explicit paths, then rerun `npm run test:py`. CI installs
+FFmpeg and runs these tests. The deterministic Node lifecycle fixture does not need FFmpeg and must not
+be described as real-media verification.
 
-### Jobs stay in `queued` forever
+### Browser tests contacted a real platform unexpectedly
 
-The worker is not running. Causes: `MEDIA_WORKER_DISABLED=1` on the host that owns the queue, the
-platform sleeps/suspends the instance (Render free tier, Fly with `auto_stop_machines`), or the
-server crashed. Logs show `[media] local worker local-<pid>-<id> started`. Set
-`MEDIA_WORKER_CONCURRENCY` ≥ 1, keep the machine running, and check the process log.
+Use `npm run test:browser`, not a bare `npm run test:e2e` against an arbitrary real server. The runner
+starts an isolated production server with `tests/fixtures/e2e-stub`. Only `REAL_E2E=1` opts into external
+platform access and uses the configured real runtime.
 
-### YouTube lists very few formats or warns about JS challenges
+### The test port is already in use
 
-No supported JavaScript runtime. Install Node ≥ 22 (or Deno ≥ 2.3) so it is on the server's `PATH`;
-`GET /api/capabilities` shows `"jsRuntime": "node"`. The Docker image includes Node 22.
-
-### Instagram jobs return `RATE_LIMITED`
-
-Meta is throttling the server's egress IP. This was observed from the sandbox used to build the
-project. It is reported honestly, not bypassed. Mitigations: different egress IP, lower job rate, or
-wait. `curl_cffi` must be installed for the impersonation path (`capabilities.impersonation`).
-
-### `FFMPEG_FAILURE`
-
-FFmpeg/ffprobe missing, or the stream pair cannot be muxed. The engine already falls back to
-Matroska for exotic codec pairs. Check `MEDIA_FFMPEG_PATH`, or that the image installed `ffmpeg`.
-
-### `STORAGE_LIMIT` / `FILE_TOO_LARGE`
-
-The volume holding `MEDIA_STORAGE_DIR` is below the required free space, or the result exceeds
-`MEDIA_MAX_FILESIZE_BYTES`. Add a volume, prune old jobs (`POST /api/internal/maintenance`), or
-lower the cap.
-
-### Jobs recover to `failed` with `TIMEOUT` after a deploy
-
-Expected behaviour: the instance died mid-job. Crash recovery requeues an abandoned job while it
-still has `MEDIA_MAX_ATTEMPTS`; once exhausted the job fails honestly. Jobs are not silently retried
-forever.
-
----
-
-## Split-deployment (Vercel UI + Docker backend) issues
-
-### Browser console: `blocked by CORS policy`
-
-* Backend must list the exact UI origin in `MEDIA_CORS_ORIGINS` (`https://app.example.com`, no
-  trailing slash, scheme included).
-* Check the preflight by hand:
-
-  ```bash
-  curl -i -X OPTIONS https://api.example.com/api/v1/extract \
-    -H "Origin: https://app.example.com" \
-    -H "Access-Control-Request-Method: POST" \
-    -H "Access-Control-Request-Headers: content-type,x-job-token"
-  ```
-
-  Expect `204` plus `access-control-allow-origin`.
-
-### `Refused to connect ... because it violates the Content Security Policy`
-
-`NEXT_PUBLIC_API_BASE_URL` was not set when the UI was **built** (it is inlined into the bundle and
-into the CSP). Set it in the build environment and redeploy.
-
-### UI shows "We could not reach the download service"
-
-The backend is unreachable from the browser: wrong URL, backend asleep, or TLS problem. Confirm
-`curl https://api.example.com/api/health` from your machine, then check `NEXT_PUBLIC_API_BASE_URL`
-(no trailing slash needed, `https://` required).
-
-### The UI host also tries to run jobs
-
-Set `MEDIA_WORKER_DISABLED=1` on the UI host. On Vercel this is automatic (`VERCEL=1` is detected),
-but an explicit flag keeps other hosts honest. Check `/api/capabilities` → `worker.enabled`.
-
----
-
-## Database issues
-
-### `relation "media_jobs" does not exist`
-
-The schema was never applied. Either
-
-```bash
-npx drizzle-kit push --force          # from a machine with DATABASE_URL pointing at the database
-# or, for a brand-new database only:
-psql "$DATABASE_URL" -f drizzle/0000_init.sql
-```
-
-### `column ... does not exist` after upgrading
-
-Apply the schema again (`npx drizzle-kit push --force`); the project's migrations live in
-`drizzle/`. Never edit production tables by hand.
-
----
-
-## Docker issues
-
-### Container exits immediately
-
-Check `docker logs <container>`. Usual cause: `DATABASE_URL` missing (the app throws at first DB
-access).
-
-### Healthcheck fails but the app works in a browser
-
-The image's healthcheck hits `http://127.0.0.1:${PORT}/api/health`, which returns **500** when
-Postgres is unreachable. Fix the database link first.
-
-### Files disappear after a redeploy
-
-Temporary media is stored in the container unless a volume is mounted at `/var/lib/media`. Mount a
-volume (Fly `[[mounts]]`, compose `media-storage:/var/lib/media`, Render disk). Job rows survive in
-Postgres regardless; expired jobs are cleaned either way.
-
-### `permission denied` writing to `/var/lib/media/jobs`
-
-The image runs as the non-root `node` user (uid 1000). If you bind-mount a host directory, make it
-writable by that uid: `chown -R 1000:1000 ./media`.
-
----
-
-## Local development issues
-
-### `next: not found` / install fails
-
-Use Node 22 (`nvm use` reads `.nvmrc`) and `npm ci` (lockfile is authoritative). If the lockfile and
-`package.json` disagree, run `npm install` once and commit the updated lockfile.
-
-### Playwright: `libnspr4.so: cannot open shared object file` or `Executable doesn't exist`
-
-Browser system libraries are missing, or the browser cache was cleared. Run
-`npx playwright install --with-deps chromium` (needs root for the `--with-deps` part).
-
-### Playwright tests fail only in the "keyboard" spec
-
-That spec creates a real job, which requires the Python engine to be importable. In CI we run
-`bash scripts/bootstrap-runtime.sh --python-only` first. Locally, run the full bootstrap.
-
----
-
-## Getting more information
-
-* Server logs: `[media]` lines include a correlation ID, job id, error code and sanitized detail.
-  Stack traces never reach the browser.
-* Job diagnostics: `SELECT status, error_code, error_message, error_detail FROM media_jobs WHERE id = '…';`
-* Engine state: `GET /api/capabilities`, `GET /api/v1/health/platforms`.
-* Live probe: `PYTHONPATH=services python3 services/healthcheck.py` (contacts platforms).
-* Cleanup/recovery on demand: `POST /api/internal/maintenance` with `X-Maintenance-Token`
-  (requires `MEDIA_MAINTENANCE_TOKEN`).
+Set `E2E_PORT` to a free port for `test:sqlite` or `test:browser`. The runners refuse to kill unrelated
+servers and always clean up the process they started.

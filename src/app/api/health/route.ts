@@ -5,6 +5,7 @@ import { db, databaseInitializationError, isDatabaseConfigured, schemaTablesPres
 import { eq, sql } from "drizzle-orm";
 
 import { config } from "@/server/config";
+import { getWorker } from "@/server/worker";
 import { healthProbe } from "@/db/schema";
 
 export const dynamic = "force-dynamic";
@@ -19,15 +20,17 @@ export const runtime = "nodejs";
  *  - the database accepts writes (probe row updated in a transaction).
  *
  * A database file merely existing is NOT reported as healthy: any failed
- * check flips `ok`/`database` to false and the route returns 500. Responses
- * never contain filesystem paths, environment values or credentials.
+ * check flips the relevant field and `ok` to false and the route returns 500.
+ * The supported all-in-one service also requires engine files and its enabled
+ * worker. Responses never contain filesystem paths, environment values or credentials.
  */
 export async function GET() {
   const started = Date.now();
 
-  // The embedded store is always "configured"; the meaningful question is
-  // whether it opened, answers queries, has its schema and accepts writes.
-  const databaseConfigured = true;
+  // The embedded store needs no URL; readiness means it actually opened,
+  // migrated, answers queries, has its schema and accepts writes.
+  const initialized = isDatabaseConfigured();
+  const databaseConfigured = initialized;
   let database = false;
   let schemaOk = false;
   let writable = false;
@@ -35,8 +38,9 @@ export async function GET() {
   let latencyMs: number | null = null;
   let error: string | null = null;
 
-  if (!isDatabaseConfigured()) {
-    error = databaseInitializationError() ?? "database not initialized yet";
+  if (!initialized) {
+    console.error("[media] SQLite initialization failed", databaseInitializationError());
+    error = "The SQLite job store could not be initialized.";
   } else {
     try {
       const probeStarted = Date.now();
@@ -46,7 +50,7 @@ export async function GET() {
       const client = sqliteClient();
       if (client && database) {
         const tables = schemaTablesPresent(client);
-        schemaOk = tables.mediaJobs && tables.platformHealthEvents;
+        schemaOk = tables.mediaJobs && tables.platformHealthEvents && tables.healthProbe;
         journalMode = String(client.pragma("journal_mode", { simple: true }) ?? "");
 
         // Write probe: upsert the single health_probe row inside a synchronous
@@ -65,7 +69,9 @@ export async function GET() {
 
       latencyMs = Date.now() - probeStarted;
     } catch (cause) {
-      error = cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
+      // Details can contain filesystem paths; keep them in server logs only.
+      console.error("[media] SQLite readiness check failed", cause);
+      error = "The SQLite readiness check failed.";
       database = false;
     }
   }
@@ -73,11 +79,22 @@ export async function GET() {
   const enginePresent =
     existsSync(path.join(config.servicesDir, "media_core", "cli.py")) &&
     existsSync(path.join(config.pythonDepsDir, "yt_dlp"));
-  const serverless = process.env.VERCEL === "1" || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
-  // The worker only runs when it is enabled, not serverless, and the store is ready.
-  const worker = config.workerEnabled && !serverless && isDatabaseConfigured();
+  const serverless =
+    process.env.VERCEL === "1" ||
+    process.env.NETLIFY === "true" ||
+    Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+  // Report the actual loop state, not merely a feature flag.
+  const worker = getWorker().isRunning();
 
-  const ok = database && schemaOk && writable;
+  // Readiness is for the supported all-in-one service. Do not route new jobs
+  // to a host whose engine is absent or whose enabled worker is not running.
+  // Frontend-only hosts should use the separate-UI deployment and backend health.
+  const ok =
+    database &&
+    schemaOk &&
+    writable &&
+    enginePresent &&
+    (worker || !config.workerEnabled);
 
   return Response.json(
     {
@@ -86,7 +103,7 @@ export async function GET() {
       databaseConfigured,
       storage: {
         type: "embedded-sqlite",
-        initialized: isDatabaseConfigured(),
+        initialized,
         schemaOk,
         writable,
         journalMode,

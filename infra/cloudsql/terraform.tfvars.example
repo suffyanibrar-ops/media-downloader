@@ -1,8 +1,0 @@
-project_id = "YOUR_GOOGLE_CLOUD_PROJECT_ID"
-region = "europe-west1"
-sql_instance_name = "medialift-db"
-database_name = "medialift"
-database_user = "medialift"
-sql_tier = "db-f1-micro"
-delection_protection = true
-runtime_service_account = ""

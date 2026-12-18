@@ -413,7 +413,11 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
     if not (videos or muxed):
         options = [option for option in options if option["id"] != f"{prefix}best"]
 
-    return options[:12]
+    # Never offer a job the current runtime cannot perform. Progressive files
+    # and source audio remain available without FFmpeg; merges and MP3 conversion
+    # do not. Filter before applying the display cap so audio options are not lost.
+    runnable = [option for option in options if has_ffmpeg or not option.get("requiresMerge")]
+    return runnable[:12]
 
 
 def find_option(options: list[dict[str, Any]], option_id: str) -> dict[str, Any] | None:

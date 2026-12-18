@@ -37,7 +37,7 @@ export const ERROR_MESSAGES: Record<ErrorCodeValue, string> = {
     "That does not look like a valid link. Paste a full https:// link to a supported post or video.",
   BLOCKED_HOST: "This address points to a private or internal destination and cannot be fetched.",
   UNSUPPORTED_PLATFORM:
-    "This platform is not supported. We currently support YouTube, Instagram and Pinterest links.",
+    "This platform is not supported. We currently support YouTube, Instagram, Pinterest, Facebook and LinkedIn links.",
   UNSUPPORTED_CONTENT: "This link does not contain downloadable media we can access.",
   PRIVATE_CONTENT:
     "This content is private. Only public or owner-authorized media can be processed.",
@@ -131,51 +131,38 @@ export function isErrorCode(value: unknown): value is ErrorCodeValue {
   return typeof value === "string" && value in ERROR_MESSAGES;
 }
 
-/** Postgres/pg error codes that mean "the database is not reachable right now". */
-const DATABASE_DOWN_CODES = new Set([
-  "ECONNREFUSED",
-  "ENOTFOUND",
-  "ETIMEDOUT",
-  "ECONNRESET",
-  "EHOSTUNREACH",
-  "EPIPE",
-  "57P01", // admin_shutdown
-  "57P02", // crash_shutdown
-  "57P03", // cannot_connect_now
-  "08000", // connection_exception
-  "08003", // connection_does_not_exist
-  "08006", // connection_failure
+const RETRYABLE_SQLITE_CODES = new Set(["SQLITE_BUSY", "SQLITE_LOCKED"]);
+const SQLITE_CODES = new Set([
+  ...RETRYABLE_SQLITE_CODES,
+  "SQLITE_CANTOPEN",
+  "SQLITE_IOERR",
+  "SQLITE_READONLY",
+  "SQLITE_CORRUPT",
+  "SQLITE_NOTADB",
+  "SQLITE_FULL",
 ]);
 
-function isDatabaseUnavailable(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  // src/db is dependency-light on purpose: match by name so this module does not
-  // pull the pg driver into places that only need error types.
-  if (error.name === "DatabaseNotConfiguredError") return true;
-  const code = (error as { code?: unknown }).code;
-  if (typeof code === "string" && DATABASE_DOWN_CODES.has(code)) return true;
-  const message = error.message.toLowerCase();
-  return (
-    message.includes("timeout exceeded when trying to connect") ||
-    message.includes("connection terminated unexpectedly") ||
-    message.includes("terminating connection due to administrator command") ||
-    message.includes("password authentication failed")
-  );
+function sqliteErrorCode(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  const direct = (error as { code?: unknown }).code;
+  if (typeof direct === "string" && SQLITE_CODES.has(direct)) return direct;
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause instanceof Error) {
+    const nested = (cause as { code?: unknown }).code;
+    if (typeof nested === "string" && SQLITE_CODES.has(nested)) return nested;
+  }
+  return error.name === "DatabaseInitializationError" ? "SQLITE_INIT" : null;
 }
 
-/**
- * Normalise anything thrown by a route handler into a safe, structured error.
- * Keeps unexpected failures at 500, but reports configuration/connectivity
- * problems for what they are (503) instead of a generic server error.
- */
+/** Normalise route failures into safe errors; SQLite outages are 503, not 500. */
 export function toAppError(error: unknown): AppError {
   if (error instanceof AppError) return error;
-  if (isDatabaseUnavailable(error)) {
-    const detail =
-      error instanceof Error && error.name === "DatabaseNotConfiguredError"
-        ? "DATABASE_URL is not configured on this deployment"
-        : `database unreachable: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`;
-    return new AppError(ErrorCode.SERVICE_UNAVAILABLE, { detail, retryable: true });
+  const databaseCode = sqliteErrorCode(error);
+  if (databaseCode) {
+    return new AppError(ErrorCode.SERVICE_UNAVAILABLE, {
+      detail: `SQLite job store unavailable (${databaseCode}): ${error instanceof Error ? error.message : String(error)}`,
+      retryable: RETRYABLE_SQLITE_CODES.has(databaseCode),
+    });
   }
   if (error instanceof Error) {
     return new AppError(ErrorCode.INTERNAL_ERROR, { detail: `${error.name}: ${error.message}` });

@@ -11,6 +11,7 @@ import { downloadMedia, extractMedia, killAllChildren, type ProgressEvent } from
 import { AppError, ErrorCode } from "./errors";
 import {
   getJobRow,
+  isJobId,
   jobDir,
   recordHealthEvent,
   removeJobFiles,
@@ -43,6 +44,39 @@ type ClaimedJob = {
   createdAt: Date | string;
   startedAt: Date | string | null;
 };
+
+type JobPatch = Parameters<typeof updateJob>[1];
+const EXTRACTION_STATES: JobStatus[] = ["extracting"];
+const DOWNLOAD_STATES: JobStatus[] = ["downloading", "processing"];
+
+/** Every attempt gets isolated files, so a fenced worker cannot delete a retry's data. */
+function attemptDir(job: Pick<ClaimedJob, "id" | "attempts">): string {
+  return path.join(jobDir(job.id), `attempt-${Math.max(1, job.attempts)}`);
+}
+
+async function removeAttemptFiles(job: Pick<ClaimedJob, "id" | "attempts">): Promise<void> {
+  await fs.rm(attemptDir(job), { recursive: true, force: true });
+}
+
+/**
+ * Fence worker writes by ownership *and* expected state. A cancelled job or a
+ * job recovered by another worker can therefore never be overwritten by this
+ * process, even if its engine subprocess finishes at the same time.
+ */
+async function updateOwnedJob(jobId: string, patch: JobPatch, states: JobStatus[]) {
+  const [row] = await db
+    .update(mediaJobs)
+    .set({ ...patch, updatedAt: new Date() })
+    .where(
+      and(
+        eq(mediaJobs.id, jobId),
+        eq(mediaJobs.workerId, WORKER_ID),
+        inArray(mediaJobs.status, states),
+      ),
+    )
+    .returning();
+  return row ?? null;
+}
 
 const toMillis = (value: Date | string | null): number | null => {
   if (!value) return null;
@@ -190,10 +224,54 @@ async function recordFailure(
     error instanceof AppError
       ? error
       : new AppError(ErrorCode.INTERNAL_ERROR, { detail: String(error) });
+  const ownedStates = requeueStatus === "queued" ? EXTRACTION_STATES : DOWNLOAD_STATES;
 
   if (appError.code === ErrorCode.JOB_CANCELLED) {
+    await removeAttemptFiles(job);
     return; // the DELETE route already persisted the cancelled state
   }
+
+  // Only transient failures are retried, and only up to maxAttempts. Permanent
+  // failures (private content, login walls, unsupported media) fail immediately.
+  const retry = appError.retryable && job.attempts < config.maxAttempts;
+  const updated = retry
+    ? await updateOwnedJob(
+        job.id,
+        {
+          status: requeueStatus,
+          stage: "Retrying after a temporary failure",
+          workerId: null,
+          errorCode: null,
+          errorMessage: null,
+          errorDetail: null,
+          progress: {
+            stage: "queued",
+            indeterminate: true,
+            detail: "Retrying after a temporary failure",
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        ownedStates,
+      )
+    : await updateOwnedJob(
+        job.id,
+        {
+          status: "failed",
+          stage: null,
+          workerId: null,
+          errorCode: appError.code,
+          errorMessage: appError.userMessage,
+          errorDetail: appError.detail?.slice(0, 4000) ?? null,
+          expiresAt: new Date(Date.now() + 5 * 60 * 1000),
+          progress: null,
+        },
+        ownedStates,
+      );
+
+  // A cancellation, shutdown or recovery won the race. This attempt is fenced;
+  // only remove its own directory, never a newer attempt's files.
+  await removeAttemptFiles(job);
+  if (!updated) return;
 
   await recordHealthEvent({
     platform: job.platform,
@@ -203,85 +281,58 @@ async function recordFailure(
     queueDelayMs,
   });
 
-  // Only transient failures are retried, and only up to maxAttempts. Permanent
-  // failures (private content, login walls, unsupported media) fail immediately.
-  if (appError.retryable && job.attempts < config.maxAttempts) {
-    await updateJob(job.id, {
-      status: requeueStatus,
-      stage: "Retrying after a temporary failure",
-      workerId: null,
-      errorCode: null,
-      errorMessage: null,
-      errorDetail: null,
-      progress: {
-        stage: "queued",
-        indeterminate: true,
-        detail: "Retrying after a temporary failure",
-        updatedAt: new Date().toISOString(),
-      },
-    });
-    await sleep(2000);
-    return;
-  }
-
-  await updateJob(job.id, {
-    status: "failed",
-    stage: null,
-    workerId: null,
-    errorCode: appError.code,
-    errorMessage: appError.userMessage,
-    errorDetail: appError.detail?.slice(0, 4000) ?? null,
-    expiresAt: new Date(Date.now() + 5 * 60 * 1000),
-    progress: null,
-  });
-  await removeJobFiles(job.id);
+  if (retry) await sleep(2000);
 }
 
 async function processExtraction(job: ClaimedJob): Promise<void> {
-  const dir = jobDir(job.id);
-  await fs.mkdir(dir, { recursive: true });
   const controller = new AbortController();
   inFlight.set(job.id, { controller, operation: "extract" });
   const stopWatch = watchCancellation(job.id, controller);
+  const dir = attemptDir(job);
   const started = Date.now();
   const startedAt = toMillis(job.startedAt);
   const createdAt = toMillis(job.createdAt);
   const queueDelayMs = startedAt !== null && createdAt !== null ? Math.max(0, startedAt - createdAt) : null;
   try {
+    await fs.mkdir(dir, { recursive: true });
     const media = await extractMedia(job.normalizedUrl, {
       resultFile: path.join(dir, "extract.json"),
       signal: controller.signal,
       timeoutMs: config.extractTimeoutMs,
     });
-    const fresh = await getJobRow(job.id);
-    if (!fresh || fresh.status === "cancelled") {
-      await removeJobFiles(job.id);
+    const updated = await updateOwnedJob(
+      job.id,
+      {
+        status: "ready",
+        stage: null,
+        workerId: null,
+        media: media as unknown as MediaPayload,
+        progress: {
+          stage: "ready",
+          percent: 100,
+          indeterminate: false,
+          detail: "Metadata extracted",
+          updatedAt: new Date().toISOString(),
+        },
+        expiresAt: new Date(Date.now() + config.jobTtlMs),
+        durationMs: Date.now() - started,
+        errorCode: null,
+        errorMessage: null,
+        errorDetail: null,
+      },
+      EXTRACTION_STATES,
+    );
+    if (!updated) {
+      await removeAttemptFiles(job);
       return;
     }
-    await updateJob(job.id, {
-      status: "ready",
-      stage: null,
-      media: media as unknown as MediaPayload,
-      progress: {
-        stage: "ready",
-        percent: 100,
-        indeterminate: false,
-        detail: "Metadata extracted",
-        updatedAt: new Date().toISOString(),
-      },
-      expiresAt: new Date(Date.now() + config.jobTtlMs),
-      durationMs: Date.now() - started,
-      errorCode: null,
-      errorMessage: null,
-      errorDetail: null,
-    });
     await recordHealthEvent({
       platform: job.platform,
       operation: "extract",
       outcome: "success",
       durationMs: Date.now() - started,
       queueDelayMs,
-      extractorVersion: typeof media.extractor === "string" ? media.extractor : null,
+      extractorVersion: typeof media.extractorVersion === "string" ? media.extractorVersion : null,
     });
   } catch (error) {
     await recordFailure(job, error, "queued", "extract", queueDelayMs);
@@ -298,63 +349,48 @@ function sanitizeDisplayName(name: string, fallbackExt: string): string {
 }
 
 async function processDownload(job: ClaimedJob): Promise<void> {
-  const row = await getJobRow(job.id);
-  if (!row) return;
-  const dir = jobDir(job.id);
-  await fs.mkdir(dir, { recursive: true });
-
+  const controller = new AbortController();
+  inFlight.set(job.id, { controller, operation: "download" });
+  const stopWatch = watchCancellation(job.id, controller);
+  const dir = attemptDir(job);
+  const started = Date.now();
   const startedAt = toMillis(job.startedAt);
   const createdAt = toMillis(job.createdAt);
   const queueDelayMs = startedAt !== null && createdAt !== null ? Math.max(0, startedAt - createdAt) : null;
 
-  const selected = (row.selectedFormat ?? null) as FormatOption | null;
-  if (!selected || typeof selected.id !== "string") {
-    await recordFailure(
-      job,
-      new AppError(ErrorCode.FORMAT_UNAVAILABLE, { detail: "no selected format on job row" }),
-      "downloading",
-      "download",
-      queueDelayMs,
-    );
-    return;
-  }
-
-  const controller = new AbortController();
-  inFlight.set(job.id, { controller, operation: "download" });
-  const stopWatch = watchCancellation(job.id, controller);
-  const started = Date.now();
-
   let pending: ProgressSnapshot | null = null;
-  let flushing = false;
   let lastWrite = 0;
   let switchedToProcessing = false;
+  let acceptProgress = true;
+  let flushChain = Promise.resolve();
 
-  const flush = async (force = false) => {
-    if (!pending || flushing) return;
-    if (!force && Date.now() - lastWrite < 600) return;
-    flushing = true;
+  const flush = (force = false): Promise<void> => {
+    if (!pending || (!force && Date.now() - lastWrite < 600)) return flushChain;
     const snapshot = pending;
     pending = null;
     lastWrite = Date.now();
-    try {
-      const patch: Parameters<typeof updateJob>[1] = { progress: snapshot };
-      if (snapshot.stage === "processing" && !switchedToProcessing) {
-        switchedToProcessing = true;
-        patch.status = "processing";
-        patch.stage = "Processing media";
-      }
-      await updateJob(job.id, patch);
-    } catch {
-      /* progress is best-effort */
-    } finally {
-      flushing = false;
-    }
+    flushChain = flushChain
+      .then(async () => {
+        const patch: JobPatch = { progress: snapshot };
+        if (snapshot.stage === "processing" && !switchedToProcessing) {
+          switchedToProcessing = true;
+          patch.status = "processing";
+          patch.stage = "Processing media";
+        }
+        const updated = await updateOwnedJob(job.id, patch, DOWNLOAD_STATES);
+        if (!updated) controller.abort();
+      })
+      .catch(() => {
+        // Progress is best-effort; the final guarded state transition is not.
+      });
+    return flushChain;
   };
 
   const onProgress = (event: ProgressEvent) => {
+    if (!acceptProgress) return;
     pending = {
       stage: event.stage,
-      percent: typeof event.percent === "number" ? event.percent : null,
+      percent: typeof event.percent === "number" && Number.isFinite(event.percent) ? event.percent : null,
       downloadedBytes: event.downloadedBytes,
       totalBytes: event.totalBytes ?? null,
       indeterminate: event.indeterminate ?? event.percent == null,
@@ -367,6 +403,22 @@ async function processDownload(job: ClaimedJob): Promise<void> {
   const flushTimer = setInterval(() => void flush(), 600);
 
   try {
+    await fs.mkdir(dir, { recursive: true });
+    const row = await getJobRow(job.id);
+    if (!row || row.workerId !== WORKER_ID || !DOWNLOAD_STATES.includes(row.status as JobStatus)) return;
+
+    const selected = (row.selectedFormat ?? null) as FormatOption | null;
+    if (!selected || typeof selected.id !== "string") {
+      await recordFailure(
+        job,
+        new AppError(ErrorCode.FORMAT_UNAVAILABLE, { detail: "no selected format on job row" }),
+        "downloading",
+        "download",
+        queueDelayMs,
+      );
+      return;
+    }
+
     const result = await downloadMedia({
       url: job.normalizedUrl,
       optionId: selected.id,
@@ -382,41 +434,63 @@ async function processDownload(job: ClaimedJob): Promise<void> {
       onProgress,
     });
 
-    const fresh = await getJobRow(job.id);
-    if (!fresh || fresh.status === "cancelled") {
-      await removeJobFiles(job.id);
+    // Stop late file-reader events and drain ordered progress writes before the
+    // terminal transition, preventing an old progress write landing afterwards.
+    acceptProgress = false;
+    await flush(true);
+    await flushChain;
+
+    const resolvedDir = await fs.realpath(dir);
+    const resolvedStored = await fs.realpath(path.resolve(dir, result.storedPath));
+    if (!resolvedStored.startsWith(resolvedDir + path.sep)) {
+      throw new AppError(ErrorCode.INTERNAL_ERROR, { detail: "engine returned a path outside the attempt directory" });
+    }
+    const stats = await fs.stat(resolvedStored);
+    if (!stats.isFile() || stats.size === 0) {
+      throw new AppError(ErrorCode.EXTRACTOR_FAILURE, {
+        message: "The media engine produced an empty or invalid file.",
+        detail: "stored output is not a non-empty regular file",
+        retryable: true,
+      });
+    }
+
+    const rawExt = path.extname(resolvedStored).replace(".", "").toLowerCase() || selected.container || "bin";
+    const ext = rawExt.replace(/[^a-z0-9]/g, "").slice(0, 10) || "bin";
+    const mimeType =
+      typeof result.mimeType === "string" && /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i.test(result.mimeType)
+        ? result.mimeType
+        : "application/octet-stream";
+    const updated = await updateOwnedJob(
+      job.id,
+      {
+        status: "completed",
+        stage: null,
+        workerId: null,
+        storedPath: resolvedStored,
+        fileName: sanitizeDisplayName(typeof result.fileName === "string" ? result.fileName : "", ext),
+        fileSize: stats.size,
+        mimeType,
+        outputInfo: result.outputInfo ?? null,
+        progress: {
+          stage: "completed",
+          percent: 100,
+          indeterminate: false,
+          detail: "File ready",
+          updatedAt: new Date().toISOString(),
+        },
+        completedAt: new Date(),
+        durationMs: Date.now() - started,
+        expiresAt: new Date(Date.now() + config.jobTtlMs),
+        errorCode: null,
+        errorMessage: null,
+        errorDetail: null,
+      },
+      DOWNLOAD_STATES,
+    );
+    if (!updated) {
+      await removeAttemptFiles(job);
       return;
     }
-
-    const resolvedStored = path.resolve(result.storedPath);
-    const resolvedDir = path.resolve(dir);
-    if (!resolvedStored.startsWith(resolvedDir + path.sep)) {
-      throw new AppError(ErrorCode.INTERNAL_ERROR, { detail: "engine returned a path outside the job directory" });
-    }
-
-    const ext = path.extname(resolvedStored).replace(".", "").toLowerCase() || selected.container || "bin";
-    await updateJob(job.id, {
-      status: "completed",
-      stage: null,
-      storedPath: resolvedStored,
-      fileName: sanitizeDisplayName(result.fileName ?? "", ext),
-      fileSize: result.sizeBytes,
-      mimeType: result.mimeType,
-      outputInfo: result.outputInfo ?? null,
-      progress: {
-        stage: "completed",
-        percent: 100,
-        indeterminate: false,
-        detail: "File ready",
-        updatedAt: new Date().toISOString(),
-      },
-      completedAt: new Date(),
-      durationMs: Date.now() - started,
-      expiresAt: new Date(Date.now() + config.jobTtlMs),
-      errorCode: null,
-      errorMessage: null,
-      errorDetail: null,
-    });
     await recordHealthEvent({
       platform: job.platform,
       operation: "download",
@@ -425,6 +499,9 @@ async function processDownload(job: ClaimedJob): Promise<void> {
       queueDelayMs,
     });
   } catch (error) {
+    acceptProgress = false;
+    pending = null;
+    await flushChain;
     await recordFailure(job, error, "downloading", "download", queueDelayMs);
   } finally {
     inFlight.delete(job.id);
@@ -466,6 +543,10 @@ class LocalWorker {
     this.cleanupTimer = null;
   }
 
+  isRunning(): boolean {
+    return this.running && !shuttingDown;
+  }
+
   private async loop(): Promise<void> {
     while (this.running && !shuttingDown) {
       if (this.active >= config.workerConcurrency) {
@@ -487,7 +568,19 @@ class LocalWorker {
       this.active += 1;
       const claimed = job;
       void (claimed.status === "extracting" ? processExtraction(claimed) : processDownload(claimed))
-        .catch((error) => console.error("[media] job processing crashed", error))
+        .catch(async (error) => {
+          // Includes failures before the engine call (mkdir, DB read, etc.).
+          // Never leave a claimed row stranded until the stale-job sweep.
+          console.error("[media] job processing crashed", error);
+          const extracting = claimed.status === "extracting";
+          await recordFailure(
+            claimed,
+            error,
+            extracting ? "queued" : "downloading",
+            extracting ? "extract" : "download",
+            null,
+          ).catch((failureError) => console.error("[media] could not record crashed job", failureError));
+        })
         .finally(() => {
           this.active -= 1;
         });
@@ -559,6 +652,11 @@ async function performShutdown(reason: string): Promise<void> {
       console.error(`[media] shutdown could not requeue job ${jobId}`, error);
     }
   }
+
+  // Let aborted engine calls finish their guarded catch/finally blocks before
+  // closing SQLite. The outer exit guard still caps the total shutdown time.
+  const drainDeadline = Date.now() + 2_000;
+  while (inFlight.size > 0 && Date.now() < drainDeadline) await sleep(20);
 
   try {
     await closeDatabase();
@@ -701,7 +799,7 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
 
   const expiredRows = await db
     .update(mediaJobs)
-    .set({ status: "expired", updatedAt: now })
+    .set({ status: "expired", workerId: null, updatedAt: now })
     .where(
       and(
         inArray(mediaJobs.status, ["queued", "ready", "completed", "failed", "cancelled"]),
@@ -767,7 +865,7 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
   try {
     const entries = await fs.readdir(config.storageDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (!entry.isDirectory() || !/^[0-9a-f-]{36}$/i.test(entry.name)) continue;
+      if (!entry.isDirectory() || !isJobId(entry.name)) continue;
       const row = await getJobRow(entry.name);
       if (!row) {
         await fs.rm(path.join(config.storageDir, entry.name), { recursive: true, force: true });

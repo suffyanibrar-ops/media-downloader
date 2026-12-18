@@ -1,7 +1,7 @@
 # MediaLift API reference
 
 Base URL: your deployment origin (e.g. `http://localhost:3000`). All endpoints are same-origin and
-never emit CORS headers unless the FastAPI service is configured with `MEDIA_CORS_ORIGINS`.
+never emit CORS headers unless the Next.js backend is configured with `MEDIA_CORS_ORIGINS`.
 
 Responses are JSON with `Cache-Control: no-store`, and every `/api/*` response carries
 `X-Robots-Tag: noindex, nofollow`. Errors share one envelope:
@@ -12,7 +12,7 @@ Responses are JSON with `Cache-Control: no-store`, and every `/api/*` response c
 ```
 
 Diagnostics stay in server logs (`correlationId` links them); stack traces are never returned.
-`429` and `503` responses include `Retry-After: <seconds>`.
+`429` and queue-overload `503` responses include `Retry-After: <seconds>`.
 
 ### Authentication model
 
@@ -44,10 +44,11 @@ Queues a metadata-extraction job.
 
 **Errors**: `INVALID_URL` (400), `BLOCKED_HOST` (422), `UNSUPPORTED_PLATFORM` (422),
 `UNSUPPORTED_CONTENT` (422), `LOGIN_REQUIRED` (403), `RATE_LIMITED` (429, with `Retry-After`),
-`QUEUE_OVERLOAD` (503), `EXTRACTOR_UNAVAILABLE` (503).
+`QUEUE_OVERLOAD` (503), `EXTRACTOR_UNAVAILABLE` (503), `SERVICE_UNAVAILABLE` (503).
 
 Duplicate guard: a second extract for the same URL while one is active for the same client returns
-`429 RATE_LIMITED` ("That link is already being processed…").
+`429 RATE_LIMITED` ("That link is already being processed…"). The duplicate/rate-limit checks and
+insert share one SQLite immediate transaction, so concurrent requests cannot both pass the guard.
 
 ## GET /api/v1/jobs/{job_id}
 
@@ -110,8 +111,8 @@ Streams the completed file with `Content-Disposition: attachment`, `Content-Leng
 * `Range: bytes=start-end` (or `bytes=start-`, `bytes=-suffix`) → **206** with
   `Content-Range: bytes start-end/size`.
 * Unsatisfiable or malformed ranges → **416** with `Content-Range: bytes */size`.
-* `HEAD` returns the same headers without a body (Next omits `Content-Length` on bodyless
-  responses; use a `Range: bytes=0-0` GET to read the total size from `Content-Range`).
+* `HEAD` returns the same status and range metadata without a body. The Next.js production server
+  can omit `Content-Length` on HEAD; use `Content-Range` on a ranged HEAD/GET to determine the total.
 * **Errors**: `JOB_STATE_CONFLICT` (not completed), `JOB_EXPIRED` (file removed), `JOB_UNAUTHORIZED`.
 
 ## DELETE /api/v1/jobs/{job_id}
@@ -126,7 +127,8 @@ Public diagnostics: supported platforms, engine (`yt-dlp` version, `yt-dlp-ejs` 
 ffprobe availability, JS runtime, whether `curl_cffi` impersonation is available), maintainer
 extractor availability per platform, limits (`maxHeight`, `maxDurationSeconds`, `maxFilesizeBytes`,
 `jobTtlSeconds`, `workerConcurrency`), worker mode and a health summary. Never exposes filesystem
-paths.
+paths. This remains an HTTP 200 diagnostic document so the UI can explain an unavailable engine;
+`ok` is false when the engine or telemetry probe fails, and `telemetryAvailable` reports the latter.
 
 ## GET /api/v1/health/platforms
 
@@ -147,6 +149,8 @@ URLs or client identifiers.
 ```
 
 `status` is `insufficient-data` below 5 samples, `healthy` at ≥ 70 % success, otherwise `degraded`.
+A failed database/telemetry query or engine probe returns a structured non-2xx error; it is never
+converted into `ok:true` with an empty platform list.
 
 ## POST /api/internal/maintenance
 
@@ -164,8 +168,10 @@ expiry, terminal cleanup with metadata redaction, row/telemetry retention, orpha
 
 ## GET /api/health
 
-`{ "ok": true, "database": true, "engine": true, "worker": true, "timestamp": "…" }`
-(HTTP 500 when the database check fails).
+`{ "ok": true, "database": true, "engine": true, "worker": true, "storage": { … }, "timestamp": "…" }`.
+For the supported all-in-one service, HTTP 500 is returned when the SQLite query/schema/write probe,
+engine-file check or enabled-worker check fails. The individual fields identify the failed dependency.
+`/api/health/live` is the separate process-only liveness probe.
 
 ---
 
@@ -194,6 +200,7 @@ Crash recovery moves an abandoned `extracting`/`downloading`/`processing` job ba
 | `CONTENT_UNAVAILABLE` | 404 | Deleted, region-blocked, age-restricted, or verification challenge |
 | `EXTRACTOR_FAILURE` | 502 | Extractor error (also used when a produced file fails verification) |
 | `EXTRACTOR_UNAVAILABLE` | 503 | Engine not installed on the server |
+| `SERVICE_UNAVAILABLE` | 503 | SQLite/job service or a required health dependency is unavailable |
 | `RATE_LIMITED` | 429 | Client window / concurrency / hourly limits, or the platform rate-limited us |
 | `QUEUE_OVERLOAD` | 503 | Global concurrency cap reached |
 | `TIMEOUT` | 504 | Engine, FFmpeg, or a crashed worker exceeded its budget |

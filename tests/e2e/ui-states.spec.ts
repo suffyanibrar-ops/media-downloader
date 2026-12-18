@@ -162,7 +162,7 @@ async function stubApi(page: Page, options: { failWith?: { code: string; message
           jobTtlSeconds: 900,
           workerConcurrency: 2,
         },
-        worker: { mode: "local-postgres-queue", enabled: true },
+        worker: { mode: "embedded-sqlite-queue", enabled: true },
       },
     }),
   );
@@ -417,7 +417,7 @@ test.describe("backend failures (stubbed network)", () => {
   });
 
   test("maps a proxy 502 page to a service-unavailable message", async ({ page }) => {
-    await page.route("**/api/capabilities", (route) => route.fulfill({ status: 200, json: { ok: true, platforms: [], engine: null, engineReady: false, limits: {} } }));
+    await page.route("**/api/capabilities", (route) => route.fulfill({ status: 200, json: { ok: false, platforms: [], engine: null, engineReady: false, limits: {} } }));
     await page.route("**/api/v1/extract", (route) =>
       route.fulfill({
         status: 502,
@@ -437,7 +437,7 @@ test.describe("backend failures (stubbed network)", () => {
   });
 
   test("a job that expires while polling returns to an idle form with a notice", async ({ page }) => {
-    await page.route("**/api/capabilities", (route) => route.fulfill({ status: 200, json: { ok: true, platforms: [], engine: null, engineReady: false, limits: {} } }));
+    await page.route("**/api/capabilities", (route) => route.fulfill({ status: 200, json: { ok: false, platforms: [], engine: null, engineReady: false, limits: {} } }));
     await page.route("**/api/v1/extract", (route) =>
       route.fulfill({
         status: 202,
@@ -486,12 +486,12 @@ test.describe("deployment without a media engine", () => {
     await page.route("**/api/capabilities", (route) =>
       route.fulfill({
         json: {
-          ok: true,
+          ok: false,
           platforms: [],
           engine: null,
           engineReady: false,
           limits: {},
-          worker: { mode: "local-postgres-queue", enabled: false },
+          worker: { mode: "embedded-sqlite-queue", enabled: false },
           hosting: { serverless: true, provider: "vercel", apiBaseConfigured: false },
         },
       }),
@@ -531,12 +531,12 @@ test.describe("deployment without a media engine", () => {
     await page.route("**/api/capabilities", (route) =>
       route.fulfill({
         json: {
-          ok: true,
+          ok: false,
           platforms: [],
           engine: null,
           engineReady: false,
           limits: {},
-          worker: { mode: "local-postgres-queue", enabled: false },
+          worker: { mode: "embedded-sqlite-queue", enabled: false },
           hosting: { serverless: false, provider: "self-hosted", apiBaseConfigured: false },
         },
       }),
@@ -551,17 +551,17 @@ test.describe("deployment without a media engine", () => {
 
 test.describe("database unavailable (stubbed network)", () => {
   test("reports the job service as unavailable instead of failing silently", async ({ page }) => {
-    // Matches a deployment whose DATABASE_URL is missing or whose Postgres is down:
+    // Matches a deployment whose SQLite volume is unavailable:
     // the API answers 503 SERVICE_UNAVAILABLE (see src/server/errors.ts).
     await page.route("**/api/capabilities", (route) =>
       route.fulfill({
         json: {
-          ok: true,
+          ok: false,
           platforms: [],
           engine: null,
-          engineReady: true,
+          engineReady: false,
           limits: {},
-          worker: { mode: "local-postgres-queue", enabled: false },
+          worker: { mode: "embedded-sqlite-queue", enabled: false },
           hosting: { serverless: false, provider: "self-hosted", apiBaseConfigured: false },
         },
       }),

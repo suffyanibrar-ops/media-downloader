@@ -12,7 +12,7 @@
  * or a missing extraction runtime.
  */
 import { existsSync, accessSync, constants, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const args = new Set(process.argv.slice(2));
@@ -73,10 +73,6 @@ const isHttpUrl = (value) => {
 // no connection URL. The only thing worth validating is where the file lives.
 const explicitDbPath = (env.SQLITE_DATABASE_PATH ?? "").trim();
 const storageDirForDb = (env.MEDIA_STORAGE_DIR ?? "").trim();
-const resolvedDbPath =
-  explicitDbPath ||
-  (storageDirForDb ? dirname(storageDirForDb) : join(root, ".runtime"));
-
 if (explicitDbPath && !/^\//.test(explicitDbPath)) {
   warn(`SQLITE_DATABASE_PATH is relative ("${explicitDbPath}"); deployments should point at persistent storage, for example /var/lib/media/medialift.sqlite.`);
 }
@@ -89,10 +85,10 @@ if (!ci && explicitDbPath) {
 }
 note(`Embedded SQLite database path: ${explicitDbPath || (storageDirForDb ? join(dirname(storageDirForDb), "medialift.sqlite") : join(root, ".runtime", "medialift.sqlite"))}`);
 
-// Historical variable: with the embedded store it must no longer be required,
-// but flag a stale value so operators clean up their environment.
+// Historical variable: no supported topology reads it. Fail strict deployment
+// validation so operators do not think an external database is protecting data.
 if (env.DATABASE_URL) {
-  note("DATABASE_URL is set but the primary app no longer uses PostgreSQL. It is only read by the optional FastAPI/Celery topology.");
+  warn("DATABASE_URL is unused by MediaLift's embedded SQLite store; remove it from the environment.");
 }
 
 /* ------------------------------------------------------------- split deploy */
@@ -149,10 +145,11 @@ if (env.TRUST_PROXY === "1") {
 }
 
 /* ----------------------------------------------------------------- runtime */
-const runtimeDir = env.MEDIA_RUNTIME_DIR ?? join(root, ".runtime");
-const pydeps = env.MEDIA_PYDEPS_DIR ?? join(runtimeDir, "pydeps");
-const cli = join(root, "services", "media_core", "cli.py");
-const storageDir = env.MEDIA_STORAGE_DIR ?? join(runtimeDir, "tmp", "jobs");
+const runtimeDir = resolve(root, env.MEDIA_RUNTIME_DIR ?? ".runtime");
+const pydeps = resolve(root, env.MEDIA_PYDEPS_DIR ?? join(runtimeDir, "pydeps"));
+const servicesDir = resolve(root, env.MEDIA_SERVICES_DIR ?? "services");
+const cli = join(servicesDir, "media_core", "cli.py");
+const storageDir = resolve(root, env.MEDIA_STORAGE_DIR ?? join(runtimeDir, "tmp", "jobs"));
 
 if (!ci) {
   if (!existsSync(cli)) {

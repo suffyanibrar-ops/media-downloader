@@ -14,14 +14,16 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _env_int(name: str, default: int) -> int:
+def _env_int(name: str, default: int, minimum: int = 1, maximum: int = 2**31 - 1) -> int:
+    """Read a bounded decimal integer; malformed values never disable safeguards."""
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
     try:
-        return int(raw)
+        value = int(raw.strip(), 10)
     except ValueError:
         return default
+    return min(max(value, minimum), maximum)
 
 
 def _find_binary(name: str, env_var: str) -> str | None:
@@ -92,14 +94,14 @@ class Settings:
             ffprobe=_find_binary("ffprobe", "MEDIA_FFPROBE_PATH"),
             js_runtime=runtime_name,
             js_runtime_path=runtime_path,
-            max_height=_env_int("MEDIA_MAX_HEIGHT", 2160),
-            max_duration_seconds=_env_int("MEDIA_MAX_DURATION_SECONDS", 3600),
-            max_filesize_bytes=_env_int("MEDIA_MAX_FILESIZE_BYTES", 1024 * 1024 * 1500),
-            max_playlist_items=_env_int("MEDIA_MAX_PLAYLIST_ITEMS", 12),
-            extract_timeout_seconds=_env_int("MEDIA_EXTRACT_TIMEOUT_SECONDS", 60),
-            download_timeout_seconds=_env_int("MEDIA_DOWNLOAD_TIMEOUT_SECONDS", 900),
-            merge_timeout_seconds=_env_int("MEDIA_MERGE_TIMEOUT_SECONDS", 300),
-            job_ttl_seconds=_env_int("MEDIA_JOB_TTL_SECONDS", 900),
+            max_height=_env_int("MEDIA_MAX_HEIGHT", 2160, 1, 10_000),
+            max_duration_seconds=_env_int("MEDIA_MAX_DURATION_SECONDS", 3600, 1, 604_800),
+            max_filesize_bytes=_env_int("MEDIA_MAX_FILESIZE_BYTES", 1024 * 1024 * 1500, 1024, 100 * 1024**3),
+            max_playlist_items=_env_int("MEDIA_MAX_PLAYLIST_ITEMS", 12, 1, 100),
+            extract_timeout_seconds=_env_int("MEDIA_EXTRACT_TIMEOUT_SECONDS", 60, 1, 3_600),
+            download_timeout_seconds=_env_int("MEDIA_DOWNLOAD_TIMEOUT_SECONDS", 900, 1, 86_400),
+            merge_timeout_seconds=_env_int("MEDIA_MERGE_TIMEOUT_SECONDS", 300, 1, 86_400),
+            job_ttl_seconds=_env_int("MEDIA_JOB_TTL_SECONDS", 900, 1, 604_800),
             extra_hosts=extra_hosts,
         )
 

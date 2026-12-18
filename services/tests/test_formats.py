@@ -5,8 +5,13 @@ import dataclasses
 from media_core.formats import build_formats, find_option, is_valid_selector
 
 
+def with_ffmpeg(settings):
+    """Format-only fixture: no subprocess is executed by build_formats."""
+    return dataclasses.replace(settings, ffmpeg="/test/ffmpeg", ffprobe="/test/ffprobe")
+
+
 def test_only_reported_formats_become_options(sample_info, settings):
-    options = build_formats(sample_info, settings)
+    options = build_formats(sample_info, with_ffmpeg(settings))
     ids = [option["id"] for option in options]
     assert ids[0] == "best"
     assert {"v1080", "v720", "p18", "a-m4a", "a-opus", "a-mp3"} <= set(ids)
@@ -15,7 +20,7 @@ def test_only_reported_formats_become_options(sample_info, settings):
 
 
 def test_merged_resolution_options_use_concrete_stream_ids(sample_info, settings):
-    options = build_formats(sample_info, settings)
+    options = build_formats(sample_info, with_ffmpeg(settings))
     v1080 = find_option(options, "v1080")
     assert v1080 is not None
     assert v1080["selector"] == "137+140"
@@ -41,10 +46,10 @@ def test_progressive_option_needs_no_processing(sample_info, settings):
 
 
 def test_audio_options_and_mp3_requires_ffmpeg(sample_info, settings, settings_no_ffmpeg):
-    with_ffmpeg = build_formats(sample_info, settings)
-    assert find_option(with_ffmpeg, "a-m4a")["selector"] == "140"
-    assert find_option(with_ffmpeg, "a-opus")["selector"] == "251"
-    mp3 = find_option(with_ffmpeg, "a-mp3")
+    ffmpeg_options = build_formats(sample_info, with_ffmpeg(settings))
+    assert find_option(ffmpeg_options, "a-m4a")["selector"] == "140"
+    assert find_option(ffmpeg_options, "a-opus")["selector"] == "251"
+    mp3 = find_option(ffmpeg_options, "a-mp3")
     assert mp3 is not None
     assert mp3["requiresTranscode"] is True and mp3["convertTo"] == "mp3"
     assert mp3["labelKind"] == "converted"
@@ -53,6 +58,13 @@ def test_audio_options_and_mp3_requires_ffmpeg(sample_info, settings, settings_n
     without_ffmpeg = build_formats(sample_info, settings_no_ffmpeg)
     assert find_option(without_ffmpeg, "a-mp3") is None
     assert find_option(without_ffmpeg, "a-m4a") is not None
+
+
+def test_merge_options_are_not_offered_without_ffmpeg(sample_info, settings_no_ffmpeg):
+    options = build_formats(sample_info, settings_no_ffmpeg)
+    assert find_option(options, "v1080") is None
+    assert find_option(options, "p18") is not None
+    assert all(not option["requiresMerge"] for option in options)
 
 
 def test_height_cap_is_respected(sample_info, settings):

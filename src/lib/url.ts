@@ -48,7 +48,7 @@ const MESSAGES = {
   credentials: "Links with a username or password in them are not accepted.",
   host: "This address points to a private or internal destination and cannot be fetched.",
   platform:
-    "This platform is not supported. We currently support YouTube, Instagram and Pinterest links.",
+    "This platform is not supported. We currently support YouTube, Instagram, Pinterest, Facebook and LinkedIn links.",
   youtube:
     "Paste a link to a single YouTube video, Short or playlist — channels, search and clip pages are not supported.",
   instagram:

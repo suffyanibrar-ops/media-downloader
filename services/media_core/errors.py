@@ -16,6 +16,7 @@ class ErrorCode:
     CONTENT_UNAVAILABLE = "CONTENT_UNAVAILABLE"
     EXTRACTOR_FAILURE = "EXTRACTOR_FAILURE"
     EXTRACTOR_UNAVAILABLE = "EXTRACTOR_UNAVAILABLE"
+    SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
     RATE_LIMITED = "RATE_LIMITED"
     TIMEOUT = "TIMEOUT"
     FORMAT_UNAVAILABLE = "FORMAT_UNAVAILABLE"
@@ -55,6 +56,7 @@ HTTP_STATUS = {
     ErrorCode.TIMEOUT: 504,
     ErrorCode.EXTRACTOR_FAILURE: 502,
     ErrorCode.EXTRACTOR_UNAVAILABLE: 503,
+    ErrorCode.SERVICE_UNAVAILABLE: 503,
     ErrorCode.FFMPEG_FAILURE: 500,
     ErrorCode.INTERNAL_ERROR: 500,
 }
@@ -62,13 +64,14 @@ HTTP_STATUS = {
 MESSAGES = {
     ErrorCode.INVALID_URL: "That does not look like a valid link. Paste a full https:// link to a supported post or video.",
     ErrorCode.BLOCKED_HOST: "This address points to a private or internal destination and cannot be fetched.",
-    ErrorCode.UNSUPPORTED_PLATFORM: "This platform is not supported. We currently support YouTube, Instagram and Pinterest links.",
+    ErrorCode.UNSUPPORTED_PLATFORM: "This platform is not supported. We currently support YouTube, Instagram, Pinterest, Facebook and LinkedIn links.",
     ErrorCode.UNSUPPORTED_CONTENT: "This link does not contain downloadable media we can access.",
     ErrorCode.PRIVATE_CONTENT: "This content is private. Only public or owner-authorized media can be processed.",
     ErrorCode.LOGIN_REQUIRED: "This content requires a signed-in session, which we never collect or reuse.",
     ErrorCode.CONTENT_UNAVAILABLE: "The content is unavailable. It may have been deleted, region-blocked or age-restricted.",
     ErrorCode.EXTRACTOR_FAILURE: "The extractor could not read this page. Platform changes can break extraction temporarily.",
     ErrorCode.EXTRACTOR_UNAVAILABLE: "The media engine is not available on this server yet. Try again shortly.",
+    ErrorCode.SERVICE_UNAVAILABLE: "The media service is temporarily unavailable. Try again shortly.",
     ErrorCode.RATE_LIMITED: "Too many requests. Please wait a moment before trying again.",
     ErrorCode.TIMEOUT: "The request took too long and was stopped.",
     ErrorCode.FORMAT_UNAVAILABLE: "That format is no longer offered for this media. Re-check the available formats.",

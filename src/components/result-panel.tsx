@@ -132,10 +132,11 @@ export function ResultPanel({
 }) {
   const media = job.media;
   const [activeItem, setActiveItem] = React.useState(0);
-  const [selectedId, setSelectedId] = React.useState<string | null>(null);
-  const [kindChoice, setKindChoice] = React.useState<FormatKind>("video");
+  const [selectedId, setSelectedId] = React.useState<string | null>(job.selectedFormat?.id ?? null);
+  const [kindChoice, setKindChoice] = React.useState<FormatKind>(job.selectedFormat?.kind ?? "video");
   const [now, setNow] = React.useState(() => Date.now());
   const tabRefs = React.useRef<Partial<Record<FormatKind, HTMLButtonElement | null>>>({});
+  const galleryTabRefs = React.useRef<(HTMLButtonElement | null)[]>([]);
 
   React.useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -161,6 +162,13 @@ export function ResultPanel({
     const next = kinds[(index + delta + kinds.length) % kinds.length];
     setKindChoice(next);
     tabRefs.current[next]?.focus();
+  };
+  const moveGallery = (next: number) => {
+    const count = media?.items.length ?? 0;
+    if (count < 2) return;
+    const index = (next + count) % count;
+    setActiveItem(index);
+    galleryTabRefs.current[index]?.focus();
   };
   const busy = phase === "downloading";
   const completed = phase === "completed";
@@ -299,13 +307,38 @@ export function ResultPanel({
       {galleryItem && media ? (
         <div className="border-t border-border px-4 py-4 sm:px-5">
           <h4 className="type-eyebrow text-muted-foreground">Media in this post</h4>
-          <div role="tablist" aria-label="Media items" className="mt-3 flex flex-wrap gap-2">
+          <div
+            role="tablist"
+            aria-label="Media items"
+            className="mt-3 flex flex-wrap gap-2"
+            onKeyDown={(event) => {
+              if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+                event.preventDefault();
+                moveGallery(activeItem + 1);
+              } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+                event.preventDefault();
+                moveGallery(activeItem - 1);
+              } else if (event.key === "Home") {
+                event.preventDefault();
+                moveGallery(0);
+              } else if (event.key === "End") {
+                event.preventDefault();
+                moveGallery((media.items.length || 1) - 1);
+              }
+            }}
+          >
             {media.items.map((item, index) => (
               <button
                 key={item.index}
+                ref={(node) => {
+                  galleryTabRefs.current[index] = node;
+                }}
+                id={`gallery-tab-${item.index}`}
                 type="button"
                 role="tab"
                 aria-selected={index === activeItem}
+                aria-controls="gallery-item-panel"
+                tabIndex={index === activeItem ? 0 : -1}
                 onClick={() => setActiveItem(index)}
                 className={cn(
                   "focus-ring rounded-xl border px-3 py-2 text-left text-xs transition-colors",
@@ -327,7 +360,12 @@ export function ResultPanel({
 
       {/* Format selector */}
       {formats.length > 0 ? (
-        <div className="border-t border-border px-4 py-4 sm:px-5">
+        <div
+          id={galleryItem ? "gallery-item-panel" : undefined}
+          role={galleryItem ? "tabpanel" : undefined}
+          aria-labelledby={galleryItem ? `gallery-tab-${media?.items[activeItem]?.index ?? activeItem}` : undefined}
+          className="border-t border-border px-4 py-4 sm:px-5"
+        >
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
               <h4 className="type-eyebrow text-muted-foreground">Available formats</h4>
@@ -413,7 +451,7 @@ export function ResultPanel({
                   option={option}
                   selected={option.id === effectiveSelectedId}
                   onSelect={() => setSelectedId(option.id)}
-                  disabled={busy}
+                  disabled={busy || completed}
                 />
               ))}
             </AnimatePresence>
