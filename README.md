@@ -717,9 +717,11 @@ fly deploy
 curl -s https://medialift.fly.dev/api/health
 ```
 
-**Render** — push the repo, then *New → Blueprint* and select it; `render.yaml` provisions the web
-service and the Postgres instance, generates the salts, and sets the health check. After the first
-deploy apply the schema (see above).
+**Render** — push the repo, then *New → Blueprint* and select it; `render.yaml` provisions the Docker web
+service, managed PostgreSQL and a 10 GB persistent media disk, generates the salts, and sets the health check.
+The container runs `scripts/bootstrap-render-db.mjs` before Next.js to create the initial tables/indexes
+idempotently, so no manual first-deploy SQL step is needed. Use a paid always-on web service for the
+background worker. See [`render.yaml`](../blob/main/render.yaml) and the startup bootstrap files.
 
 **Railway** — *New Project → Deploy from GitHub*; Railway detects the root `Dockerfile`. Add a
 PostgreSQL plugin, set `DATABASE_URL` (reference the plugin's variable), `CLIENT_HASH_SALT`,
