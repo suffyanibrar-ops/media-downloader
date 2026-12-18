@@ -4,19 +4,18 @@ import path from "node:path";
 import { defineConfig } from "drizzle-kit";
 
 /**
- * Drizzle Kit configuration.
+ * Drizzle Kit configuration for the embedded SQLite database.
  *
- * The database URL is read from the environment (never hardcoded), so the same
- * command works against a local Postgres, a Cloud SQL instance through the
- * Cloud SQL Auth Proxy, or any managed provider:
+ *   npm run db:push      # apply schema directly (dev convenience)
+ *   npm run db:generate  # generate versioned migrations into ./drizzle
  *
- *   DATABASE_URL="postgresql://…" npm run db:push
- *
- * For convenience `.env.local` / `.env` are read when DATABASE_URL is not set in
- * the process environment. Real environment variables always win.
+ * The database file is read from SQLITE_DATABASE_PATH. When it is not set the
+ * commands target the local development database (./.runtime/medialift.sqlite),
+ * falling back to .env.local / .env for the same lookup the app performs.
+ * Real environment variables always win.
  */
 function loadDotEnv(): void {
-  if (process.env.DATABASE_URL) return;
+  if (process.env.SQLITE_DATABASE_PATH) return;
   const root = process.cwd();
   for (const name of [".env.local", ".env"]) {
     const file = path.join(root, name);
@@ -42,19 +41,13 @@ function loadDotEnv(): void {
 
 loadDotEnv();
 
-const url = process.env.DATABASE_URL?.trim();
-if (!url) {
-  throw new Error(
-    "[drizzle] DATABASE_URL is not set. Migration commands need a PostgreSQL connection string, " +
-      'for example: DATABASE_URL="postgresql://user:password@host:5432/medialift" npm run db:push',
-  );
-}
+const databasePath = process.env.SQLITE_DATABASE_PATH?.trim() || "./.runtime/medialift.sqlite";
 
 export default defineConfig({
-  dialect: "postgresql",
+  dialect: "sqlite",
   schema: "./src/db/schema.ts",
   out: "./drizzle",
   strict: true,
   verbose: false,
-  dbCredentials: { url },
+  dbCredentials: { url: `file:${path.resolve(databasePath)}` },
 });
