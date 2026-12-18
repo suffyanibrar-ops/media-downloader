@@ -1,13 +1,14 @@
 # Fly.io deployment for the all-in-one MediaLift image (UI + API + worker).
 #
 #   fly launch --no-deploy --copy-config --name medialift
-#   fly postgres create --name medialift-db && fly postgres attach medialift-db
 #   fly secrets set CLIENT_HASH_SALT="$(openssl rand -hex 32)"
 #   fly secrets set MEDIA_MAINTENANCE_TOKEN="$(openssl rand -hex 32)"
 #   fly volumes create medialift_data --size 3 --region iad
 #   fly deploy
 #
-# The worker polls Postgres for jobs, so machines must stay running
+# The job store is the embedded SQLite database on the Fly volume
+# (/data/medialift.sqlite) — no Fly Postgres cluster needed. The worker polls
+# the local database for jobs, so machines must stay running
 # (auto_stop_machines = "off"); closing the app stops queued work.
 
 app = "medialift"
@@ -20,6 +21,7 @@ primary_region = "iad"
   NODE_ENV = "production"
   PORT = "3000"
   MEDIA_STORAGE_DIR = "/data/jobs"
+  SQLITE_DATABASE_PATH = "/data/medialift.sqlite"
   MEDIA_PYDEPS_DIR = "/opt/media/pydeps"
   MEDIA_WORKER_CONCURRENCY = "2"
   MEDIA_JOB_TTL_SECONDS = "900"
