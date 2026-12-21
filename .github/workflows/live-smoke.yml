@@ -127,6 +127,18 @@ jobs:
               cat pinterest-live.json
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("pinterest-live.json").read_text(encoding="utf-8"))
+          # Actions annotations are available through the Checks API even when
+          # artifact storage is unreachable. Escape workflow-command data so a
+          # remote title or error cannot create additional runner commands.
+          encoded = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+          encoded = encoded.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          level = "notice" if report.get("ok") else "error"
+          print(f"::{level} title=Pinterest live report::{encoded}")
+          PY
           fi
           exit "$status"
       - name: Upload Pinterest report
