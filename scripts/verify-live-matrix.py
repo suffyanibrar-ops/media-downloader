@@ -754,6 +754,84 @@ def summarize(cases: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def compact_case(case: dict[str, Any]) -> dict[str, Any]:
+    """Keep acceptance evidence while fitting GitHub's per-step annotation quota.
+
+    The full report remains in the uploaded artifact. This compact form drops
+    duplicated format ladders and API/probe metadata but retains the selected
+    media, independent byte/hash checks, probe results, and technical errors.
+    """
+    keys = (
+        "caseId", "inputUrl", "expectedPlatform", "detectedPlatform", "canonicalUrl",
+        "canonicalUrlTruncated", "normalizedUrl", "extractionProvider", "extractionResult",
+        "metadataReceived", "mediaType", "extractedDurationSeconds", "mediaItemTypes",
+        "downloadResult", "actualFileType", "byteSize", "durationSeconds", "failureReason",
+        "failureCategory", "jobId", "attempts", "title", "itemCount", "selectedFormat",
+        "downloadAttempts", "durationMs", "extractionError", "downloadError", "harnessError",
+        "cleanup",
+    )
+    compact = {key: case.get(key) for key in keys if key in case}
+    if "title" in compact:
+        compact["title"] = safe_detail(compact["title"], 240)
+    download = case.get("download")
+    if isinstance(download, dict):
+        stored = download.get("stored") if isinstance(download.get("stored"), dict) else {}
+        endpoint = download.get("endpoint") if isinstance(download.get("endpoint"), dict) else {}
+        api_file = download.get("apiFile") if isinstance(download.get("apiFile"), dict) else {}
+        compact["download"] = {
+            "result": download.get("result"),
+            "checks": download.get("checks"),
+            "failureReason": download.get("failureReason"),
+            "stored": {
+                key: stored.get(key)
+                for key in ("byteSize", "sha256", "magicType", "isHtml", "ffprobe")
+                if key in stored
+            },
+            "endpoint": {
+                key: endpoint.get(key)
+                for key in (
+                    "httpStatus", "byteSize", "sha256", "contentType",
+                    "contentDispositionPresent", "magicType", "isHtml", "ffprobe",
+                )
+                if key in endpoint
+            },
+            "declaredMimeType": download.get("declaredMimeType"),
+            "apiFile": {
+                key: api_file.get(key) for key in ("name", "sizeBytes", "mimeType") if key in api_file
+            },
+        }
+    else:
+        compact["download"] = None
+    return compact
+
+
+def compact_acceptance_report(cases: list[dict[str, Any]], totals: dict[str, Any]) -> dict[str, Any]:
+    """Build one chunkable report instead of one or more annotations per case."""
+    total_keys = (
+        "cases", "successfulExtractions", "successfulDownloads",
+        "completedButUnverifiedDownloads", "failedExtractions",
+        "failedDownloadsAmongSuccessfulExtractions", "failureCategories", "harnessErrors",
+    )
+    return {
+        "schemaVersion": 1,
+        "evidenceScope": "Compact annotation evidence; full case JSON is in the workflow artifact",
+        "totals": {key: totals.get(key) for key in total_keys},
+        "cases": [compact_case(case) for case in cases],
+    }
+
+
+def acceptance_annotation_lines(level: str, payload: dict[str, Any]) -> list[str]:
+    """Encode a complete report without exceeding GitHub's per-step quota."""
+    lines = annotation_lines(level, "Live matrix acceptance report", payload, chunk_size=3500)
+    # GitHub silently drops annotations beyond its per-step quota. Never mistake
+    # a truncated evidence transport for a complete acceptance run.
+    if len(lines) > 10:
+        raise RuntimeError(
+            f"compact acceptance report needs {len(lines)} annotations; GitHub allows 10 per step"
+        )
+    return lines
+
+
 def workflow_annotation(level: str, title: str, encoded: str) -> str:
     encoded = encoded.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     safe_title = (
@@ -909,10 +987,6 @@ def main() -> int:
             f"failure={result.get('failureReason') or 'none'}",
             flush=True,
         )
-        if args.annotations:
-            level = "notice" if result["downloadResult"] == "success" else "error"
-            for line in annotation_lines(level, f"Live matrix case: {case['id']}", result):
-                print(line, flush=True)
         # Persist after every case so a later timeout cannot erase earlier evidence.
         report["totals"] = summarize(report["cases"])
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -922,8 +996,15 @@ def main() -> int:
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     write_summary(args.summary_out, report)
     if args.annotations:
-        level = "error" if report["totals"]["harnessErrors"] else "notice"
-        for line in annotation_lines(level, "Live matrix totals", report["totals"]):
+        payload = compact_acceptance_report(report["cases"], report["totals"])
+        level = (
+            "error"
+            if report["totals"]["harnessErrors"]
+            or report["totals"]["successfulDownloads"] != len(report["cases"])
+            else "notice"
+        )
+        lines = acceptance_annotation_lines(level, payload)
+        for line in lines:
             print(line, flush=True)
     print(json.dumps(report["totals"], indent=2), flush=True)
     fully_passed = report["totals"]["successfulDownloads"] == len(cases) and not report["totals"]["harnessErrors"]

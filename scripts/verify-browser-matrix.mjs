@@ -32,10 +32,10 @@ const outputPath = path.join(outputDir, "browser-matrix.json");
 const summaryPath = path.join(outputDir, "browser-matrix-summary.md");
 const results = [];
 
-function workflowCommand(level, title, payload) {
+function workflowCommand(level, title, encoded) {
   const escapeData = (value) => value.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
   const escapeProperty = (value) => escapeData(value).replaceAll(":", "%3A").replaceAll(",", "%2C");
-  return `::${level} title=${escapeProperty(title)}::${encodeURIComponent(JSON.stringify(payload))}`;
+  return `::${level} title=${escapeProperty(title)}::${escapeData(encoded)}`;
 }
 
 function sha256(bytes) {
@@ -61,7 +61,7 @@ function probe(filePath) {
   return JSON.parse(output);
 }
 
-function writeEvidence() {
+function writeEvidence(appendSummary = false) {
   const verified = results.filter((result) => result.result === "success").length;
   const failed = results.filter((result) => result.result === "failed").length;
   const notDeliverable = results.filter((result) => result.result === "not_deliverable").length;
@@ -91,10 +91,60 @@ function writeEvidence() {
     );
   }
   fs.writeFileSync(summaryPath, `${lines.join("\n")}\n`);
-  if (process.env.GITHUB_STEP_SUMMARY) {
+  if (appendSummary && process.env.GITHUB_STEP_SUMMARY) {
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join("\n")}\n`);
   }
   return evidence;
+}
+
+function compactBrowserResult(result) {
+  const keys = [
+    "caseId", "result", "apiJobId", "browserJobId", "expectedFormatId", "requestedFormatId",
+    "suggestedFilename", "byteSize", "sha256", "sha256MatchesApi", "checks", "stage",
+    "failureStage", "failureReason", "uiError", "apiExtractionResult", "apiDownloadResult",
+    "temporaryFileDeleted",
+  ];
+  const compact = Object.fromEntries(keys.filter((key) => result[key] !== undefined).map((key) => [key, result[key]]));
+  if (result.actualFileType) {
+    compact.actualFileType = {
+      format: result.actualFileType.format?.format_name,
+      streams: result.actualFileType.streams?.map((stream) => ({
+        codec: stream.codec_name,
+        type: stream.codec_type,
+        width: stream.width,
+        height: stream.height,
+      })),
+    };
+  }
+  if (result.jobSnapshots) compact.jobSnapshots = result.jobSnapshots.slice(-3);
+  return compact;
+}
+
+function browserAnnotationLines(evidence) {
+  const level = evidence.totals.failed > 0 ? "error" : "notice";
+  const title = "Real browser acceptance report";
+  const groups = [];
+  let current = { totals: evidence.totals, results: [] };
+  const lineFor = (payload, index = 1, total = 1) =>
+    workflowCommand(level, `${title} [${index}/${total}]`, JSON.stringify(payload));
+
+  for (const result of evidence.results.map(compactBrowserResult)) {
+    const candidate = { ...current, results: [...current.results, result] };
+    if (current.results.length > 0 && Buffer.byteLength(lineFor(candidate)) > 3000) {
+      groups.push(current);
+      current = { results: [result] };
+    } else {
+      current = candidate;
+    }
+  }
+  if (current.results.length > 0 || groups.length === 0) groups.push(current);
+  const lines = groups.map((payload, index) => lineFor(payload, index + 1, groups.length));
+  // GitHub silently drops annotations beyond its per-step quota. Fail loudly
+  // rather than presenting a partial browser report as complete evidence.
+  if (lines.length > 10 || lines.some((line) => Buffer.byteLength(line) > 3500)) {
+    throw new Error("compact browser acceptance report exceeds GitHub's annotation budget");
+  }
+  return lines;
 }
 
 const deliverable = matrix.cases.filter(
@@ -110,7 +160,6 @@ for (const item of matrix.cases) {
     failureReason: item.failureReason ?? "No verified API media file was available to deliver",
   };
   results.push(result);
-  console.log(workflowCommand("notice", `Real browser case: ${item.caseId}`, result));
 }
 
 let browser;
@@ -239,15 +288,16 @@ try {
         result.temporaryFileDeleted = true;
       }
       writeEvidence();
-      const level = result.result === "success" ? "notice" : "error";
-      console.log(workflowCommand(level, `Real browser case: ${item.caseId}`, result));
     }
   }
 } finally {
   if (browser) await browser.close();
 }
 
-const evidence = writeEvidence();
+const caseOrder = new Map(matrix.cases.map((item, index) => [item.caseId, index]));
+results.sort((left, right) => (caseOrder.get(left.caseId) ?? 0) - (caseOrder.get(right.caseId) ?? 0));
+const evidence = writeEvidence(true);
+for (const line of browserAnnotationLines(evidence)) console.log(line);
 console.log(JSON.stringify(evidence.totals, null, 2));
 if (evidence.totals.failed > 0 || (requireSuccess && evidence.totals.notDeliverable > 0)) {
   process.exitCode = 1;

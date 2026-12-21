@@ -141,6 +141,56 @@ def test_annotation_chunks_reconstruct_direct_unicode_within_complete_line_budge
     assert json.loads(reconstructed) == payload
 
 
+def test_compact_acceptance_report_preserves_download_proof_and_round_trips():
+    case = {
+        "caseId": "photo",
+        "inputUrl": "https://www.instagram.com/p/AbCdEf12345/",
+        "extractionResult": "success",
+        "downloadResult": "success",
+        "mediaType": "image",
+        "availableQualities": [{"id": "large", "label": "omitted duplicate ladder"}],
+        "selectedFormat": {"id": "img-image-0", "kind": "image"},
+        "actualFileType": {"magic": "jpeg"},
+        "byteSize": 1234,
+        "download": {
+            "result": "success",
+            "checks": {"endpointMatchesStored": True, "endpointFfprobe": True},
+            "stored": {
+                "byteSize": 1234,
+                "sha256": "a" * 64,
+                "ffprobe": {"ok": True, "width": 1080, "height": 1350},
+                "signedPath": "/private/must-not-be-copied",
+            },
+            "endpoint": {
+                "httpStatus": 200,
+                "byteSize": 1234,
+                "sha256": "a" * 64,
+                "ffprobe": {"ok": True, "width": 1080, "height": 1350},
+            },
+            "apiFile": {"name": "photo.jpg", "sizeBytes": 1234, "mimeType": "image/jpeg", "info": {"duplicate": True}},
+        },
+    }
+    compact = live.compact_case(case)
+    assert "availableQualities" not in compact
+    assert compact["selectedFormat"] == {"id": "img-image-0", "kind": "image"}
+    assert compact["download"]["stored"]["sha256"] == "a" * 64
+    assert compact["download"]["stored"]["ffprobe"]["width"] == 1080
+    assert compact["download"]["endpoint"]["ffprobe"]["height"] == 1350
+    assert "signedPath" not in compact["download"]["stored"]
+    assert "info" not in compact["download"]["apiFile"]
+
+    payload = live.compact_acceptance_report([case], live.summarize([case]))
+    lines = live.annotation_lines("notice", "Live matrix acceptance report", payload, chunk_size=3500)
+    assert len(lines) <= 10
+    reconstructed = "".join(unquote(line.split("::", 2)[2]) for line in lines)
+    assert json.loads(reconstructed) == payload
+
+
+def test_acceptance_annotations_fail_loudly_instead_of_exceeding_github_quota():
+    with pytest.raises(RuntimeError, match="GitHub allows 10 per step"):
+        live.acceptance_annotation_lines("notice", {"text": "x" * 40_000})
+
+
 def test_annotation_rejects_a_title_that_cannot_fit_the_complete_line_budget():
     with pytest.raises(ValueError, match="title leaves too little room"):
         live.annotation_lines("notice", "x" * 300, {"ok": True}, chunk_size=256)
