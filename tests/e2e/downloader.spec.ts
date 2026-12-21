@@ -140,8 +140,14 @@ test.describe("MediaLift downloader", () => {
     await input.fill("https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/");
     await expect(page.locator("#downloader")).toContainText("LinkedIn");
 
+    await input.fill("https://lnkd.in/p/deVC9aDa");
+    await expect(page.locator("#downloader")).toContainText("Recognised as a");
+    await expect(page.locator("#downloader")).toContainText("LinkedIn");
+
     await input.fill("https://lnkd.in/AbCdEfG");
-    await expect(page.locator("#downloader [role=alert]")).toContainText("sign-in gate");
+    await expect(page.locator("#downloader [role=alert]")).toContainText(
+      "Only LinkedIn /p/ post short links are supported",
+    );
 
     await input.fill("https://www.facebook.com/nasa");
     await expect(page.locator("#downloader [role=alert]")).toContainText("single Facebook video");

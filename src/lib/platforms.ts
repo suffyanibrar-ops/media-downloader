@@ -89,17 +89,18 @@ export const PLATFORM_LIST: PlatformMeta[] = [
     slug: "linkedin",
     name: "LinkedIn",
     href: "/linkedin",
-    host: "linkedin.com",
+    host: "linkedin.com · lnkd.in/p",
     tagline: "Public posts and native video",
     blurb:
       "Public LinkedIn posts are handled as a signed-out visitor would see them: native video through the LinkedIn extractor, and image or article posts through the page's link-preview metadata. Posts LinkedIn hides behind its sign-in wall are refused honestly.",
     supports: [
       "Public native-video posts (/posts/… and /feed/update/urn:li:activity:…)",
+      "Public /p/ short links with guarded, hop-by-hop redirect validation",
       "Public image and article posts via link-preview metadata",
       "Title, description and the image at the resolution LinkedIn publishes",
     ],
     limits: [
-      "lnkd.in short links are rejected: they redirect through a sign-in gate",
+      "Other lnkd.in short-link forms are not supported",
       "Profile, company and feed URLs are not supported",
       "Connections-only and private posts need a session — out of scope",
       "LinkedIn Learning courses require a subscription and are not supported",

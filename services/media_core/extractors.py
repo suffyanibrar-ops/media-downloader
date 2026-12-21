@@ -15,6 +15,7 @@ Design rules
 """
 from __future__ import annotations
 
+import copy
 import importlib.util
 import logging
 import re
@@ -489,6 +490,13 @@ class YtDlpAdapter:
                 raise MediaError(ErrorCode.RATE_LIMITED, detail=detail, retryable=True) from fetch_error
             if status is not None and status >= 500:
                 raise MediaError(ErrorCode.SERVICE_UNAVAILABLE, detail=detail, retryable=True) from fetch_error
+            # Network errors and less common HTTP statuses must not erase the
+            # fallback evidence: the original extractor error alone cannot
+            # distinguish a provider refusal from a secondary fetch failure.
+            original_error.detail = (
+                f"{original_error.detail or original_error.message}\n"
+                f"--- public metadata fallback ---\n{detail}"
+            )
             raise original_error
 
         if looks_like_login_wall(html, final_url, self.platform.value):
@@ -513,6 +521,12 @@ class YtDlpAdapter:
                 f"public page fetch succeeded for {fallback_host}; "
                 "no usable Open Graph, Twitter-card or JSON-LD media URL was published"
             )
+            if original_error.code == ErrorCode.UNSUPPORTED_CONTENT:
+                original_error.message = (
+                    "We could not find accessible public media in this post's metadata. "
+                    "The post may contain only an unsupported format, or the provider may "
+                    "have changed or restricted access."
+                )
             raise original_error
         return info
 
@@ -610,6 +624,19 @@ class YtDlpAdapter:
         progress({"stage": "processing", "indeterminate": True, "detail": "Verifying the output file"})
         if kind == "image":
             output_info = probe_image(final_path, settings) if settings.has_ffmpeg else _image_fallback(final_path)
+            detected_ext = _detected_image_ext(final_path, output_info)
+            if detected_ext is None:
+                final_path.unlink(missing_ok=True)
+                raise MediaError(
+                    ErrorCode.FFMPEG_FAILURE,
+                    message="The downloaded image format could not be verified.",
+                    detail=f"unrecognized image codec {output_info.get('videoCodec')!r}",
+                )
+            if detected_ext != ext:
+                corrected_path = final_path.with_suffix(f".{detected_ext}")
+                final_path.replace(corrected_path)
+                final_path = corrected_path
+                ext = detected_ext
         elif settings.has_ffmpeg:
             output_info = describe(final_path, settings)
         else:
@@ -667,8 +694,8 @@ class YtDlpAdapter:
 
         if pair is not None:
             video_id, audio_id = pair
-            video_path = self._fetch(validated, settings, fmt=video_id, dest=src_dir / f"v-{token}.%(ext)s", item_index=item_index, progress=progress, label="video stream", weight=(0.0, 0.85))
-            audio_path = self._fetch(validated, settings, fmt=audio_id, dest=src_dir / f"a-{token}.%(ext)s", item_index=item_index, progress=progress, label="audio stream", weight=(0.85, 0.97))
+            video_path = self._fetch(validated, settings, fmt=video_id, dest=src_dir / f"v-{token}.%(ext)s", item_index=item_index, progress=progress, label="video stream", weight=(0.0, 0.85), entry=entry)
+            audio_path = self._fetch(validated, settings, fmt=audio_id, dest=src_dir / f"a-{token}.%(ext)s", item_index=item_index, progress=progress, label="audio stream", weight=(0.85, 0.97), entry=entry)
             # Each response has its own streaming ceiling; also cap their sum
             # before FFmpeg can create a merged file larger than the job limit.
             try:
@@ -717,6 +744,7 @@ class YtDlpAdapter:
                 label="media",
                 weight=(0.0, 0.97),
                 merge_container=container if requires_merge else None,
+                entry=entry,
             )
             if option.get("requiresTranscode") and option.get("convertTo") == "mp3":
                 progress({"stage": "processing", "indeterminate": True, "detail": "Converting audio to MP3 with FFmpeg"})
@@ -814,8 +842,9 @@ class YtDlpAdapter:
         label: str,
         weight: tuple[float, float],
         merge_container: str | None = None,
+        entry: dict[str, Any] | None = None,
     ) -> Path:
-        """Run one real yt-dlp download into `dest`, reporting real progress."""
+        """Download refreshed media info without a second page extraction."""
         YoutubeDL, errors = _ytdlp()
         logger = _CaptureLogger()
         options = self._network_options(settings, logger)
@@ -870,7 +899,15 @@ class YtDlpAdapter:
         try:
             with YoutubeDL(options) as ydl:
                 self._configure_ytdlp(ydl)
-                ydl.download([validated.url])
+                if entry is None:
+                    # Compatibility for direct adapter callers. Production passes
+                    # the freshly resolved entry from download() above.
+                    ydl.download([validated.url])
+                else:
+                    # process_ie_result selects the requested format from these
+                    # fresh URLs. A deep copy keeps pair downloads independent
+                    # and prevents yt-dlp's in-place processing mutating metadata.
+                    ydl.process_ie_result(copy.deepcopy(entry), download=True)
         except errors as exc:
             if size_error is not None:
                 raise size_error from exc
@@ -1399,6 +1436,43 @@ def _pick_produced_file(dest: Path) -> Path | None:
     if not candidates:
         return None
     return max(candidates, key=lambda p: p.stat().st_size)
+
+
+def _detected_image_ext(path: Path, output_info: dict[str, Any]) -> str | None:
+    """Return the real still-image extension, never the URL's guessed suffix."""
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(64)
+    except OSError:
+        return None
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "webp"
+    if head.startswith(b"BM"):
+        return "bmp"
+    if head.startswith((b"II*\x00", b"MM\x00*")):
+        return "tiff"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brands = {head[8:12], *(head[offset:offset + 4] for offset in range(16, len(head) - 3, 4))}
+        if brands & {b"avif", b"avis"}:
+            return "avif"
+        if brands & {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs"}:
+            return "heic"
+        return None
+    codec = str(output_info.get("videoCodec") or "").lower()
+    return {
+        "png": "png",
+        "mjpeg": "jpg",
+        "gif": "gif",
+        "webp": "webp",
+        "bmp": "bmp",
+        "tiff": "tiff",
+    }.get(codec)
 
 
 def _mime_for(ext: str, kind: str) -> str:

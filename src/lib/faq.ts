@@ -27,9 +27,9 @@ export const FAQ: FaqEntry[] = [
       "They work when the platform serves the page to a signed-out visitor. Videos and Reels are handled by the maintained yt-dlp extractors; photo and text posts are read from the link-preview metadata the public page publishes. Both platforms frequently hide non-video content behind a sign-in wall — when that happens we say so instead of asking for an account or cookies.",
   },
   {
-    question: "Why are lnkd.in short links rejected?",
+    question: "Are lnkd.in short links supported?",
     answer:
-      "LinkedIn short links redirect through a sign-in gate, so they cannot be resolved for a signed-out request. Open the post in a browser and paste its full linkedin.com URL — either the /posts/… or /feed/update/urn:li:activity:… form works.",
+      "Public LinkedIn /p/ post short links are resolved with bounded redirects, and every destination is revalidated. Other lnkd.in forms are not supported. If a post requires a session or the short link cannot be resolved, open it in your browser and paste its full linkedin.com /posts/… or /feed/update/urn:li:activity:… URL instead.",
   },
   {
     question: "Can I download a whole playlist or a private video?",

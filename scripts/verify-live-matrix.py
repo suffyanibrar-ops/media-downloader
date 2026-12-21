@@ -184,7 +184,16 @@ def magic_type(blob: bytes) -> str:
         return "gif"
     if blob.startswith(b"RIFF") and blob[8:12] == b"WEBP":
         return "webp"
+    if blob.startswith(b"BM"):
+        return "bmp"
+    if blob.startswith((b"II*\x00", b"MM\x00*")):
+        return "tiff"
     if len(blob) >= 12 and blob[4:8] == b"ftyp":
+        brands = {blob[8:12], *(blob[offset:offset + 4] for offset in range(16, len(blob) - 3, 4))}
+        if brands & {b"avif", b"avis"}:
+            return "avif"
+        if brands & {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs"}:
+            return "heic"
         return "iso-base-media"
     if blob.startswith(b"\x1aE\xdf\xa3"):
         return "matroska/webm"
@@ -204,7 +213,7 @@ def mime_matches(actual: str, declared: str) -> bool:
         return False
     if actual == "jpeg":
         return declared in ("image/jpeg", "image/jpg")
-    if actual in ("png", "gif", "webp"):
+    if actual in ("png", "gif", "webp", "bmp", "tiff", "avif", "heic"):
         return declared == f"image/{actual}"
     if actual == "iso-base-media":
         return declared.startswith(("video/", "audio/")) or declared in ("application/mp4", "video/mp4")
@@ -214,7 +223,30 @@ def mime_matches(actual: str, declared: str) -> bool:
         return declared.startswith(("video/", "audio/")) or declared == "application/ogg"
     if actual == "mpeg-audio":
         return declared.startswith("audio/")
-    return declared.startswith(("video/", "audio/", "image/"))
+    return False
+
+
+def inspected_mime_matches(declared: str, probe: dict[str, Any]) -> bool:
+    """Fail closed when magic bytes are unknown; never override a known mismatch."""
+    declared = declared.split(";", 1)[0].strip().lower()
+    stream_types = set(probe.get("streamTypes") or [])
+    codecs = set(probe.get("codecs") or [])
+    image_mimes = {
+        "png": "image/png",
+        "mjpeg": "image/jpeg",
+        "gif": "image/gif",
+        "webp": "image/webp",
+        "bmp": "image/bmp",
+        "tiff": "image/tiff",
+    }
+    image_codecs = codecs & image_mimes.keys()
+    if len(codecs) == 1 and image_codecs:
+        return declared == image_mimes[next(iter(image_codecs))]
+    if stream_types == {"audio"}:
+        return declared.startswith("audio/")
+    if "video" in stream_types:
+        return declared.startswith("video/")
+    return False
 
 
 def probe_file(ffprobe: str, path: Path) -> dict[str, Any]:
@@ -458,19 +490,13 @@ def verify_download(
     result["byteSize"] = len(delivered)
     result["durationSeconds"] = delivered_probe.get("durationSeconds")
     declared_mime = headers.get("content-type") or str(row.get("mime_type") or "")
-    # ffprobe container names are more specific than magic_type; validate the
-    # declared MIME against the independent probe stream kinds as a fallback.
-    stream_types = set(delivered_probe.get("streamTypes") or [])
-    expected_prefix = "image/" if stream_types == {"video"} and delivered_probe.get("container") in ("png_pipe", "jpeg_pipe", "gif", "webp_pipe") else None
-    mime_ok = mime_matches(str(result["endpoint"]["magicType"]), declared_mime)
-    if not mime_ok and expected_prefix:
-        mime_ok = declared_mime.split(";", 1)[0].startswith(expected_prefix)
-    if not mime_ok and stream_types:
-        mime_ok = (
-            ("video" in stream_types and declared_mime.startswith("video/"))
-            or ("audio" in stream_types and declared_mime.startswith("audio/"))
-            or declared_mime.startswith("image/")
-        )
+    magic = str(result["endpoint"]["magicType"])
+    # A known signature is authoritative. Probe-based matching is only a
+    # fallback for formats without a signature above, never an override that
+    # can turn PNG-as-JPEG or another explicit mismatch back into a pass.
+    mime_ok = mime_matches(magic, declared_mime)
+    if magic == "unknown":
+        mime_ok = inspected_mime_matches(declared_mime, delivered_probe)
     result["checks"]["mimeMatchesInspectedMedia"] = mime_ok
     result["declaredMimeType"] = declared_mime
     result["apiFile"] = (full_job.get("job") or {}).get("file") if isinstance(full_job, dict) else None

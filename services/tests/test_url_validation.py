@@ -69,6 +69,11 @@ from media_core.platforms import Platform, normalize_url
             "post",
         ),
         (
+            "https://www.linkedin.com/posts/frequently-asked-questions-1-share-7536459797425164288-Jk1z/?utm_source=share",
+            "https://www.linkedin.com/posts/frequently-asked-questions-1-share-7536459797425164288-Jk1z/",
+            "post",
+        ),
+        (
             "https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/?utm_source=share&utm_medium=ios",
             "https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/",
             "post",
@@ -212,13 +217,114 @@ def test_extra_allowlisted_hosts_use_the_generic_adapter(settings):
     assert result.url == "https://media.example.com/watch/123?x=1"
 
 
-def test_lnkd_short_links_explain_the_sign_in_gate(settings):
-    import pytest
+@pytest.mark.parametrize("short_code", ["deVC9aDa", "gmVX-B74", "dU_hfctq"])
+def test_lnkd_post_short_link_is_resolved_and_revalidated(settings, monkeypatch, short_code):
+    from media_core import platforms
 
+    canonical = "https://www.linkedin.com/posts/frequently-asked-questions-1-share-7536459797425164288-Jk1z/"
+    calls = []
+
+    def fake_resolve(url, *, is_allowed_host, stop_when, max_hops=5):
+        calls.append((url, is_allowed_host, stop_when, max_hops))
+        assert stop_when(canonical)
+        return canonical
+
+    monkeypatch.setattr(platforms, "resolve_redirects", fake_resolve)
+    original = f"https://lnkd.in/p/{short_code}?utm_source=share"
+    result = normalize_url(original, settings)
+    assert result.platform is Platform.LINKEDIN
+    assert result.url == canonical
+    assert result.original == original
+    assert result.kind == "post"
+    assert len(calls) == 1
+    called_url, is_allowed_host, stop_when, max_hops = calls[0]
+    assert called_url == f"https://lnkd.in/p/{short_code}"
+    assert max_hops == 5
+    assert is_allowed_host("www.linkedin.com")
+    assert is_allowed_host("lnkd.in")
+    assert not is_allowed_host("www.youtube.com")
+    assert not is_allowed_host("linkedin.com.evil.example")
+    assert not stop_when("https://lnkd.in/p/anotherCode")
+
+
+def test_lnkd_short_link_integration_uses_the_real_guarded_resolver(settings, monkeypatch):
+    from media_core import urlguard
+
+    canonical = "https://www.linkedin.com/posts/frequently-asked-questions-1-share-7536459797425164288-Jk1z/"
+    probes = []
+
+    def fake_probe(url, timeout=8.0):
+        probes.append(url)
+        return canonical
+
+    monkeypatch.setattr(urlguard, "_request_redirect", fake_probe)
+    result = normalize_url("https://lnkd.in/p/deVC9aDa", settings)
+    assert result.url == canonical
+    from yt_dlp.extractor.linkedin import LinkedInIE
+
+    assert LinkedInIE.suitable(result.url)
+    # stop_at_public_post avoids a second request to the canonical destination.
+    assert probes == ["https://lnkd.in/p/deVC9aDa"]
+
+
+def test_lnkd_short_link_login_redirect_is_not_followed(settings, monkeypatch):
+    from media_core import urlguard
+
+    probes = []
+
+    def fake_probe(url, timeout=8.0):
+        probes.append(url)
+        return "https://www.linkedin.com/uas/login?session_redirect=%2Ffeed%2F"
+
+    monkeypatch.setattr(urlguard, "_request_redirect", fake_probe)
     with pytest.raises(MediaError) as excinfo:
-        normalize_url("https://lnkd.in/AbCdEfG", settings)
-    assert excinfo.value.code == ErrorCode.UNSUPPORTED_CONTENT
-    assert "sign-in gate" in excinfo.value.to_public_dict()["message"]
+        normalize_url("https://lnkd.in/p/deVC9aDa", settings)
+    assert excinfo.value.code == ErrorCode.LOGIN_REQUIRED
+    assert "signed-in" in excinfo.value.to_public_dict()["message"]
+    assert probes == ["https://lnkd.in/p/deVC9aDa"]
+
+
+def test_lnkd_short_link_off_site_redirect_is_blocked(settings, monkeypatch):
+    from media_core import urlguard
+
+    monkeypatch.setattr(
+        urlguard,
+        "_request_redirect",
+        lambda url, timeout=8.0: "https://www.youtube.com/watch?v=abcdefghijk",
+    )
+    with pytest.raises(MediaError) as excinfo:
+        normalize_url("https://lnkd.in/p/deVC9aDa", settings)
+    assert excinfo.value.code == ErrorCode.BLOCKED_HOST
+
+
+def test_lnkd_short_link_must_resolve_to_a_public_post(settings, monkeypatch):
+    from media_core import platforms
+
+    monkeypatch.setattr(
+        platforms,
+        "resolve_redirects",
+        lambda url, *, is_allowed_host, stop_when, max_hops=5: url,
+    )
+    with pytest.raises(MediaError) as excinfo:
+        normalize_url("https://lnkd.in/p/deVC9aDa", settings)
+    assert excinfo.value.code == ErrorCode.CONTENT_UNAVAILABLE
+    assert "could not resolve" in excinfo.value.to_public_dict()["message"].lower()
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        ("https://lnkd.in/AbCdEfG", ErrorCode.UNSUPPORTED_CONTENT),
+        ("https://lnkd.in/p/", ErrorCode.INVALID_URL),
+        ("https://lnkd.in/p/bad!", ErrorCode.INVALID_URL),
+        ("https://lnkd.in/p/deVC9aDa/extra", ErrorCode.INVALID_URL),
+        ("https://lnkd.in/p/" + "a" * 65, ErrorCode.INVALID_URL),
+    ],
+)
+def test_invalid_lnkd_short_links_remain_rejected(settings, raw, code):
+    with pytest.raises(MediaError) as excinfo:
+        normalize_url(raw, settings)
+    assert excinfo.value.code == code
 
 
 def test_facebook_and_linkedin_platforms_are_identified(settings):

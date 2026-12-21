@@ -41,7 +41,9 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 MAX_REDIRECTS = 5
-MAX_PAGE_BYTES = 3_000_000
+# LinkedIn feed/update variants measured 3.71 MB in hosted signed-out probes.
+# Allow normal public-HTML variation without removing the firm memory bound.
+MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_MEDIA_BYTES_CAP = 512 * 1024 * 1024  # absolute ceiling for direct downloads
 CHUNK = 256 * 1024
 
@@ -386,11 +388,21 @@ def looks_like_login_wall(html: str, final_url: str, platform: str) -> bool:
 # --------------------------------------------------------------------------- info dict
 
 
+def _is_linkedin_static_preview_asset(url: str) -> bool:
+    """Generic LinkedIn UI assets are not media published by the post author."""
+    parts = urlsplit(url)
+    return parts.hostname == "static.licdn.com" and parts.path.startswith("/aero-v1/sc/h/")
+
+
 def build_info(html: str, final_url: str, *, platform: str, source_url: str) -> dict[str, Any]:
     """Convert page metadata into the yt-dlp-shaped info dict used downstream."""
     metadata = parse_page_metadata(html, final_url)
+    images = [
+        image for image in metadata.images
+        if platform != "linkedin" or not _is_linkedin_static_preview_asset(image["url"])
+    ]
     formats: list[dict[str, Any]] = []
-    for index, image in enumerate(metadata.images):
+    for index, image in enumerate(images):
         formats.append(
             {
                 "format_id": f"og-{index}",
@@ -433,7 +445,7 @@ def build_info(html: str, final_url: str, *, platform: str, source_url: str) -> 
         "description": metadata.description,
         "uploader": metadata.site_name,
         "webpage_url": metadata.canonical or final_url,
-        "thumbnail": metadata.images[0]["url"] if metadata.images else None,
+        "thumbnail": images[0]["url"] if images else None,
         "formats": formats,
         "extractor_key": "OpenGraph",
         "extractor": platform,

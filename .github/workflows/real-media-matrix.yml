@@ -89,12 +89,14 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
-      - name: Install matched FFmpeg and ffprobe
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install matched FFmpeg, ffprobe, and PDF inspector
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
       - name: Install pinned engine dependencies
         run: pip install -r services/requirements-runtime.txt
       - name: Install application dependencies
         run: npm ci
+      - name: Test fail-closed browser media checks
+        run: node --test scripts/browser-media-checks.test.mjs
       - name: Build the production application
         run: npm run build
       - name: Start isolated production API
@@ -112,6 +114,7 @@ jobs:
           cat .runtime/live-matrix/server.log
           exit 1
       - name: Run real extraction and download matrix
+        id: api_matrix
         env:
           CONFIRM_PUBLIC: ${{ inputs.confirm_public }}
           CONFIRM_DOWNLOAD: ${{ inputs.confirm_download }}
@@ -148,12 +151,17 @@ jobs:
           fi
           exit "$status"
       - name: Install Chromium for real UI delivery verification
+        id: chromium
+        if: ${{ always() && steps.api_matrix.outcome != 'skipped' && hashFiles('.runtime/live-matrix/live-matrix.json') != '' }}
         run: npx playwright install --with-deps chromium
-      - name: Download verified media through the production UI
+      - name: Submit every case through the production UI
+        if: ${{ always() && steps.api_matrix.outcome != 'skipped' && steps.chromium.outcome == 'success' && hashFiles('.runtime/live-matrix/live-matrix.json') != '' }}
         env:
           REAL_MEDIA_MATRIX_REPORT: .runtime/live-matrix/live-matrix.json
           BROWSER_MATRIX_OUTPUT_DIR: .runtime/live-matrix/browser
           E2E_BASE_URL: http://127.0.0.1:3100
+          MEDIA_SERVER_LOG: .runtime/live-matrix/server.log
+          MEDIA_MATRIX_DATABASE: ${{ env.SQLITE_DATABASE_PATH }}
           REQUIRE_SUCCESS: ${{ inputs.require_success }}
         run: node scripts/verify-browser-matrix.mjs
       - name: Upload sanitized matrix report
@@ -166,6 +174,8 @@ jobs:
             .runtime/live-matrix/live-matrix-summary.md
             .runtime/live-matrix/browser/browser-matrix.json
             .runtime/live-matrix/browser/browser-matrix-summary.md
+            .runtime/live-matrix/browser/cases/**
+            .runtime/live-matrix/browser/server.log
           retention-days: 30
           if-no-files-found: ignore
       - name: Stop isolated API

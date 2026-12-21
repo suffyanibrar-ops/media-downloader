@@ -8,8 +8,9 @@ import dataclasses
 
 import pytest
 
-from media_core import opengraph
+from media_core import extractors, opengraph
 from media_core.errors import ErrorCode, MediaError
+from media_core.extractors import LinkedInAdapter
 from media_core.opengraph import (
     PageFetchError,
     build_info,
@@ -18,6 +19,7 @@ from media_core.opengraph import (
     looks_like_login_wall,
     parse_page_metadata,
 )
+from media_core.platforms import Platform, ValidatedUrl
 
 LINKEDIN_HTML = """
 <!doctype html><html><head>
@@ -146,6 +148,58 @@ def test_build_info_image_only_post():
 def test_build_info_without_media_is_not_usable():
     info = build_info("<html><head><title>Nothing</title></head></html>", "https://www.linkedin.com/posts/x", platform="linkedin", source_url="x")
     assert info["formats"] == []
+
+
+def test_linkedin_static_preview_asset_is_not_accepted_as_post_media():
+    placeholder = "https://static.licdn.com/aero-v1/sc/h/c45fy346jw096z9pbphyyhdz7"
+    real = "https://media.licdn.com/dms/image/v2/post-image.jpg"
+    html = f"""<html><head>
+        <meta property="og:title" content="Public post">
+        <meta property="og:image" content="{placeholder}">
+        <meta property="og:image" content="{real}">
+    </head></html>"""
+    info = build_info(html, "https://www.linkedin.com/posts/x", platform="linkedin", source_url="x")
+    assert [fmt["url"] for fmt in info["formats"]] == [real]
+    assert info["thumbnail"] == real
+
+    placeholder_only = build_info(
+        f'<meta property="og:image" content="{placeholder}">',
+        "https://www.linkedin.com/posts/x",
+        platform="linkedin",
+        source_url="x",
+    )
+    assert placeholder_only["formats"] == []
+    assert placeholder_only["thumbnail"] is None
+
+
+def test_placeholder_only_linkedin_fallback_has_an_accurate_public_message(monkeypatch, settings):
+    url = "https://www.linkedin.com/posts/example_public-post-activity-1"
+    validated = ValidatedUrl(Platform.LINKEDIN, url, "post", url)
+    placeholder = "https://static.licdn.com/aero-v1/sc/h/c45fy346jw096z9pbphyyhdz7"
+    monkeypatch.setattr(
+        extractors,
+        "fetch_public_page",
+        lambda *args, **kwargs: (url, f'<meta property="og:image" content="{placeholder}">'),
+    )
+    original = MediaError(
+        ErrorCode.UNSUPPORTED_CONTENT,
+        message="No native video was found in that LinkedIn post.",
+        detail="engine could not extract a native video",
+    )
+
+    with pytest.raises(MediaError) as excinfo:
+        LinkedInAdapter()._open_graph_info(validated, settings, original)
+
+    error = excinfo.value
+    assert error.code == ErrorCode.UNSUPPORTED_CONTENT
+    assert error.message == (
+        "We could not find accessible public media in this post's metadata. "
+        "The post may contain only an unsupported format, or the provider may "
+        "have changed or restricted access."
+    )
+    assert "No native video" not in error.message
+    assert "engine could not extract a native video" in (error.detail or "")
+    assert "no usable Open Graph" in (error.detail or "")
 
 
 # --------------------------------------------------------------------------- login walls
@@ -355,3 +409,22 @@ def test_public_page_over_size_is_rejected_not_silently_truncated(monkeypatch):
     _stub_open(monkeypatch, [(200, b"x" * 33, {"content-type": "text/html"})])
     with pytest.raises(PageFetchError, match="exceeded 32 bytes"):
         fetch_public_page("https://www.linkedin.com/foo", max_bytes=32)
+
+
+def test_public_page_default_limit_accepts_measured_linkedin_feed_variant(monkeypatch):
+    """Hosted measurement: activity-6755227034584170496 returned 3,712,946 bytes."""
+    prefix = (
+        b'<!doctype html><html><head><meta property="og:image" '
+        b'content="https://media.licdn.com/image.jpg"></head><body>'
+    )
+    suffix = b"</body></html>"
+    measured_size = 3_712_946
+    body = prefix + b"x" * (measured_size - len(prefix) - len(suffix)) + suffix
+    assert len(body) == measured_size
+    _stub_open(monkeypatch, [(200, body, {"content-type": "text/html; charset=utf-8"})])
+
+    _url, html = fetch_public_page("https://www.linkedin.com/feed/update/urn:li:activity:6755227034584170496/")
+
+    assert len(html.encode("utf-8")) == measured_size
+    metadata = parse_page_metadata(html, "https://www.linkedin.com/feed/update/urn:li:activity:6755227034584170496/")
+    assert [image["url"] for image in metadata.images] == ["https://media.licdn.com/image.jpg"]
