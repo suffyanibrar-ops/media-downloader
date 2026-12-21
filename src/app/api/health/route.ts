@@ -2,6 +2,7 @@ import { db, databaseInitializationError, isDatabaseConfigured, schemaTablesPres
 import { eq, sql } from "drizzle-orm";
 
 import { config } from "@/server/config";
+import { sanitizeDiagnostic } from "@/server/diagnostics";
 import { engineCapabilities } from "@/server/engine";
 import { hasReadyEngine } from "@/server/media-validation";
 import { getWorker } from "@/server/worker";
@@ -38,7 +39,7 @@ export async function GET() {
   let error: string | null = null;
 
   if (!initialized) {
-    console.error("[media] SQLite initialization failed", databaseInitializationError());
+    console.error("[media] SQLite initialization failed", sanitizeDiagnostic(databaseInitializationError()));
     error = "The SQLite job store could not be initialized.";
   } else {
     try {
@@ -70,7 +71,7 @@ export async function GET() {
       latencyMs = Date.now() - probeStarted;
     } catch (cause) {
       // Details can contain filesystem paths; keep them in server logs only.
-      console.error("[media] SQLite readiness check failed", cause);
+      console.error("[media] SQLite readiness check failed", sanitizeDiagnostic(cause));
       error = "The SQLite readiness check failed.";
       database = false;
     }

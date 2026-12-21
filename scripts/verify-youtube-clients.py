@@ -18,7 +18,6 @@ import hashlib
 import importlib.metadata
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +29,7 @@ from typing import Any
 
 from media_core import extractors as extractor_module
 from media_core.config import Settings
+from media_core.diagnostics import sanitize_diagnostic as sanitize_shared_diagnostic
 from media_core.errors import ErrorCode, MediaError
 from media_core.extractors import YouTubeAdapter, _expected_streams
 from media_core.ffmpeg import duration_is_plausible, looks_like_error_document
@@ -83,17 +83,8 @@ FORMAT_KEYS = (
 
 
 def sanitize_diagnostic(value: Any, limit: int = 12_000) -> str:
-    """Remove URLs and credential/token material before logs leave the process."""
-    text = str(value or "")
-    text = re.sub(r"https?://[^\s\"'<>]+", "<redacted-url>", text)
-    text = re.sub(
-        r"(?i)(authorization|cookie|set-cookie|po_?token|access_token|refresh_token|visitor_?data|signature|sig|pot)([\"']?\s*[:=]\s*[\"']?)[^\s,\"']+",
-        r"\1\2<redacted>",
-        text,
-    )
-    text = re.sub(r"[A-Za-z0-9_=-]{40,}", "<redacted-token>", text)
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
-    return text[:limit]
+    """Use the application's redaction policy before logs leave the process."""
+    return sanitize_shared_diagnostic(value, limit)
 
 
 def parse_clients(raw: str) -> list[str]:

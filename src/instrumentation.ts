@@ -1,3 +1,5 @@
+import { sanitizeDiagnostic } from "@/server/diagnostics";
+
 /**
  * Next.js instrumentation hook: boots the embedded SQLite media worker with
  * the all-in-one server process. MEDIA_WORKER_DISABLED=1 turns it off for a
@@ -18,6 +20,6 @@ export async function register(): Promise<void> {
     const { getWorker } = await import("@/server/worker");
     getWorker().start();
   } catch (error) {
-    console.error("[media] failed to start local worker", error);
+    console.error("[media] failed to start local worker", sanitizeDiagnostic(error));
   }
 }

@@ -1,5 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { config } from "./config";
+import { sanitizeDiagnostic } from "./diagnostics";
 import { AppError, ErrorCode, toAppError } from "./errors";
 
 export type ApiMeta = {
@@ -53,11 +54,13 @@ export function logError(correlation: string, context: string, error: unknown): 
   if (classified) {
     console.error(
       `[media] ${correlation} ${context} code=${appError.code} retryable=${appError.retryable} :: ${appError.userMessage}`,
-      appError.detail ? `\n  detail: ${appError.detail.slice(0, 1500)}` : "",
+      appError.detail ? `\n  detail: ${sanitizeDiagnostic(appError.detail, 1500)}` : "",
     );
     return;
   }
-  console.error(`[media] ${correlation} ${context} unexpected`, error);
+  console.error(
+    `[media] ${correlation} ${context} unexpected :: ${sanitizeDiagnostic(appError.detail || appError.userMessage, 1500)}`,
+  );
 }
 
 export function clientIp(request: Request): string {

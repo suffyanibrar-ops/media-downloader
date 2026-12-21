@@ -407,6 +407,23 @@ describe("atomic worker claims", () => {
     });
   });
 
+  it("redacts later-mutated diagnostics before SQLite persistence", async () => {
+    const inserted = await insertJob({ status: "queued" });
+    const claimed = await claimNextJob();
+    const error = new AppError(ErrorCode.EXTRACTOR_FAILURE);
+    Object.assign(error, {
+      detail: "GET https://cdn.example/signed?sig=do-not-retain\nAuthorization: Bearer do-not-retain",
+    });
+    await recordFailure(claimed!, error, "queued", "extract", null);
+
+    const stored = await getJobRow(inserted.id);
+    expect(stored?.errorDetail).toContain("<redacted-url>");
+    expect(stored?.errorDetail).toContain("Authorization:");
+    expect(stored?.errorDetail).not.toContain("do-not-retain");
+    expect(stored?.errorDetail).not.toContain("cdn.example");
+    await removeJobFiles(inserted.id);
+  });
+
   it("persists backoff, records duration, and dead-letters the final failure", async () => {
     const inserted = await insertJob({ status: "queued" });
     const first = await claimNextJob();

@@ -7,6 +7,7 @@ import { db } from "@/db";
 import { clientRequestEvents, mediaJobs, platformHealthEvents, type MediaJobRow } from "@/db/schema";
 
 import { config } from "./config";
+import { sanitizeDiagnostic } from "./diagnostics";
 import { AppError, ErrorCode } from "./errors";
 import { constantTimeEquals, sha256 } from "./http";
 
@@ -516,7 +517,7 @@ export async function recordHealthEvent(event: {
     });
   } catch (error) {
     // Telemetry must never break a job.
-    console.error("[media] failed to record health event", error);
+    console.error("[media] failed to record health event", sanitizeDiagnostic(error));
   }
 }
 

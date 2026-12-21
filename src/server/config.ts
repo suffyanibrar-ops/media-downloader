@@ -6,7 +6,7 @@ function intEnv(name: string, fallback: number, min: number, max: number): numbe
   // parseInt("10junk") and negative timeouts previously produced surprising,
   // unsafe behavior. Accept decimal integers only and clamp operational bounds.
   if (!/^-?\d+$/.test(raw)) {
-    console.warn(`[media] invalid ${name}=${JSON.stringify(raw)}; using ${fallback}`);
+    console.warn(`[media] invalid ${name}; using ${fallback}`);
     return fallback;
   }
   const parsed = Number(raw);

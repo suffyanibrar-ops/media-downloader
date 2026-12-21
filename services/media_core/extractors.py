@@ -27,6 +27,7 @@ from typing import Any, Callable, Protocol
 from urllib.parse import urlsplit
 
 from .config import Settings
+from .diagnostics import sanitize_diagnostic
 from .errors import ErrorCode, MediaError, map_extractor_error
 from .ffmpeg import (
     convert_audio_to_mp3,
@@ -78,13 +79,13 @@ class _CaptureLogger:
 
     def error(self, msg: str) -> None:
         self._push(msg)
-        self.errors.append(str(msg))
+        self.errors.append(sanitize_diagnostic(msg, 2000))
 
     def _push(self, msg: str) -> None:
-        text = str(msg).strip()
+        text = sanitize_diagnostic(msg, 500).strip()
         if not text:
             return
-        self.messages.append(text[:500])
+        self.messages.append(text)
         del self.messages[:-40]
 
 
@@ -419,9 +420,10 @@ class YtDlpAdapter:
             raise
 
     def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
-        detail = "\n".join(logger.messages[-12:]) or raw
+        safe_raw = sanitize_diagnostic(raw, 2000)
+        detail = "\n".join(logger.messages[-12:]) or safe_raw
         mapped = map_extractor_error(raw)
-        mapped.detail = f"{mapped.detail or raw}\n--- extractor log ---\n{detail}"
+        mapped.detail = f"{mapped.detail or safe_raw}\n--- extractor log ---\n{detail}"
         return mapped
 
     def extract(self, validated: ValidatedUrl, settings: Settings) -> dict[str, Any]:
@@ -934,6 +936,10 @@ class YtDlpAdapter:
                 ErrorCode.EXTRACTOR_FAILURE,
                 message="The download finished but no file was produced.",
                 detail="\n".join(logger.messages[-8:]) or "no output file",
+                # The worker's default two-attempt budget gives this ambiguous
+                # transport outcome one fresh, isolated retry. A second empty
+                # result still fails; it is never treated as a successful file.
+                retryable=True,
             )
         try:
             _enforce_transfer_size(produced.stat().st_size, None, settings)

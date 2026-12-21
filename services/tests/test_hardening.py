@@ -368,6 +368,21 @@ def test_permanent_errors_are_not_marked_retryable():
     assert retryable.code == ErrorCode.RATE_LIMITED and retryable.retryable is True
 
 
+def test_transient_transport_errors_are_retryable_without_retrying_permanent_refusals():
+    for raw in (
+        "ERROR: Unable to download webpage: HTTP Error 503: Service Unavailable",
+        "ERROR: TLS connection closed",
+        "ERROR: Connection reset by peer",
+    ):
+        mapped = map_extractor_error(raw)
+        assert mapped.code == ErrorCode.SERVICE_UNAVAILABLE
+        assert mapped.retryable is True
+
+    challenge = map_extractor_error("Sign in to confirm you're not a bot")
+    assert challenge.code == ErrorCode.CONTENT_UNAVAILABLE
+    assert challenge.retryable is False
+
+
 def test_display_name_is_filesystem_safe():
     adapter = YouTubeAdapter()
     name = adapter._display_name(
@@ -690,6 +705,40 @@ def test_fetch_preserves_streaming_size_error_through_ytdlp_wrapping(monkeypatch
             weight=(0.0, 1.0),
         )
     assert excinfo.value.code == ErrorCode.FILE_TOO_LARGE
+
+
+def test_no_output_file_is_retryable_but_never_a_successful_download(monkeypatch, settings, validated, tmp_path):
+    class FakeErrors(Exception):
+        pass
+
+    class FakeYtdlp:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def download(self, urls):
+            return None
+
+    monkeypatch.setattr(extractors, "_ytdlp", lambda: (FakeYtdlp, FakeErrors))
+    with pytest.raises(MediaError) as excinfo:
+        YouTubeAdapter()._fetch(
+            validated,
+            settings,
+            fmt="18",
+            dest=tmp_path / "raw.%(ext)s",
+            item_index=None,
+            progress=lambda event: None,
+            label="media",
+            weight=(0.0, 1.0),
+        )
+    assert excinfo.value.code == ErrorCode.EXTRACTOR_FAILURE
+    assert excinfo.value.retryable is True
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_missing_probe_duration_is_not_accepted_for_long_media():

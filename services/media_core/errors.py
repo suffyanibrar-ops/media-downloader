@@ -5,6 +5,10 @@ Internal diagnostics stay in `detail` (server logs only); the public API returns
 """
 from __future__ import annotations
 
+import re
+
+from .diagnostics import sanitize_diagnostic
+
 
 class ErrorCode:
     INVALID_URL = "INVALID_URL"
@@ -131,6 +135,16 @@ class MediaError(Exception):
         super().__init__(f"{code}: {self.message}")
 
     @property
+    def detail(self) -> str | None:
+        return self._detail
+
+    @detail.setter
+    def detail(self, value: str | None) -> None:
+        # Also sanitize later assignments made while appending Open Graph or
+        # extractor context; constructor-only redaction would leave a leak path.
+        self._detail = sanitize_diagnostic(value) if value is not None else None
+
+    @property
     def http_status(self) -> int:
         return HTTP_STATUS.get(self.code, 500)
 
@@ -149,7 +163,7 @@ class MediaError(Exception):
 def map_extractor_error(raw: str) -> MediaError:
     """Translate yt-dlp / platform error text into a structured MediaError."""
     text = (raw or "").lower()
-    detail = (raw or "")[:2000]
+    detail = sanitize_diagnostic(raw, 2000)
 
     # Bot/verification challenges are not login requirements: we never bypass them.
     if any(k in text for k in ("not a bot", "confirm you’re not a bot", "confirm you're not a bot")):
@@ -170,6 +184,10 @@ def map_extractor_error(raw: str) -> MediaError:
         return MediaError(ErrorCode.CONTENT_UNAVAILABLE, message="This content is region-restricted from our servers.", detail=detail)
     if any(k in text for k in ("http error 429", "too many requests", "rate limit", "rate-limit")):
         return MediaError(ErrorCode.RATE_LIMITED, detail=detail, retryable=True)
+    if re.search(r"\bhttp(?:\s+error)?\s+5\d\d\b", text) or any(
+        k in text for k in ("connection reset", "connection closed", "connection aborted", "tls", "ssl")
+    ):
+        return MediaError(ErrorCode.SERVICE_UNAVAILABLE, detail=detail, retryable=True)
     if any(k in text for k in ("timed out", "timeout", "read operation timed out")):
         return MediaError(ErrorCode.TIMEOUT, detail=detail, retryable=True)
     if any(k in text for k in ("unsupported url", "no suitable extractor", "is not a valid url")):

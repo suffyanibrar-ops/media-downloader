@@ -14,7 +14,7 @@ if it were the requested universal production service.
 
 ## What the current code actually supports
 
-- YouTube, Instagram, Pinterest, Facebook and LinkedIn URL patterns on the explicit allowlist.
+- YouTube, Instagram, Pinterest, Facebook, LinkedIn and TikTok URL patterns on the explicit allowlist.
 - Public/owner-authorized media that the deployed network and extractor can actually access.
 - One download per job, with server-returned format selection and per-job authorization.
 - Multi-image/multi-video/audio posts through a gallery picker; unavailable entries are omitted and
