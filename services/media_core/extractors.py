@@ -299,8 +299,8 @@ class YtDlpAdapter:
     impersonate: str | None = None
     #: When yt-dlp finds no downloadable media, fall back to the public page's
     #: link-preview metadata (Open Graph / Twitter cards / JSON-LD). Used only
-    #: where the platform publishes media that way (Facebook photo posts,
-    #: LinkedIn image/article posts).
+    #: where the platform publishes media that way (Pinterest image Pins,
+    #: Facebook photo posts, LinkedIn image/article posts).
     open_graph_fallback: bool = False
     #: Platform-specific message when a sign-in wall is encountered.
     login_wall_message: str | None = None
@@ -407,13 +407,27 @@ class YtDlpAdapter:
         try:
             final_url, html = fetch_public_page(validated.url, timeout=20.0)
         except PageFetchError as fetch_error:
-            if fetch_error.status in (401, 403) or (fetch_error.status or 0) >= 400:
+            status = fetch_error.status
+            detail = f"public page fetch failed ({fetch_error}); engine said: {original_error.code}"
+            if status == 401:
                 raise MediaError(
                     ErrorCode.LOGIN_REQUIRED,
-                    message=self.login_wall_message
-                    or "This content is not available to a signed-out request.",
-                    detail=f"public page fetch failed ({fetch_error}); engine said: {original_error.code}",
+                    message=self.login_wall_message or "This content requires a signed-in session.",
+                    detail=detail,
                 ) from fetch_error
+            if status == 403:
+                raise MediaError(
+                    ErrorCode.CONTENT_UNAVAILABLE,
+                    message=self.login_wall_message
+                    or "The platform refused this signed-out request. The content may be private, login-gated or unavailable.",
+                    detail=f"{detail}; no access-control bypass attempted",
+                ) from fetch_error
+            if status in (404, 410):
+                raise MediaError(ErrorCode.CONTENT_UNAVAILABLE, detail=detail) from fetch_error
+            if status == 429:
+                raise MediaError(ErrorCode.RATE_LIMITED, detail=detail, retryable=True) from fetch_error
+            if status is not None and status >= 500:
+                raise MediaError(ErrorCode.SERVICE_UNAVAILABLE, detail=detail, retryable=True) from fetch_error
             raise original_error
 
         if looks_like_login_wall(html, final_url, self.platform.value):
@@ -804,14 +818,24 @@ class InstagramAdapter(YtDlpAdapter):
 class PinterestAdapter(YtDlpAdapter):
     platform = Platform.PINTEREST
     display_name = "Pinterest"
+    # yt-dlp's Pinterest extractor currently returns video formats only. Image
+    # Pins publish their original image in public link-preview metadata instead.
+    open_graph_fallback = True
+    login_wall_message = (
+        "Pinterest did not serve this Pin to a signed-out request. Only public Pins "
+        "are accessible — we never use accounts, cookies or access-control bypasses."
+    )
 
     def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
         mapped = super()._map_error(raw, logger)
         lowered = raw.lower()
-        if "no video could be found" in lowered or "no formats" in lowered:
+        if any(token in lowered for token in ("no video could be found", "no video formats found", "no formats")):
             return MediaError(
                 ErrorCode.UNSUPPORTED_CONTENT,
-                message="This Pin only links to an external page and does not host a downloadable image or video.",
+                message=(
+                    "This Pin did not expose a downloadable image or video in its public metadata. "
+                    "It may only link to an external page or be unavailable."
+                ),
                 detail=mapped.detail,
             )
         return mapped
