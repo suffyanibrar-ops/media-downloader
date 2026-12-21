@@ -355,7 +355,7 @@ function writeEvidence(appendSummary = false) {
 function compactBrowserResult(result) {
   const keys = [
     "caseId", "result", "apiJobId", "browserJobId", "expectedFormatId", "requestedFormatId",
-    "expectedItemIndex", "requestedItemIndex", "suggestedFilename", "byteSize", "sha256", "sha256MatchesApi", "stage", "failureStage",
+    "selectedItemIndex", "suggestedFilename", "byteSize", "sha256", "sha256MatchesApi", "stage", "failureStage",
     "uiExtractionOutcome", "uiJobStatus", "uiErrorCode", "uiExtractionProvider", "uiMediaType",
     "uiCanonicalUrl", "apiExtractionResult", "apiDownloadResult", "temporaryFileDeleted",
     "databaseDiagnostic",
@@ -600,9 +600,15 @@ try {
       evidence.mediaText = (await page.locator('section[aria-label="Extracted media"]').innerText().catch(() => "")).slice(0, 12_000);
       evidence.formatText = (await page.locator("#format-panel").innerText().catch(() => "")).slice(0, 12_000);
       const itemIndex = item.selectedFormat?.itemIndex;
-      if (Number.isInteger(itemIndex) && itemIndex > 0) {
+      result.selectedItemIndex = Number.isInteger(itemIndex) ? itemIndex : null;
+      if (Number.isInteger(itemIndex)) {
         const galleryTab = page.locator(`#gallery-tab-${itemIndex}`);
-        if (await galleryTab.count()) await galleryTab.click();
+        if (await galleryTab.count() !== 1) throw new Error(`Gallery tab ${itemIndex} was not rendered exactly once`);
+        await galleryTab.click();
+        result.checks.selectedItemMatched = await galleryTab.getAttribute("aria-selected") === "true";
+        if (!result.checks.selectedItemMatched) throw new Error(`Gallery tab ${itemIndex} did not become selected`);
+      } else {
+        result.checks.selectedItemMatched = true;
       }
       const kind = item.selectedFormat?.kind;
       const kindTab = page.locator(`#format-tab-${kind}`);
@@ -626,12 +632,8 @@ try {
       const posted = downloadRequest.postDataJSON();
       result.browserJobId = new URL(downloadRequest.url()).pathname.split("/")[4];
       result.requestedFormatId = posted.formatId;
-      result.expectedItemIndex = item.selectedFormat?.itemIndex ?? null;
-      result.requestedItemIndex = posted.itemIndex ?? null;
       result.checks.selectedFormatMatched = posted.formatId === item.selectedFormat?.id;
-      result.checks.selectedItemMatched = result.requestedItemIndex === result.expectedItemIndex;
       if (!result.checks.selectedFormatMatched) throw new Error(`UI requested ${posted.formatId}, expected ${item.selectedFormat?.id}`);
-      if (!result.checks.selectedItemMatched) throw new Error(`UI requested item ${result.requestedItemIndex}, expected ${result.expectedItemIndex}`);
 
       result.stage = "waitingForUiCompletion";
       const completion = await waitForOutcome(page, "download");
