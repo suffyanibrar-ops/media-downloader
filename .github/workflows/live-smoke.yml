@@ -130,7 +130,7 @@ jobs:
           report = json.loads(path.read_text(encoding='utf-8'))
           compact = {key: report.get(key) for key in (
               'submittedUrl', 'browserVersion', 'navigation', 'finalUrl', 'title',
-              'chain', 'accessMarkers', 'requestFailures', 'harnessError'
+              'chain', 'accessMarkers', 'linkedInUrns', 'publicMetadata', 'requestFailures', 'harnessError'
           ) if report.get(key) is not None}
           compact['bodyExcerpt'] = (report.get('bodyText') or '')[:500]
           encoded = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))

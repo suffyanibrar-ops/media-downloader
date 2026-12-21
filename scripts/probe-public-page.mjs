@@ -105,6 +105,20 @@ try {
   evidence.finalUrl = safeUrl(page.url());
   evidence.title = (await page.title().catch(() => "")).slice(0, 500);
   evidence.bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 20_000);
+  evidence.linkedInUrns = await page.evaluate(() => {
+    const html = document.documentElement.innerHTML;
+    return [...new Set(html.match(/urn:li:(?:activity|ugcPost|share):\d+/g) ?? [])].slice(0, 50);
+  }).catch(() => []);
+  evidence.publicMetadata = await page.evaluate(() => {
+    const read = (selector, attribute) => document.querySelector(selector)?.getAttribute(attribute) ?? null;
+    return {
+      canonical: read('link[rel="canonical"]', "href"),
+      ogType: read('meta[property="og:type"]', "content"),
+      ogImage: read('meta[property="og:image"]', "content"),
+      ogVideo: read('meta[property="og:video"]', "content"),
+      twitterImage: read('meta[name="twitter:image"]', "content"),
+    };
+  }).catch(() => null);
   evidence.accessMarkers = {
     signIn: /sign in|log in|authwall|checkpoint|join to view/i.test(evidence.bodyText),
     commentGate: /to view or add a comment/i.test(evidence.bodyText),
@@ -128,6 +142,8 @@ const compact = {
   title: evidence.title,
   chain: evidence.chain,
   accessMarkers: evidence.accessMarkers,
+  linkedInUrns: evidence.linkedInUrns,
+  publicMetadata: evidence.publicMetadata,
   requestFailures: evidence.requestFailures,
   harnessError: evidence.harnessError,
 };
