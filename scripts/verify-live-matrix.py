@@ -138,6 +138,13 @@ def safe_detail(value: object, limit: int = 1600) -> str:
     return text[:limit]
 
 
+def canonical_url_truncated(value: object) -> bool | None:
+    """Flag logger ellipsis without presenting a shortened URL as complete."""
+    if not isinstance(value, str) or not value:
+        return None
+    return "..." in value or "…" in value
+
+
 def extractor_log_evidence(value: object) -> tuple[str | None, str | None]:
     """Read provider/canonical evidence from yt-dlp's own sanitized log fields."""
     text = str(value or "")
@@ -488,6 +495,7 @@ def blank_case(case: dict[str, Any]) -> dict[str, Any]:
         "reference": case.get("reference"),
         "detectedPlatform": None,
         "canonicalUrl": None,
+        "canonicalUrlTruncated": None,
         "normalizedUrl": None,
         "extractionProvider": None,
         "extractionResult": "not_run",
@@ -558,10 +566,13 @@ def run_case(
         log_provider, log_canonical = extractor_log_evidence(row.get("error_detail"))
         report["extractionProvider"] = log_provider
         report["canonicalUrl"] = log_canonical
+        report["canonicalUrlTruncated"] = canonical_url_truncated(log_canonical)
         report["metadataReceived"] = bool(media)
         if media:
+            canonical = safe_url(media.get("resolvedUrl") or media.get("webpageUrl") or media.get("sourceUrl")) or log_canonical
             report.update(
-                canonicalUrl=safe_url(media.get("resolvedUrl") or media.get("webpageUrl") or media.get("sourceUrl")) or log_canonical,
+                canonicalUrl=canonical,
+                canonicalUrlTruncated=canonical_url_truncated(canonical),
                 normalizedUrl=safe_url(media.get("sourceUrl") or report["normalizedUrl"]),
                 extractionProvider=media.get("extractor") or log_provider,
                 mediaType=media.get("kind"),
@@ -743,11 +754,75 @@ def summarize(cases: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def annotation(level: str, title: str, payload: object) -> str:
-    encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+def workflow_annotation(level: str, title: str, encoded: str) -> str:
     encoded = encoded.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-    safe_title = title.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    safe_title = (
+        title.replace("%", "%25")
+        .replace("\r", "%0D")
+        .replace("\n", "%0A")
+        .replace(":", "%3A")
+        .replace(",", "%2C")
+    )
     return f"::{level} title={safe_title}::{encoded}"
+
+
+def annotation(level: str, title: str, payload: object) -> str:
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return workflow_annotation(level, title, encoded)
+
+
+def annotation_lines(level: str, title: str, payload: object, chunk_size: int = 3000) -> list[str]:
+    """Return ordered JSON chunks within a complete workflow-command byte budget.
+
+    The budget includes the command prefix and the escaped, numbered title—not
+    just the message. The default stays below the observed 4096-byte boundary.
+    A collector concatenates the decoded messages in title order to recover the
+    exact direct-Unicode JSON payload.
+    """
+    if chunk_size < 256 or chunk_size > 3500:
+        raise ValueError("annotation chunk_size must be between 256 and 3500")
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    def split(payload_budget: int) -> list[str]:
+        if payload_budget < 4:
+            raise ValueError("annotation title leaves too little room for a UTF-8 payload chunk")
+        chunks: list[str] = []
+        current = ""
+        current_bytes = 0
+        for character in encoded:
+            # Workflow data escaping expands these characters to three ASCII bytes.
+            character_bytes = 3 if character in ("%", "\r", "\n") else len(character.encode("utf-8"))
+            if current and current_bytes + character_bytes > payload_budget:
+                chunks.append(current)
+                current = ""
+                current_bytes = 0
+            current += character
+            current_bytes += character_bytes
+        if current or not chunks:
+            chunks.append(current)
+        return chunks
+
+    # Reserve enough digits for both the chunk index and total. Increasing the
+    # reserve can only reduce the payload budget, so this reaches a fixed point.
+    digits = 1
+    while True:
+        placeholder = "9" * digits
+        overhead = len(
+            workflow_annotation(level, f"{title} [{placeholder}/{placeholder}]", "").encode("utf-8")
+        )
+        chunks = split(chunk_size - overhead)
+        required_digits = len(str(len(chunks)))
+        if required_digits <= digits:
+            break
+        digits = required_digits
+
+    lines = [
+        workflow_annotation(level, f"{title} [{index}/{len(chunks)}]", chunk)
+        for index, chunk in enumerate(chunks, start=1)
+    ]
+    if any(len(line.encode("utf-8")) > chunk_size for line in lines):  # pragma: no cover - defensive
+        raise ValueError("annotation chunk exceeded its complete workflow-command budget")
+    return lines
 
 
 def write_summary(path: Path, report: dict[str, Any]) -> None:
@@ -787,7 +862,7 @@ def main() -> int:
     parser.add_argument("--summary-out", type=Path, default=Path("live-matrix-summary.md"))
     parser.add_argument("--extract-timeout", type=float, default=240)
     parser.add_argument("--download-timeout", type=float, default=600)
-    parser.add_argument("--annotations", action="store_true", help="Emit one Checks API annotation per case and totals")
+    parser.add_argument("--annotations", action="store_true", help="Emit bounded, ordered Checks API annotation chunks")
     parser.add_argument("--require-success", action="store_true")
     args = parser.parse_args()
 
@@ -836,7 +911,8 @@ def main() -> int:
         )
         if args.annotations:
             level = "notice" if result["downloadResult"] == "success" else "error"
-            print(annotation(level, f"Live matrix case: {case['id']}", result), flush=True)
+            for line in annotation_lines(level, f"Live matrix case: {case['id']}", result):
+                print(line, flush=True)
         # Persist after every case so a later timeout cannot erase earlier evidence.
         report["totals"] = summarize(report["cases"])
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -847,7 +923,8 @@ def main() -> int:
     write_summary(args.summary_out, report)
     if args.annotations:
         level = "error" if report["totals"]["harnessErrors"] else "notice"
-        print(annotation(level, "Live matrix totals", report["totals"]), flush=True)
+        for line in annotation_lines(level, "Live matrix totals", report["totals"]):
+            print(line, flush=True)
     print(json.dumps(report["totals"], indent=2), flush=True)
     fully_passed = report["totals"]["successfulDownloads"] == len(cases) and not report["totals"]["harnessErrors"]
     if report["totals"]["harnessErrors"]:

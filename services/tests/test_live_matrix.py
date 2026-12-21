@@ -12,6 +12,8 @@ import sqlite3
 from pathlib import Path
 from urllib.parse import unquote
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("verify_live_matrix", ROOT / "scripts" / "verify-live-matrix.py")
 assert SPEC and SPEC.loader
@@ -42,6 +44,9 @@ def test_extractor_log_evidence_preserves_provider_and_safe_canonical_url():
     )
     assert provider == "facebook"
     assert canonical == "https://www.facebook.com/NASA/posts/pfbid02abc"
+    assert live.canonical_url_truncated(canonical) is False
+    assert live.canonical_url_truncated("https://www.facebook.com/posts/pfbid02...Cl/") is True
+    assert live.canonical_url_truncated(None) is None
 
 
 def test_magic_and_html_detection_do_not_use_filename():
@@ -113,6 +118,32 @@ def test_annotation_escapes_workflow_command_data():
     assert "%25" in encoded
     assert "\\n" in encoded
     assert json.loads(unquote(encoded.split("::", 2)[2]))["detail"] == "100%\n::error::forged"
+
+
+def test_annotation_chunks_reconstruct_direct_unicode_within_complete_line_budget():
+    payload = {"text": "%·¿í🤹" * 200, "nested": {"ok": True}}
+    lines = live.annotation_lines("notice", "Live matrix case: encoding · ¿", payload, chunk_size=256)
+    assert len(lines) > 9  # Also exercises the change from one to two title digits.
+    parts = []
+    titles = []
+    for line in lines:
+        assert len(line.encode("utf-8")) <= 256, len(line.encode("utf-8"))
+        command, message = line.split("::", 2)[1:]
+        assert command.startswith("notice title=Live matrix case%3A encoding · ¿ [")
+        titles.append(command.removeprefix("notice title="))
+        parts.append(unquote(message))
+    assert [title.rsplit(" [", 1)[-1] for title in titles] == [
+        f"{index}/{len(lines)}]" for index in range(1, len(lines) + 1)
+    ]
+    reconstructed = "".join(parts)
+    assert "\\u00b7" not in reconstructed
+    assert "\\ud83e" not in reconstructed
+    assert json.loads(reconstructed) == payload
+
+
+def test_annotation_rejects_a_title_that_cannot_fit_the_complete_line_budget():
+    with pytest.raises(ValueError, match="title leaves too little room"):
+        live.annotation_lines("notice", "x" * 300, {"ok": True}, chunk_size=256)
 
 
 def _verification_db(path: Path, stored: Path, size: int) -> None:

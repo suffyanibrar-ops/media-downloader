@@ -363,6 +363,18 @@ def looks_like_login_wall(html: str, final_url: str, platform: str) -> bool:
     titles = [t.lower() for t in (metadata.title, metadata.page_title) if t]
     if any(marker in title for title in titles for marker in _LOGIN_TITLE_MARKERS):
         return True
+    if platform == "instagram" and any(
+        title.strip()
+        in {
+            "login • instagram",
+            "log in • instagram",
+            "login | instagram",
+            "log in | instagram",
+            "sign in | instagram",
+        }
+        for title in titles
+    ):
+        return True
     head = html[:4000].lower()
     if platform == "facebook" and ('id="loginform"' in head or "name=\"login_form\"" in head):
         return True

@@ -899,6 +899,13 @@ class InstagramAdapter(YtDlpAdapter):
     display_name = "Instagram"
     # Public posts/reels: browser-fingerprint parity for signed-out requests.
     impersonate = "chrome"
+    # Image posts and carousels can expose their original media only in the
+    # public link-preview metadata when yt-dlp reports that there is no video.
+    open_graph_fallback = True
+    login_wall_message = (
+        "Instagram did not serve this post to a signed-out request. Only public posts are "
+        "accessible — we never use accounts, cookies or access-control bypasses."
+    )
     network_policy = {
         "socket_timeout": 25,
         "retries": 1,
@@ -909,7 +916,16 @@ class InstagramAdapter(YtDlpAdapter):
     def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
         mapped = super()._map_error(raw, logger)
         lowered = raw.lower()
-        if any(token in lowered for token in ("empty media response", "no media found", "unable to extract", "shareddata")):
+        if any(
+            token in lowered
+            for token in (
+                "empty media response",
+                "no media found",
+                "no video in this post",
+                "unable to extract",
+                "shareddata",
+            )
+        ):
             return MediaError(
                 ErrorCode.UNSUPPORTED_CONTENT,
                 message="Instagram did not return accessible media for this link. It may be private, deleted, or require a signed-in session.",
@@ -1044,7 +1060,12 @@ class FacebookAdapter(YtDlpAdapter):
             token in text for token in ("private video", "private post", "private photo", "this content is private", "private account")
         ):
             return mapped(ErrorCode.FACEBOOK_CONTENT_PRIVATE, retryable=False)
-        if error.code == ErrorCode.LOGIN_REQUIRED or any(
+        login_redirect = re.search(
+            r"(?<![\w=])https?://(?:[a-z0-9-]+\.)*facebook\.com/"
+            r"(?:login(?:\.php)?|checkpoint|authwall)(?:[/?\s]|$)",
+            text,
+        )
+        if error.code == ErrorCode.LOGIN_REQUIRED or login_redirect or any(
             token in text for token in ("login required", "log in", "log into", "sign in to", "signed in", "logged in", "requires authentication", "login wall")
         ):
             return mapped(ErrorCode.FACEBOOK_LOGIN_REQUIRED, message=self.login_wall_message, retryable=False)
