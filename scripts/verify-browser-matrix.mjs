@@ -14,6 +14,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { chromium } from "@playwright/test";
 import { contentDispositionFilename, magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
+import {
+  classifyCaughtError, classifyFailedChecks, classifyTerminalCode, itemErrorCode,
+} from "./browser-case-classification.mjs";
 
 const reportPath = process.env.REAL_MEDIA_MATRIX_REPORT;
 const baseUrl = process.env.E2E_BASE_URL ?? "http://127.0.0.1:3100";
@@ -309,15 +312,20 @@ function writeEvidence(appendSummary = false) {
   const verified = results.filter((result) => result.result === "success").length;
   const failed = results.filter((result) => result.result === "failed").length;
   const notDeliverable = results.filter((result) => result.result === "not_deliverable").length;
+  const classifications = {};
+  for (const result of results) {
+    const classification = result.classification ?? "unclassified";
+    classifications[classification] = (classifications[classification] ?? 0) + 1;
+  }
   const safeResults = redact(results);
   const evidence = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     mode: "every case submitted in production UI; native Chromium downloads + independent endpoint/header and file inspection",
     baseUrl,
     browserVersion,
     sourceMatrix: reportPath,
     successDefinition: "exact UI format selection + native download + independent same-job endpoint GET with matching bytes/filename/MIME + ffprobe/PDF/ZIP inspection; cross-job API comparisons are informational",
-    totals: { cases: results.length, verified, failed, notDeliverable },
+    totals: { cases: results.length, verified, failed, notDeliverable, classifications },
     results: safeResults,
   };
   fs.writeFileSync(outputPath, `${JSON.stringify(evidence, null, 2)}\n`);
@@ -328,13 +336,14 @@ function writeEvidence(appendSummary = false) {
     "Cross-job API comparisons are informational; acceptance uses native bytes and an independent GET of the same browser job.",
     "",
     `Verified browser downloads: **${verified}** · failed: **${failed}** · not deliverable: **${notDeliverable}**`,
+    `Classifications: **${JSON.stringify(classifications)}**`,
     "",
-    "| Case | Browser result | Bytes | Same-job bytes match | Cross-job API SHA match (info) | Evidence |",
-    "| --- | --- | ---: | --- | --- | --- |",
+    "| Case | Browser result | Classification | Bytes | Same-job bytes match | Cross-job API SHA match (info) | Evidence |",
+    "| --- | --- | --- | ---: | --- | --- | --- |",
   ];
   for (const result of safeResults) {
     const detail = String(result.failureReason ?? result.artifacts?.evidence ?? "all passed").replaceAll("|", "\\|").replaceAll("\n", " ");
-    lines.push(`| ${result.caseId} | ${result.result} | ${result.byteSize ?? "—"} | ${result.checks?.fileEndpointMatchesNativeDownload ?? "—"} | ${result.sha256MatchesApi ?? "—"} | ${detail} |`);
+    lines.push(`| ${result.caseId} | ${result.result} | ${result.classification ?? "unclassified"} | ${result.byteSize ?? "—"} | ${result.checks?.fileEndpointMatchesNativeDownload ?? "—"} | ${result.sha256MatchesApi ?? "—"} | ${detail} |`);
   }
   fs.writeFileSync(summaryPath, `${lines.join("\n")}\n`);
   if (appendSummary && process.env.GITHUB_STEP_SUMMARY) {
@@ -345,7 +354,7 @@ function writeEvidence(appendSummary = false) {
 
 function compactBrowserResult(result) {
   const keys = [
-    "caseId", "result", "apiJobId", "browserJobId", "expectedFormatId", "selectedUiFormatId", "requestedFormatId",
+    "caseId", "result", "classification", "apiJobId", "browserJobId", "expectedFormatId", "selectedUiFormatId", "requestedFormatId",
     "formatComparison", "apiComparison", "selectedItemIndex", "selectedMediaType", "suggestedFilename", "endpointFileName",
     "byteSize", "sha256", "sha256MatchesApi", "stage", "failureStage",
     "uiExtractionOutcome", "uiJobStatus", "uiErrorCode", "uiExtractionProvider", "uiMediaType",
@@ -446,6 +455,7 @@ try {
     const result = {
       caseId: item.caseId,
       result: "failed",
+      classification: "unclassified",
       apiJobId: item.jobId,
       expectedFormatId: item.selectedFormat?.id,
       stage: "open",
@@ -467,7 +477,7 @@ try {
     const responsePromises = [];
     const traceSecrets = new Set();
     const evidence = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       caseId: item.caseId,
       submittedUrl: item.inputUrl,
       expectedPlatform: item.expectedPlatform,
@@ -575,7 +585,23 @@ try {
       if (extraction.outcome !== "ready") {
         if (extraction.outcome === "timeout") throw new Error(extraction.text);
         const apiDelivered = item.downloadResult === "success";
-        result.result = apiDelivered ? "failed" : "not_deliverable";
+        const apiCode = itemErrorCode(item);
+        const displayedApiCode = apiCode && extraction.text.includes(apiCode) ? apiCode : null;
+        const terminalSnapshot = [...jobSnapshots].reverse().find((snapshot) => snapshot.error?.code);
+        const structuredCode = terminalSnapshot?.error?.code ?? result.uiErrorCode ?? displayedApiCode;
+        if (terminalSnapshot) result.uiJobStatus = terminalSnapshot.status ?? "failed";
+        const terminal = classifyTerminalCode(structuredCode);
+        const contentUnavailable = extraction.outcome === "no_formats" || terminal?.result === "not_deliverable";
+        if (terminal) {
+          result.uiErrorCode = terminal.code;
+          result.result = terminal.result;
+          result.classification = terminal.classification;
+        } else {
+          result.result = contentUnavailable ? "not_deliverable" : "failed";
+          result.classification = contentUnavailable
+            ? "content_or_provider_unavailable"
+            : (apiDelivered ? "application_defect" : "unclassified");
+        }
         result.stage = "uiExtractionTerminal";
         result.failureReason = apiDelivered
           ? `The separate API job delivered media, but the UI ended at ${extraction.outcome}: ${extraction.text}`
@@ -650,7 +676,26 @@ try {
 
       result.stage = "waitingForUiCompletion";
       const completion = await waitForOutcome(page, "download");
-      if (completion.outcome !== "ready") throw new Error(`UI download ended at ${completion.outcome}: ${completion.text}`);
+      if (completion.outcome !== "ready") {
+        if (completion.outcome === "timeout") throw new Error(completion.text);
+        await Promise.allSettled(responsePromises);
+        const terminal = [...jobSnapshots].reverse().find((snapshot) => snapshot.error?.code);
+        const terminalCode = terminal?.error?.code ?? result.uiErrorCode;
+        const classified = classifyTerminalCode(terminalCode);
+        if (classified) {
+          result.uiErrorCode = classified.code;
+          result.uiJobStatus = terminal?.status ?? "failed";
+          result.uiError = completion.text;
+          result.result = classified.result;
+          result.classification = classified.classification;
+          result.stage = "uiDownloadTerminal";
+          result.failureReason = completion.text || terminal?.error?.message || "No downloadable media was returned";
+          result.checks.downloadErrorObserved = true;
+          result.checks.noVerifiedDownload = true;
+          continue;
+        }
+        throw new Error(`UI download ended at ${completion.outcome}: ${completion.text}`);
+      }
       result.checks.uiCompleted = true;
       await page.screenshot({ path: path.join(caseDir, "03-completed.png"), fullPage: true });
       result.artifacts.screenshots.push(`cases/${slug}/03-completed.png`);
@@ -740,18 +785,26 @@ try {
       }
       result.checks.allPassed = Object.values(result.checks).every(Boolean);
       result.result = result.checks.allPassed ? "success" : "failed";
-      if (result.result === "failed") {
+      if (result.result === "success") {
+        result.classification = "verified_delivery";
+        result.stage = "validated";
+      } else {
+        result.classification = classifyFailedChecks(result.checks);
         result.failureReason = `Failed checks: ${Object.entries(result.checks).filter(([, passed]) => !passed).map(([name]) => name).join(", ")}`;
-      } else result.stage = "validated";
+      }
     } catch (error) {
       result.result = "failed";
+      result.classification = classifyCaughtError(result.stage, result.classification);
       result.failureStage = result.stage;
       result.failureReason = (error instanceof Error ? error.message : String(error)).slice(0, 1200);
-      evidence.harnessError = error instanceof Error ? error.stack : String(error);
+      const errorEvidence = error instanceof Error ? error.stack : String(error);
+      if (result.classification === "harness_defect") evidence.harnessError = errorEvidence;
+      else if (result.classification === "application_defect") evidence.applicationError = errorEvidence;
+      else evidence.caseError = errorEvidence;
       if (page) {
         result.downloaderText = (await page.locator("#downloader").innerText().catch(() => "")).slice(0, 1500);
-        await page.screenshot({ path: path.join(caseDir, "99-harness-error.png"), fullPage: true }).catch(() => undefined);
-        result.artifacts.screenshots.push(`cases/${slug}/99-harness-error.png`);
+        await page.screenshot({ path: path.join(caseDir, "99-case-error.png"), fullPage: true }).catch(() => undefined);
+        result.artifacts.screenshots.push(`cases/${slug}/99-case-error.png`);
       }
       result.jobSnapshots = jobSnapshots.slice(-6);
       const logPath = process.env.MEDIA_SERVER_LOG;

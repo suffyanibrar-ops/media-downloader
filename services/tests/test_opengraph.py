@@ -8,8 +8,9 @@ import dataclasses
 
 import pytest
 
-from media_core import opengraph
+from media_core import extractors, opengraph
 from media_core.errors import ErrorCode, MediaError
+from media_core.extractors import LinkedInAdapter
 from media_core.opengraph import (
     PageFetchError,
     build_info,
@@ -18,6 +19,7 @@ from media_core.opengraph import (
     looks_like_login_wall,
     parse_page_metadata,
 )
+from media_core.platforms import Platform, ValidatedUrl
 
 LINKEDIN_HTML = """
 <!doctype html><html><head>
@@ -168,6 +170,36 @@ def test_linkedin_static_preview_asset_is_not_accepted_as_post_media():
     )
     assert placeholder_only["formats"] == []
     assert placeholder_only["thumbnail"] is None
+
+
+def test_placeholder_only_linkedin_fallback_has_an_accurate_public_message(monkeypatch, settings):
+    url = "https://www.linkedin.com/posts/example_public-post-activity-1"
+    validated = ValidatedUrl(Platform.LINKEDIN, url, "post", url)
+    placeholder = "https://static.licdn.com/aero-v1/sc/h/c45fy346jw096z9pbphyyhdz7"
+    monkeypatch.setattr(
+        extractors,
+        "fetch_public_page",
+        lambda *args, **kwargs: (url, f'<meta property="og:image" content="{placeholder}">'),
+    )
+    original = MediaError(
+        ErrorCode.UNSUPPORTED_CONTENT,
+        message="No native video was found in that LinkedIn post.",
+        detail="engine could not extract a native video",
+    )
+
+    with pytest.raises(MediaError) as excinfo:
+        LinkedInAdapter()._open_graph_info(validated, settings, original)
+
+    error = excinfo.value
+    assert error.code == ErrorCode.UNSUPPORTED_CONTENT
+    assert error.message == (
+        "We could not find accessible public media in this post's metadata. "
+        "The post may contain only an unsupported format, or the provider may "
+        "have changed or restricted access."
+    )
+    assert "No native video" not in error.message
+    assert "engine could not extract a native video" in (error.detail or "")
+    assert "no usable Open Graph" in (error.detail or "")
 
 
 # --------------------------------------------------------------------------- login walls

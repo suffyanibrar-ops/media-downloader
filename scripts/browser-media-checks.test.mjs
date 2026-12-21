@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { contentDispositionFilename, magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
+import {
+  classifyCaughtError, classifyFailedChecks, classifyTerminalCode, itemErrorCode,
+} from "./browser-case-classification.mjs";
 
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]);
@@ -56,4 +59,33 @@ test("AVIF brands retain their exact image MIME", () => {
   lateBrand.write("mif1", 8, "binary");
   lateBrand.write("avif", 300, "binary");
   assert.equal(magicType(lateBrand), "iso-base-media");
+});
+
+test("structured terminal errors distinguish content, transient, and application failures", () => {
+  assert.deepEqual(classifyTerminalCode("UNSUPPORTED_CONTENT"), {
+    code: "UNSUPPORTED_CONTENT",
+    result: "not_deliverable",
+    classification: "content_or_provider_unavailable",
+  });
+  assert.deepEqual(classifyTerminalCode("SERVICE_UNAVAILABLE"), {
+    code: "SERVICE_UNAVAILABLE",
+    result: "failed",
+    classification: "transient_provider_or_service_failure",
+  });
+  assert.deepEqual(classifyTerminalCode("INTERNAL_ERROR"), {
+    code: "INTERNAL_ERROR",
+    result: "failed",
+    classification: "application_defect",
+  });
+  assert.equal(classifyTerminalCode(null), null);
+  assert.equal(itemErrorCode({ failureCategory: "extraction:CONTENT_UNAVAILABLE" }), "CONTENT_UNAVAILABLE");
+});
+
+test("failed evidence checks and caught errors retain their failure owner", () => {
+  assert.equal(classifyFailedChecks({ fileEndpointMatchesNativeDownload: false }), "application_defect");
+  assert.equal(classifyFailedChecks({ mimeMatchesInspectedMedia: false }), "application_defect");
+  assert.equal(classifyFailedChecks({ selectedFormatMatched: false }), "harness_defect");
+  assert.equal(classifyCaughtError("waitingForUiCompletion"), "unclassified");
+  assert.equal(classifyCaughtError("selectingFormat"), "harness_defect");
+  assert.equal(classifyCaughtError("selectingFormat", "application_defect"), "application_defect");
 });

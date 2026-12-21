@@ -521,6 +521,12 @@ class YtDlpAdapter:
                 f"public page fetch succeeded for {fallback_host}; "
                 "no usable Open Graph, Twitter-card or JSON-LD media URL was published"
             )
+            if original_error.code == ErrorCode.UNSUPPORTED_CONTENT:
+                original_error.message = (
+                    "We could not find accessible public media in this post's metadata. "
+                    "The post may contain only an unsupported format, or the provider may "
+                    "have changed or restricted access."
+                )
             raise original_error
         return info
 
