@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
+import { contentDispositionFilename, magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
 
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]);
@@ -33,6 +33,15 @@ test("unknown signatures require one exact inspected image codec", () => {
   assert.equal(mimeMatchesInspected("image/png", image("unknown", "h264"), "image"), false);
 });
 
+test("same-job filename checks parse basic and extended Content-Disposition", () => {
+  assert.equal(contentDispositionFilename("attachment; filename=\"pixel.png\""), "pixel.png");
+  assert.equal(
+    contentDispositionFilename("attachment; filename=\"fallback.jpg\"; filename*=UTF-8''Document%20%E2%9C%93.png"),
+    "Document ✓.png",
+  );
+  assert.equal(contentDispositionFilename("attachment"), null);
+});
+
 test("AVIF brands retain their exact image MIME", () => {
   const bytes = Buffer.alloc(24);
   bytes.write("ftyp", 4, "binary");
@@ -42,4 +51,9 @@ test("AVIF brands retain their exact image MIME", () => {
   assert.equal(inspected.magicType, "avif");
   assert.equal(mimeMatchesInspected("image/avif", inspected, "image"), true);
   assert.equal(mimeMatchesInspected("video/mp4", inspected, "image"), false);
+  const lateBrand = Buffer.alloc(1024);
+  lateBrand.write("ftyp", 4, "binary");
+  lateBrand.write("mif1", 8, "binary");
+  lateBrand.write("avif", 300, "binary");
+  assert.equal(magicType(lateBrand), "iso-base-media");
 });

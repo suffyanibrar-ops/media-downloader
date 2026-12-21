@@ -20,7 +20,8 @@ export function magicType(bytes) {
   if (["II*\u0000", "MM\u0000*"].includes(bytes.subarray(0, 4).toString("binary"))) return "tiff";
   if (bytes.length >= 12 && bytes.subarray(4, 8).toString("binary") === "ftyp") {
     const brands = new Set([bytes.subarray(8, 12).toString("binary")]);
-    for (let offset = 16; offset + 4 <= bytes.length; offset += 4) {
+    const limit = Math.min(bytes.length, 256);
+    for (let offset = 16; offset + 4 <= limit; offset += 4) {
       brands.add(bytes.subarray(offset, offset + 4).toString("binary"));
     }
     if (["avif", "avis"].some((brand) => brands.has(brand))) return "avif";
@@ -31,6 +32,21 @@ export function magicType(bytes) {
   if (bytes.subarray(0, 4).toString("binary") === "OggS") return "ogg";
   if (bytes.subarray(0, 3).toString("binary") === "ID3") return "mpeg-audio";
   return "unknown";
+}
+
+export function contentDispositionFilename(header) {
+  const value = String(header ?? "");
+  const extended = value.match(/(?:^|;)\s*filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (extended) {
+    try {
+      return decodeURIComponent(extended[1].trim().replace(/^"|"$/g, ""));
+    } catch {
+      return null;
+    }
+  }
+  const basic = value.match(/(?:^|;)\s*filename\s*=\s*"([^"]*)"/i)
+    ?? value.match(/(?:^|;)\s*filename\s*=\s*([^;]+)/i);
+  return basic ? basic[1].trim() : null;
 }
 
 export function mimeMatchesInspected(mimeType, inspected, mediaType) {
