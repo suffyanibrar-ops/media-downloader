@@ -41,7 +41,9 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 MAX_REDIRECTS = 5
-MAX_PAGE_BYTES = 3_000_000
+# LinkedIn feed/update variants measured 3.71 MB in hosted signed-out probes.
+# Allow normal public-HTML variation without removing the firm memory bound.
+MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_MEDIA_BYTES_CAP = 512 * 1024 * 1024  # absolute ceiling for direct downloads
 CHUNK = 256 * 1024
 

@@ -355,3 +355,22 @@ def test_public_page_over_size_is_rejected_not_silently_truncated(monkeypatch):
     _stub_open(monkeypatch, [(200, b"x" * 33, {"content-type": "text/html"})])
     with pytest.raises(PageFetchError, match="exceeded 32 bytes"):
         fetch_public_page("https://www.linkedin.com/foo", max_bytes=32)
+
+
+def test_public_page_default_limit_accepts_measured_linkedin_feed_variant(monkeypatch):
+    """Hosted measurement: activity-6755227034584170496 returned 3,712,946 bytes."""
+    prefix = (
+        b'<!doctype html><html><head><meta property="og:image" '
+        b'content="https://media.licdn.com/image.jpg"></head><body>'
+    )
+    suffix = b"</body></html>"
+    measured_size = 3_712_946
+    body = prefix + b"x" * (measured_size - len(prefix) - len(suffix)) + suffix
+    assert len(body) == measured_size
+    _stub_open(monkeypatch, [(200, body, {"content-type": "text/html; charset=utf-8"})])
+
+    _url, html = fetch_public_page("https://www.linkedin.com/feed/update/urn:li:activity:6755227034584170496/")
+
+    assert len(html.encode("utf-8")) == measured_size
+    metadata = parse_page_metadata(html, "https://www.linkedin.com/feed/update/urn:li:activity:6755227034584170496/")
+    assert [image["url"] for image in metadata.images] == ["https://media.licdn.com/image.jpg"]
