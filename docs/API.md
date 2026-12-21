@@ -197,7 +197,16 @@ Crash recovery moves an abandoned `extracting`/`downloading`/`processing` job ba
 | `UNSUPPORTED_CONTENT` | 422 | Valid host, but not a single downloadable media item |
 | `PRIVATE_CONTENT` | 403 | Private / unauthorized media |
 | `LOGIN_REQUIRED` | 403 | Platform demands a signed-in session (never bypassed) |
-| `CONTENT_UNAVAILABLE` | 404 | Deleted, region-blocked, age-restricted, or verification challenge |
+| `CONTENT_UNAVAILABLE` | 404 | Unavailable/verification challenge; the exact cause may be ambiguous |
+| `LINK_RESOLUTION_FAILED` | 502 | Short-link resolution failed; use a canonical URL or retry |
+| `FACEBOOK_LOGIN_REQUIRED` / `FACEBOOK_CONTENT_PRIVATE` | 403 / 403 | Explicit Facebook sign-in or audience restriction |
+| `FACEBOOK_POST_DELETED` | 410 | Explicit Facebook deletion/owner-removal evidence only |
+| `FACEBOOK_MEDIA_NOT_FOUND` | 404 | Explicit media-not-found evidence; availability remains unknown |
+| `FACEBOOK_PHOTO_EXTRACTION_FAILED` / `FACEBOOK_VIDEO_EXTRACTION_FAILED` | 502 / 502 | No usable photo/video after provider fallback |
+| `FACEBOOK_RATE_LIMITED` | 429 | Facebook rate-limited the request; never bypassed |
+| `FACEBOOK_TEMPORARY_ERROR` | 503 | Temporary Facebook/network/engine response failure |
+| `UNSUPPORTED_MEDIA_TYPE` | 422 | Text-only, unknown or unsupported media; not proof of deletion |
+| `EXTRACTION_ENGINE_ERROR` | 502 | Unexpected extraction-engine failure |
 | `EXTRACTOR_FAILURE` | 502 | Extractor error (also used when a produced file fails verification) |
 | `EXTRACTOR_UNAVAILABLE` | 503 | Engine not installed on the server |
 | `SERVICE_UNAVAILABLE` | 503 | SQLite/job service or a required health dependency is unavailable |

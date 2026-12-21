@@ -35,17 +35,26 @@ from media_core.platforms import Platform, normalize_url
         ("https://fb.watch/abc123XYZ/", "https://fb.watch/abc123XYZ/", "video"),
         ("https://www.facebook.com/share/r/AbCd1234/", "https://www.facebook.com/share/r/AbCd1234/", "video"),
         ("https://www.facebook.com/share/p/1Mgke8vaG8/", "https://www.facebook.com/share/p/1Mgke8vaG8/", "post"),
+        ("https://www.facebook.com/share/v/AbCd1234/", "https://www.facebook.com/share/v/AbCd1234/", "video"),
+        ("https://www.facebook.com/reel.php?v=1943984979901727", "https://www.facebook.com/reel/1943984979901727/", "video"),
         ("https://www.facebook.com/nasa/videos/10153231379946729/", "https://www.facebook.com/nasa/videos/10153231379946729/", "video"),
+        ("https://m.facebook.com/nasa/videos/pcb.1234567890/10153231379946729/?ref=share", "https://www.facebook.com/nasa/videos/pcb.1234567890/10153231379946729/", "video"),
+        ("https://www.facebook.com/nasa/videos/pfbid0AbCdEf12345/", "https://www.facebook.com/nasa/videos/pfbid0AbCdEf12345/", "video"),
         (
             "https://www.facebook.com/lidlbulgaria/posts/pfbid0MW5S6ETQoHH2i63SNLUwdG7SoeKyrQvvHz1zh4MyGKxzgR3RwHepLS43wVPeS49Rl?rdid=1",
             "https://www.facebook.com/lidlbulgaria/posts/pfbid0MW5S6ETQoHH2i63SNLUwdG7SoeKyrQvvHz1zh4MyGKxzgR3RwHepLS43wVPeS49Rl/",
             "post",
         ),
-        ("https://www.facebook.com/photo/?fbid=1580109494162175&set=a.123", "https://www.facebook.com/photo/?fbid=1580109494162175", "post"),
+        ("https://www.facebook.com/photo/?fbid=1580109494162175&set=a.123&id=100000000000000&type=3&utm_source=share", "https://www.facebook.com/photo/?fbid=1580109494162175&id=100000000000000&set=a.123&type=3", "post"),
         ("https://www.facebook.com/photo.php?fbid=1580109494162175", "https://www.facebook.com/photo/?fbid=1580109494162175", "post"),
         (
             "https://www.facebook.com/permalink.php?story_fbid=1234567890&id=100000000000000",
             "https://www.facebook.com/permalink.php?story_fbid=1234567890&id=100000000000000",
+            "post",
+        ),
+        (
+            "https://m.facebook.com/story.php?story_fbid=1234567890&id=100000000000000&substory_index=2&ref=share",
+            "https://www.facebook.com/story.php?story_fbid=1234567890&id=100000000000000&substory_index=2",
             "post",
         ),
         # --- LinkedIn ---

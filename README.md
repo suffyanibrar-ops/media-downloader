@@ -232,6 +232,10 @@ REAL_E2E=1 npm run test:browser
 That mode uses your configured real engine and may fail because of platform challenges, network
 policy or content availability; such failures must not be hidden by fixtures.
 
+Facebook URL forms, resolver behavior, diagnostic codes and the separate manual public-URL integration
+workflow are documented in [docs/FACEBOOK_DIAGNOSTICS.md](docs/FACEBOOK_DIAGNOSTICS.md). Its metadata
+and one-file download confirmations are independent; deterministic tests are not live-download proof.
+
 ## Platform support and acceptable use
 
 | Platform | Implementation | Caveat |

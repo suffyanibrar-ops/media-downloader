@@ -233,6 +233,39 @@ def test_fetch_public_page_follows_and_revalidates_redirects(monkeypatch):
     assert excinfo.value.code in (ErrorCode.INVALID_URL, ErrorCode.BLOCKED_HOST)
 
 
+def test_fetch_public_page_rejects_off_platform_redirect_before_dns(monkeypatch):
+    _stub_open(monkeypatch, [(302, b"", {"location": "https://evil.example/redirect"})])
+    with pytest.raises(MediaError) as excinfo:
+        fetch_public_page(
+            "https://www.linkedin.com/foo",
+            is_allowed_host=lambda host: host == "www.linkedin.com",
+        )
+    # The deterministic DNS fixture would return INVALID_URL for evil.example;
+    # BLOCKED_HOST proves the allowlist ran before that lookup.
+    assert excinfo.value.code == ErrorCode.BLOCKED_HOST
+
+
+def test_fetch_public_page_rejects_initial_off_platform_host_before_dns():
+    with pytest.raises(MediaError) as excinfo:
+        fetch_public_page(
+            "https://evil.example/redirect",
+            is_allowed_host=lambda host: host == "www.linkedin.com",
+        )
+    assert excinfo.value.code == ErrorCode.BLOCKED_HOST
+
+
+def test_fetch_public_page_bounds_redirect_loops(monkeypatch):
+    _stub_open(
+        monkeypatch,
+        [(302, b"", {"location": "https://www.linkedin.com/loop"})] * (opengraph.MAX_REDIRECTS + 1),
+    )
+    with pytest.raises(PageFetchError, match="too many redirects"):
+        fetch_public_page(
+            "https://www.linkedin.com/loop",
+            is_allowed_host=lambda host: host == "www.linkedin.com",
+        )
+
+
 def test_direct_download_writes_file_and_reports_progress(monkeypatch, settings, tmp_path):
     payload = b"\xff\xd8\xff\xe0" + b"JFIF-data" * 200
     _stub_open(monkeypatch, [(200, payload, {"content-type": "image/jpeg", "content-length": str(len(payload))})])

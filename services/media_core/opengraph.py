@@ -95,13 +95,28 @@ def _open(url: str, timeout: float) -> tuple[http.client.HTTPConnection, int, An
     return connection, response.status, response
 
 
-def fetch_public_page(url: str, *, timeout: float = 20.0, max_bytes: int = MAX_PAGE_BYTES) -> tuple[str, str]:
+def _check_page_url(url: str, is_allowed_host: Callable[[str], bool] | None) -> str:
+    """Apply the host allowlist before DNS, then validate the public address."""
+    checked = check_url(url, resolve_dns=False)
+    if is_allowed_host is not None and not is_allowed_host(checked.host):
+        raise MediaError(ErrorCode.BLOCKED_HOST, detail=f"public-page host not allowlisted: {checked.host}")
+    return check_url(checked.url).url
+
+
+def fetch_public_page(
+    url: str,
+    *,
+    timeout: float = 20.0,
+    max_bytes: int = MAX_PAGE_BYTES,
+    is_allowed_host: Callable[[str], bool] | None = None,
+) -> tuple[str, str]:
     """Fetch a public HTML page. Returns (final_url, html_text).
 
     Every hop is re-validated; the response is size-capped and decoded with the
-    declared charset (defaulting to UTF-8 with replacement).
+    declared charset (defaulting to UTF-8 with replacement). Production adapters
+    supply their platform allowlist, which is checked before every DNS lookup.
     """
-    current = check_url(url).url
+    current = _check_page_url(url, is_allowed_host)
     for _ in range(MAX_REDIRECTS + 1):
         try:
             connection, status, response = _open(current, timeout)
@@ -110,7 +125,7 @@ def fetch_public_page(url: str, *, timeout: float = 20.0, max_bytes: int = MAX_P
         try:
             location = response.getheader("location")
             if status in (301, 302, 303, 307, 308) and location:
-                current = check_url(urljoin(current, location)).url
+                current = _check_page_url(urljoin(current, location), is_allowed_host)
                 continue
             if status >= 400:
                 raise PageFetchError(f"HTTP {status}", status=status)

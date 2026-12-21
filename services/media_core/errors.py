@@ -14,6 +14,17 @@ class ErrorCode:
     PRIVATE_CONTENT = "PRIVATE_CONTENT"
     LOGIN_REQUIRED = "LOGIN_REQUIRED"
     CONTENT_UNAVAILABLE = "CONTENT_UNAVAILABLE"
+    LINK_RESOLUTION_FAILED = "LINK_RESOLUTION_FAILED"
+    FACEBOOK_LOGIN_REQUIRED = "FACEBOOK_LOGIN_REQUIRED"
+    FACEBOOK_CONTENT_PRIVATE = "FACEBOOK_CONTENT_PRIVATE"
+    FACEBOOK_POST_DELETED = "FACEBOOK_POST_DELETED"
+    FACEBOOK_MEDIA_NOT_FOUND = "FACEBOOK_MEDIA_NOT_FOUND"
+    FACEBOOK_PHOTO_EXTRACTION_FAILED = "FACEBOOK_PHOTO_EXTRACTION_FAILED"
+    FACEBOOK_VIDEO_EXTRACTION_FAILED = "FACEBOOK_VIDEO_EXTRACTION_FAILED"
+    FACEBOOK_RATE_LIMITED = "FACEBOOK_RATE_LIMITED"
+    FACEBOOK_TEMPORARY_ERROR = "FACEBOOK_TEMPORARY_ERROR"
+    UNSUPPORTED_MEDIA_TYPE = "UNSUPPORTED_MEDIA_TYPE"
+    EXTRACTION_ENGINE_ERROR = "EXTRACTION_ENGINE_ERROR"
     EXTRACTOR_FAILURE = "EXTRACTOR_FAILURE"
     EXTRACTOR_UNAVAILABLE = "EXTRACTOR_UNAVAILABLE"
     SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
@@ -43,6 +54,17 @@ HTTP_STATUS = {
     ErrorCode.LOGIN_REQUIRED: 403,
     ErrorCode.CONTENT_UNAVAILABLE: 404,
     ErrorCode.CONTENT_UNAVAILABLE + "_GONE": 410,
+    ErrorCode.LINK_RESOLUTION_FAILED: 502,
+    ErrorCode.FACEBOOK_LOGIN_REQUIRED: 403,
+    ErrorCode.FACEBOOK_CONTENT_PRIVATE: 403,
+    ErrorCode.FACEBOOK_POST_DELETED: 410,
+    ErrorCode.FACEBOOK_MEDIA_NOT_FOUND: 404,
+    ErrorCode.FACEBOOK_PHOTO_EXTRACTION_FAILED: 502,
+    ErrorCode.FACEBOOK_VIDEO_EXTRACTION_FAILED: 502,
+    ErrorCode.FACEBOOK_RATE_LIMITED: 429,
+    ErrorCode.FACEBOOK_TEMPORARY_ERROR: 503,
+    ErrorCode.UNSUPPORTED_MEDIA_TYPE: 422,
+    ErrorCode.EXTRACTION_ENGINE_ERROR: 502,
     ErrorCode.RATE_LIMITED: 429,
     ErrorCode.QUEUE_OVERLOAD: 503,
     ErrorCode.JOB_NOT_FOUND: 404,
@@ -69,6 +91,17 @@ MESSAGES = {
     ErrorCode.PRIVATE_CONTENT: "This content is private. Only public or owner-authorized media can be processed.",
     ErrorCode.LOGIN_REQUIRED: "This content requires a signed-in session, which we never collect or reuse.",
     ErrorCode.CONTENT_UNAVAILABLE: "The content is unavailable. It may have been deleted, region-blocked or age-restricted.",
+    ErrorCode.LINK_RESOLUTION_FAILED: "We could not resolve this short link to a supported public post. Try again or use the full canonical URL.",
+    ErrorCode.FACEBOOK_LOGIN_REQUIRED: "Facebook requires a signed-in session for this post. We never collect or reuse accounts or cookies.",
+    ErrorCode.FACEBOOK_CONTENT_PRIVATE: "Facebook refused signed-out access. This post may be private or restricted to a specific audience.",
+    ErrorCode.FACEBOOK_POST_DELETED: "Facebook explicitly reported that this post was deleted or removed by its owner.",
+    ErrorCode.FACEBOOK_MEDIA_NOT_FOUND: "Facebook could not find the requested media. The post's availability remains unknown.",
+    ErrorCode.FACEBOOK_PHOTO_EXTRACTION_FAILED: "We could not extract a downloadable photo from this Facebook post. It may be text-only, restricted, or temporarily unavailable.",
+    ErrorCode.FACEBOOK_VIDEO_EXTRACTION_FAILED: "We could not extract a downloadable video from this Facebook link. It may be restricted or temporarily unavailable.",
+    ErrorCode.FACEBOOK_RATE_LIMITED: "Facebook rate-limited this request. Wait before trying again; we do not bypass rate limits.",
+    ErrorCode.FACEBOOK_TEMPORARY_ERROR: "Facebook or the connection to it is temporarily unavailable. Try again shortly.",
+    ErrorCode.UNSUPPORTED_MEDIA_TYPE: "No supported downloadable media was found. The post may be text-only, or its media availability could not be determined.",
+    ErrorCode.EXTRACTION_ENGINE_ERROR: "The extraction engine could not read Facebook's response. This does not establish why the media is unavailable.",
     ErrorCode.EXTRACTOR_FAILURE: "The extractor could not read this page. Platform changes can break extraction temporarily.",
     ErrorCode.EXTRACTOR_UNAVAILABLE: "The media engine is not available on this server yet. Try again shortly.",
     ErrorCode.SERVICE_UNAVAILABLE: "The media service is temporarily unavailable. Try again shortly.",
