@@ -65,14 +65,15 @@ export const PLATFORM_LIST: PlatformMeta[] = [
     name: "Facebook",
     href: "/facebook",
     host: "facebook.com · fb.watch",
-    tagline: "Videos, Reels and public posts",
+    tagline: "Videos, Reels, photos and public posts",
     blurb:
-      "Public videos and Reels are read by yt-dlp's maintained Facebook extractors. Public photo and text posts are read from the link-preview metadata the page itself publishes. Anything behind a sign-in wall is reported, never worked around.",
+      "Public videos and Reels are read by yt-dlp's maintained Facebook extractors. Public photo and text+media posts can use the link-preview metadata the page itself publishes. Anything behind a sign-in wall is reported, never worked around.",
     supports: [
-      "Public videos, Reels, /watch links and fb.watch short links",
-      "Public /share/ links when Facebook redirects them to a canonical public post",
+      "Public videos, Reels, Watch, permalinks and username/videos links",
+      "Public /share/p, /share/v, /share/r and fb.watch links with guarded redirects",
+      "Mobile Facebook URLs and validated photo/album query parameters",
       "SD/HD renditions exactly as Facebook publishes them, merged with FFmpeg",
-      "Public photo and post pages through their link-preview metadata",
+      "Public photos and multi-item posts with per-item format selection when exposed",
       "Audio-only streams when the extractor exposes them",
     ],
     limits: [

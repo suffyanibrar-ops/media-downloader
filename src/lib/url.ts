@@ -294,6 +294,14 @@ function normalizeFacebook(url: URL): UrlValidation {
       kind,
     },
   });
+  const queryString = (fields: readonly (readonly [string, RegExp])[]): string => {
+    const retained = new URLSearchParams();
+    for (const [key, pattern] of fields) {
+      const value = param(key);
+      if (value && pattern.test(value)) retained.append(key, value);
+    }
+    return retained.toString();
+  };
 
   if (hostMatches(host, "fb.watch") || host === "fb.me") {
     const code = segments[0];
@@ -307,8 +315,9 @@ function normalizeFacebook(url: URL): UrlValidation {
     return fail("UNSUPPORTED_CONTENT", MESSAGES.facebook);
   }
 
-  if (segments[0] === "reel" && segments[1]) {
-    if (FB_ID.test(segments[1])) return ok(`https://www.facebook.com/reel/${segments[1]}/`, "video");
+  if (segments[0] === "reel" || segments[0] === "reel.php") {
+    const reelId = segments[0] === "reel" ? segments[1] : param("v");
+    if (reelId && FB_ID.test(reelId)) return ok(`https://www.facebook.com/reel/${reelId}/`, "video");
     return fail("UNSUPPORTED_CONTENT", MESSAGES.facebook);
   }
 
@@ -321,14 +330,31 @@ function normalizeFacebook(url: URL): UrlValidation {
   }
 
   const videosIndex = segments.indexOf("videos");
-  if (videosIndex >= 0 && segments[videosIndex + 1] && FB_ID.test(segments[videosIndex + 1])) {
-    const path = segments.slice(0, videosIndex + 2).join("/");
-    return ok(`https://www.facebook.com/${path}/`, "video");
+  if (videosIndex >= 0) {
+    const value = segments[videosIndex + 1] ?? "";
+    let end = videosIndex + 1;
+    let valid = FB_ID.test(value) || /^pfbid[A-Za-z0-9]+$/.test(value);
+    if (value.startsWith("pcb.")) {
+      const videoId = segments[videosIndex + 2] ?? "";
+      valid = FB_ID.test(value.slice(4)) && FB_ID.test(videoId);
+      end = videosIndex + 2;
+    }
+    if (valid) {
+      const path = segments.slice(0, end + 1).join("/");
+      return ok(`https://www.facebook.com/${path}/`, "video");
+    }
   }
 
   if (segments[0] === "photo" || segments[0] === "photo.php") {
     const photoId = param("fbid");
-    if (photoId && FB_ID.test(photoId)) return ok(`https://www.facebook.com/photo/?fbid=${photoId}`, "post");
+    if (photoId && FB_ID.test(photoId)) {
+      const extra = queryString([
+        ["id", FB_ID],
+        ["set", /^[A-Za-z0-9_.-]{1,120}$/],
+        ["type", /^\d{1,3}$/],
+      ]);
+      return ok(`https://www.facebook.com/photo/?fbid=${photoId}${extra ? `&${extra}` : ""}`, "post");
+    }
     return fail("UNSUPPORTED_CONTENT", MESSAGES.facebook);
   }
 
@@ -336,7 +362,11 @@ function normalizeFacebook(url: URL): UrlValidation {
     const storyId = param("story_fbid");
     const ownerId = param("id");
     if (storyId && FB_TOKEN.test(storyId) && ownerId && FB_ID.test(ownerId)) {
-      return ok(`https://www.facebook.com/${segments[0]}?story_fbid=${storyId}&id=${ownerId}`, "post");
+      const extra = queryString([["substory_index", /^\d{1,10}$/]]);
+      return ok(
+        `https://www.facebook.com/${segments[0]}?story_fbid=${storyId}&id=${ownerId}${extra ? `&${extra}` : ""}`,
+        "post",
+      );
     }
     return fail("UNSUPPORTED_CONTENT", MESSAGES.facebook);
   }

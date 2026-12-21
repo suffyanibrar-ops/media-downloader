@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from .config import Settings, get_settings
 from .errors import ErrorCode, MediaError
@@ -274,6 +274,16 @@ def _fb_query_value(query: dict[str, list[str]], *keys: str) -> str | None:
     return None
 
 
+def _fb_query_string(query: dict[str, list[str]], fields: tuple[tuple[str, str], ...]) -> str:
+    """Retain only validated, meaningful Facebook parameters in a stable order."""
+    retained: list[tuple[str, str]] = []
+    for key, pattern in fields:
+        value = _fb_query_value(query, key)
+        if value and re.fullmatch(pattern, value):
+            retained.append((key, value))
+    return urlencode(retained)
+
+
 def _normalize_facebook(url: str, original: str) -> ValidatedUrl:
     """Canonicalize the public Facebook URL shapes we can act on."""
     parts = urlsplit(url)
@@ -292,9 +302,10 @@ def _normalize_facebook(url: str, original: str) -> ValidatedUrl:
             return ValidatedUrl(Platform.FACEBOOK, f"https://www.facebook.com/watch/?v={video_id}", "video", original)
         raise MediaError(ErrorCode.UNSUPPORTED_CONTENT, message=_FB_UNSUPPORTED, detail="watch url without a video id")
 
-    if segments[:1] == ["reel"] and len(segments) >= 2:
-        if _FB_ID.match(segments[1]):
-            return ValidatedUrl(Platform.FACEBOOK, f"https://www.facebook.com/reel/{segments[1]}/", "video", original)
+    if segments[:1] in (["reel"], ["reel.php"]):
+        reel_id = segments[1] if segments[:1] == ["reel"] and len(segments) >= 2 else _fb_query_value(query, "v")
+        if reel_id and _FB_ID.fullmatch(reel_id):
+            return ValidatedUrl(Platform.FACEBOOK, f"https://www.facebook.com/reel/{reel_id}/", "video", original)
         raise MediaError(ErrorCode.UNSUPPORTED_CONTENT, message=_FB_UNSUPPORTED, detail="reel url without a numeric id")
 
     if segments[:1] == ["share"] and len(segments) >= 3:
@@ -306,23 +317,42 @@ def _normalize_facebook(url: str, original: str) -> ValidatedUrl:
 
     if "videos" in segments:
         index = segments.index("videos")
-        if index + 1 < len(segments) and _FB_ID.match(segments[index + 1]):
-            path = "/".join(segments[: index + 2])
+        value = segments[index + 1] if index + 1 < len(segments) else ""
+        end = index + 1
+        if value.startswith("pcb.") and index + 2 < len(segments):
+            # Album/video permalinks such as /user/videos/pcb.<post>/<video>/.
+            if _FB_ID.fullmatch(value[4:]) and _FB_ID.fullmatch(segments[index + 2]):
+                end = index + 2
+            else:
+                value = ""
+        elif not (_FB_ID.fullmatch(value) or re.fullmatch(r"pfbid[A-Za-z0-9]+", value)):
+            value = ""
+        if value:
+            path = "/".join(segments[: end + 1])
             return ValidatedUrl(Platform.FACEBOOK, f"https://www.facebook.com/{path}/", "video", original)
 
     if segments[:1] in (["photo"], ["photo.php"]):
         photo_id = _fb_query_value(query, "fbid")
-        if photo_id and _FB_ID.match(photo_id):
-            return ValidatedUrl(Platform.FACEBOOK, f"https://www.facebook.com/photo/?fbid={photo_id}", "post", original)
+        if photo_id and _FB_ID.fullmatch(photo_id):
+            # set/id/type identify the album, owner and presentation. Tracking
+            # parameters are deliberately excluded; invalid values are not copied.
+            extra = _fb_query_string(
+                query,
+                (("id", r"\d{5,25}"), ("set", r"[A-Za-z0-9_.-]{1,120}"), ("type", r"\d{1,3}")),
+            )
+            query_string = f"fbid={photo_id}" + (f"&{extra}" if extra else "")
+            return ValidatedUrl(Platform.FACEBOOK, f"https://www.facebook.com/photo/?{query_string}", "post", original)
         raise MediaError(ErrorCode.UNSUPPORTED_CONTENT, message=_FB_UNSUPPORTED, detail="photo url without fbid")
 
     if segments[:1] in (["permalink.php"], ["story.php"]):
         story_id = _fb_query_value(query, "story_fbid")
         owner_id = _fb_query_value(query, "id")
-        if story_id and _FB_TOKEN.match(story_id) and owner_id and _FB_ID.match(owner_id):
+        if story_id and _FB_TOKEN.fullmatch(story_id) and owner_id and _FB_ID.fullmatch(owner_id):
+            extra = _fb_query_string(query, (("substory_index", r"\d{1,10}"),))
+            query_string = f"story_fbid={story_id}&id={owner_id}" + (f"&{extra}" if extra else "")
             return ValidatedUrl(
                 Platform.FACEBOOK,
-                f"https://www.facebook.com/{segments[0]}?story_fbid={story_id}&id={owner_id}",
+                f"https://www.facebook.com/{segments[0]}?{query_string}",
                 "post",
                 original,
             )

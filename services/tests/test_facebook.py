@@ -82,7 +82,7 @@ def test_login_redirect_remains_a_refusal(monkeypatch, settings, share_url):
 
     with pytest.raises(MediaError) as excinfo:
         FacebookAdapter().extract(share_url, settings)
-    assert excinfo.value.code == ErrorCode.LOGIN_REQUIRED
+    assert excinfo.value.code == ErrorCode.FACEBOOK_LOGIN_REQUIRED
 
 
 def test_selected_download_uses_the_same_canonical_post(monkeypatch, settings_no_ffmpeg, share_url, tmp_path):
@@ -127,7 +127,9 @@ def test_share_without_redirect_keeps_public_metadata_fallback(monkeypatch, sett
     monkeypatch.setattr(YtDlpAdapter, "probe_info", no_video)
     fetched: list[str] = []
 
-    def public_page(url, timeout):
+    def public_page(url, timeout, *, is_allowed_host):
+        assert is_allowed_host("www.facebook.com")
+        assert not is_allowed_host("evil.example")
         fetched.append(url)
         return url, """<html><head>
             <meta property="og:title" content="Public shared image">

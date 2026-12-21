@@ -37,7 +37,7 @@ def _public_pin_page(monkeypatch, html: str = PIN_HTML) -> None:
     monkeypatch.setattr(
         extractors,
         "fetch_public_page",
-        lambda url, timeout: (url, html),
+        lambda url, timeout, **kwargs: (url, html),
     )
 
 
@@ -136,7 +136,7 @@ def test_public_page_http_failures_keep_their_meaning(
     adapter = PinterestAdapter()
     monkeypatch.setattr(adapter, "probe_info", _no_video_formats)
 
-    def refuse(url, timeout):
+    def refuse(url, timeout, **kwargs):
         raise PageFetchError(f"HTTP {status}", status=status)
 
     monkeypatch.setattr(extractors, "fetch_public_page", refuse)

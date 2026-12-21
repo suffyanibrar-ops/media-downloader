@@ -125,6 +125,7 @@ def normalize_media(
         "platform": platform.value,
         "platformLabel": PLATFORM_LABELS.get(platform, "Supported site"),
         "sourceUrl": validated.url,
+        "resolvedUrl": validated.url,
         "webpageUrl": safe_https_url(info.get("webpage_url")) or validated.url,
         "extractor": safe_text(info.get("extractor_key"), 60),
         "urlKind": validated.kind,

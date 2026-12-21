@@ -407,7 +407,11 @@ class YtDlpAdapter:
     ) -> dict[str, Any]:
         """Fallback for public pages that publish media only in link-preview metadata."""
         try:
-            final_url, html = fetch_public_page(validated.url, timeout=20.0)
+            final_url, html = fetch_public_page(
+                validated.url,
+                timeout=20.0,
+                is_allowed_host=lambda host: detect_platform(host, settings) is self.platform,
+            )
         except PageFetchError as fetch_error:
             status = fetch_error.status
             detail = f"public page fetch failed ({fetch_error}); engine said: {original_error.code}"
@@ -844,12 +848,12 @@ class PinterestAdapter(YtDlpAdapter):
 
 
 class FacebookAdapter(YtDlpAdapter):
-    """Facebook videos, Reels and public posts.
+    """Facebook videos, Reels, photos, albums and public text+media posts.
 
-    Videos and Reels are read by yt-dlp's maintained Facebook extractors. Photo
-    and text posts are not yt-dlp's domain, so when the engine reports no media
-    the public page's link-preview metadata is tried (the same metadata
-    Facebook publishes for link sharing). Sign-in walls are reported honestly.
+    Maintained yt-dlp extractors remain the primary engine. Public Open Graph
+    metadata is a bounded fallback for photos and other media yt-dlp does not
+    expose. Short links are resolved with the same guarded redirect policy for
+    extraction and download; no credentials or access-control bypass are used.
     """
 
     platform = Platform.FACEBOOK
@@ -860,49 +864,175 @@ class FacebookAdapter(YtDlpAdapter):
         "and posts are accessible — we never use accounts or cookies."
     )
 
-    def _resolve_public_share(self, validated: ValidatedUrl, settings: Settings) -> ValidatedUrl:
-        """Resolve a public `/share/` redirect without weakening access controls.
+    _FACEBOOK_ERROR_CODES = frozenset(
+        {
+            ErrorCode.LINK_RESOLUTION_FAILED,
+            ErrorCode.FACEBOOK_LOGIN_REQUIRED,
+            ErrorCode.FACEBOOK_CONTENT_PRIVATE,
+            ErrorCode.FACEBOOK_POST_DELETED,
+            ErrorCode.FACEBOOK_MEDIA_NOT_FOUND,
+            ErrorCode.FACEBOOK_PHOTO_EXTRACTION_FAILED,
+            ErrorCode.FACEBOOK_VIDEO_EXTRACTION_FAILED,
+            ErrorCode.FACEBOOK_RATE_LIMITED,
+            ErrorCode.FACEBOOK_TEMPORARY_ERROR,
+            ErrorCode.UNSUPPORTED_MEDIA_TYPE,
+            ErrorCode.EXTRACTION_ENGINE_ERROR,
+        }
+    )
 
-        yt-dlp's Facebook extractors do not match these share URLs directly. When
-        Facebook supplies a canonical public post redirect, use it for both metadata
-        and the subsequent file download. If there is no redirect, retain the original
-        URL so the existing public Open Graph fallback can still read the share page.
+    @staticmethod
+    def _is_photo_url(validated: ValidatedUrl) -> bool:
+        path = (urlsplit(validated.url).path or "").lower()
+        return path.startswith(("/photo/", "/photo.php")) or "/photo/" in path
+
+    @staticmethod
+    def _is_video_url(validated: ValidatedUrl) -> bool:
+        path = (urlsplit(validated.url).path or "").lower()
+        return validated.kind in ("video", "short") or path.startswith(("/watch", "/reel/", "/reel.php"))
+
+    def _classify_error(self, error: MediaError, validated: ValidatedUrl) -> MediaError:
+        """Add Facebook diagnostics without turning uncertainty into deletion.
+
+        Classification happens after the Open Graph fallback so "no video
+        formats" from yt-dlp does not prevent a public photo fallback. Details
+        remain server-side; only the structured code and safe message cross the
+        API boundary.
         """
-        segments = [segment for segment in (urlsplit(validated.url).path or "/").split("/") if segment]
-        if segments[:1] != ["share"] or len(segments) < 3:
+        if error.code in self._FACEBOOK_ERROR_CODES:
+            return error
+        # Format, storage, FFmpeg, cancellation and queue errors retain their
+        # existing meaning rather than being mislabeled as Facebook failures.
+        if error.code not in (
+            ErrorCode.LOGIN_REQUIRED,
+            ErrorCode.PRIVATE_CONTENT,
+            ErrorCode.CONTENT_UNAVAILABLE,
+            ErrorCode.UNSUPPORTED_CONTENT,
+            ErrorCode.EXTRACTOR_FAILURE,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            ErrorCode.RATE_LIMITED,
+            ErrorCode.TIMEOUT,
+        ):
+            return error
+
+        detail = error.detail or ""
+        text = f"{error.message}\n{detail}".lower()
+
+        def mapped(code: str, *, retryable: bool | None = None, message: str | None = None) -> MediaError:
+            return MediaError(
+                code,
+                message=message,
+                detail=detail or error.message,
+                retryable=error.retryable if retryable is None else retryable,
+            )
+
+        # Only explicit deletion/removal evidence may use the deleted code.
+        if re.search(
+            r"(?:was|has been|is)\s+deleted|deleted\s+by\s+(?:the\s+)?(?:user|owner|uploader)|removed\s+by\s+(?:the\s+)?(?:user|owner|uploader)",
+            text,
+        ):
+            return mapped(ErrorCode.FACEBOOK_POST_DELETED, retryable=False)
+        if error.code == ErrorCode.PRIVATE_CONTENT or any(
+            token in text for token in ("private video", "private post", "private photo", "this content is private", "private account")
+        ):
+            return mapped(ErrorCode.FACEBOOK_CONTENT_PRIVATE, retryable=False)
+        if error.code == ErrorCode.LOGIN_REQUIRED or any(
+            token in text for token in ("login required", "log in", "log into", "sign in to", "signed in", "logged in", "requires authentication", "login wall")
+        ):
+            return mapped(ErrorCode.FACEBOOK_LOGIN_REQUIRED, message=self.login_wall_message, retryable=False)
+        if error.code == ErrorCode.RATE_LIMITED or any(
+            token in text for token in ("http error 429", "http 429", "too many requests", "rate limit", "rate-limit")
+        ):
+            return mapped(ErrorCode.FACEBOOK_RATE_LIMITED, retryable=True)
+        if error.code in (ErrorCode.SERVICE_UNAVAILABLE, ErrorCode.TIMEOUT) or any(
+            token in text
+            for token in ("ssl", "tls", "connection closed", "connection reset", "http error 5", "http 5", "timed out", "timeout")
+        ):
+            return mapped(ErrorCode.FACEBOOK_TEMPORARY_ERROR, retryable=True)
+        if "cannot parse data" in text or "page structure" in text:
+            return mapped(ErrorCode.FACEBOOK_TEMPORARY_ERROR, retryable=True)
+
+        no_formats = any(
+            token in text
+            for token in ("no video formats found", "no formats found", "no usable formats", "no video found", "no video could be found", "no media found")
+        )
+        if no_formats:
+            if self._is_photo_url(validated):
+                return mapped(ErrorCode.FACEBOOK_PHOTO_EXTRACTION_FAILED, retryable=False)
+            if self._is_video_url(validated):
+                return mapped(ErrorCode.FACEBOOK_VIDEO_EXTRACTION_FAILED, retryable=False)
+            return mapped(ErrorCode.UNSUPPORTED_MEDIA_TYPE, retryable=False)
+        http_404 = re.search(r"\bhttp(?:\s+error)?\s*404\b|\bstatus(?:\s+code)?\s*404\b", text)
+        if http_404 or any(token in text for token in ("not found", "does not exist", "video unavailable", "content unavailable")):
+            return mapped(ErrorCode.FACEBOOK_MEDIA_NOT_FOUND, retryable=False)
+        if error.code in (ErrorCode.UNSUPPORTED_CONTENT, ErrorCode.CONTENT_UNAVAILABLE):
+            if self._is_photo_url(validated):
+                return mapped(ErrorCode.FACEBOOK_PHOTO_EXTRACTION_FAILED, retryable=False)
+            if self._is_video_url(validated):
+                return mapped(ErrorCode.FACEBOOK_VIDEO_EXTRACTION_FAILED, retryable=False)
+            return mapped(ErrorCode.UNSUPPORTED_MEDIA_TYPE, retryable=False)
+        if error.code == ErrorCode.EXTRACTOR_FAILURE:
+            return mapped(ErrorCode.EXTRACTION_ENGINE_ERROR, retryable=error.retryable)
+        return error
+
+    def _resolve_public_url(self, validated: ValidatedUrl, settings: Settings) -> ValidatedUrl:
+        """Resolve `/share/` and `fb.watch` with bounded, revalidated redirects."""
+        parts = urlsplit(validated.url)
+        host = (parts.hostname or "").lower()
+        segments = [segment for segment in (parts.path or "/").split("/") if segment]
+        is_share = segments[:1] == ["share"] and len(segments) >= 3
+        is_short_host = host == "fb.watch" or host.endswith(".fb.watch") or host == "fb.me"
+        if not is_share and not is_short_host:
             return validated
+
         def stop_at_canonical(candidate: str) -> bool:
-            candidate_path = (urlsplit(candidate).path or "").lower()
+            candidate_parts = urlsplit(candidate)
+            candidate_host = (candidate_parts.hostname or "").lower()
+            candidate_path = (candidate_parts.path or "").lower()
             if any(marker in candidate_path for marker in ("/login", "/checkpoint", "/authwall")):
                 raise MediaError(
-                    ErrorCode.LOGIN_REQUIRED,
+                    ErrorCode.FACEBOOK_LOGIN_REQUIRED,
                     message=self.login_wall_message,
-                    detail="Facebook share redirect returned a sign-in wall; no access-control bypass attempted",
+                    detail="Facebook short-link redirect returned a sign-in wall; no bypass attempted",
                 )
             candidate_segments = [segment for segment in candidate_path.split("/") if segment]
-            return candidate_segments[:1] != ["share"]
-
-        resolved = resolve_redirects(
-            validated.url,
-            is_allowed_host=lambda host: detect_platform(host, settings) is Platform.FACEBOOK,
-            stop_when=stop_at_canonical,
-        )
-        if resolved == validated.url:
-            return validated
-        path = (urlsplit(resolved).path or "").lower()
-        if any(marker in path for marker in ("/login", "/checkpoint", "/authwall")):
-            raise MediaError(
-                ErrorCode.LOGIN_REQUIRED,
-                message=self.login_wall_message,
-                detail="Facebook share redirect returned a sign-in wall; no access-control bypass attempted",
+            still_short = (
+                candidate_segments[:1] == ["share"]
+                or candidate_host == "fb.watch"
+                or candidate_host.endswith(".fb.watch")
+                or candidate_host == "fb.me"
             )
-        canonical = normalize_url(resolved, settings)
-        if canonical.platform is not Platform.FACEBOOK:  # defensive: resolver allowlist already enforces this
-            raise MediaError(ErrorCode.BLOCKED_HOST, detail="Facebook share redirected to another platform")
-        return ValidatedUrl(Platform.FACEBOOK, canonical.url, canonical.kind, validated.original)
+            return not still_short
+
+        try:
+            resolved = resolve_redirects(
+                validated.url,
+                is_allowed_host=lambda candidate_host: detect_platform(candidate_host, settings) is Platform.FACEBOOK,
+                stop_when=stop_at_canonical,
+            )
+            if resolved == validated.url:
+                # Keep the existing public-page fallback when no redirect is supplied.
+                return validated
+            canonical = normalize_url(resolved, settings)
+            if canonical.platform is not Platform.FACEBOOK:
+                raise MediaError(ErrorCode.BLOCKED_HOST, detail="Facebook short link redirected to another platform")
+            return ValidatedUrl(Platform.FACEBOOK, canonical.url, canonical.kind, validated.original)
+        except MediaError as exc:
+            if exc.code in (ErrorCode.BLOCKED_HOST, ErrorCode.FACEBOOK_LOGIN_REQUIRED):
+                raise
+            if exc.code == ErrorCode.LOGIN_REQUIRED:
+                raise self._classify_error(exc, validated) from exc
+            raise MediaError(
+                ErrorCode.LINK_RESOLUTION_FAILED,
+                detail=exc.detail or str(exc),
+                retryable=exc.retryable or exc.code in (ErrorCode.SERVICE_UNAVAILABLE, ErrorCode.TIMEOUT),
+            ) from exc
 
     def extract(self, validated: ValidatedUrl, settings: Settings) -> dict[str, Any]:
-        return super().extract(self._resolve_public_share(validated, settings), settings)
+        resolved = self._resolve_public_url(validated, settings)
+        try:
+            return super().extract(resolved, settings)
+        except MediaError as exc:
+            raise self._classify_error(exc, resolved) from exc
 
     def download(
         self,
@@ -913,26 +1043,11 @@ class FacebookAdapter(YtDlpAdapter):
         settings: Settings,
         progress: ProgressCallback,
     ) -> DownloadOutcome:
-        resolved = self._resolve_public_share(validated, settings)
-        return super().download(resolved, option_id, item_index, job_dir, settings, progress)
-
-    def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
-        mapped = super()._map_error(raw, logger)
-        lowered = raw.lower()
-        if "no video found" in lowered or "no video could be found" in lowered:
-            return MediaError(
-                ErrorCode.UNSUPPORTED_CONTENT,
-                message="No downloadable video was found in that Facebook link. Photo posts are supported when Facebook serves them publicly.",
-                detail=mapped.detail,
-            )
-        if "cannot parse data" in lowered:
-            return MediaError(
-                ErrorCode.EXTRACTOR_FAILURE,
-                message="Facebook changed its page structure and the extractor could not read it.",
-                detail=mapped.detail,
-                retryable=True,
-            )
-        return mapped
+        resolved = self._resolve_public_url(validated, settings)
+        try:
+            return super().download(resolved, option_id, item_index, job_dir, settings, progress)
+        except MediaError as exc:
+            raise self._classify_error(exc, resolved) from exc
 
 
 class LinkedInAdapter(YtDlpAdapter):

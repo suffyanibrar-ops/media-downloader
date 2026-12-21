@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { AppError, ErrorCode, toAppError } from "@/server/errors";
+import { AppError, ErrorCode, isErrorCode, toAppError } from "@/server/errors";
 
 describe("toAppError", () => {
   it("passes an AppError through untouched", () => {
@@ -67,5 +67,41 @@ describe("toAppError", () => {
     const publicEnvelope = JSON.stringify(mapped.toPublic());
     expect(publicEnvelope).not.toContain("/var/lib");
     expect(publicEnvelope).not.toContain("SQLITE_CANTOPEN");
+  });
+});
+
+describe("Facebook diagnostic contract", () => {
+  it.each([
+    [ErrorCode.LINK_RESOLUTION_FAILED, 502],
+    [ErrorCode.FACEBOOK_LOGIN_REQUIRED, 403],
+    [ErrorCode.FACEBOOK_CONTENT_PRIVATE, 403],
+    [ErrorCode.FACEBOOK_POST_DELETED, 410],
+    [ErrorCode.FACEBOOK_MEDIA_NOT_FOUND, 404],
+    [ErrorCode.FACEBOOK_PHOTO_EXTRACTION_FAILED, 502],
+    [ErrorCode.FACEBOOK_VIDEO_EXTRACTION_FAILED, 502],
+    [ErrorCode.FACEBOOK_RATE_LIMITED, 429],
+    [ErrorCode.FACEBOOK_TEMPORARY_ERROR, 503],
+    [ErrorCode.UNSUPPORTED_MEDIA_TYPE, 422],
+    [ErrorCode.EXTRACTION_ENGINE_ERROR, 502],
+  ] as const)("preserves %s through the engine/API boundary with HTTP %i", (code, status) => {
+    expect(isErrorCode(code)).toBe(true);
+    const error = new AppError(code, { detail: "server-only diagnostic", retryable: true });
+    expect(error.httpStatus).toBe(status);
+    expect(error.toPublic()).toEqual({
+      code,
+      message: error.userMessage,
+      retryable: true,
+      httpStatus: status,
+    });
+    expect(JSON.stringify(error.toPublic())).not.toContain("server-only");
+  });
+
+  it("does not describe unknown media availability as confirmed deletion", () => {
+    const missing = new AppError(ErrorCode.FACEBOOK_MEDIA_NOT_FOUND).userMessage;
+    const unsupported = new AppError(ErrorCode.UNSUPPORTED_MEDIA_TYPE).userMessage;
+    expect(missing).toContain("availability remains unknown");
+    expect(missing.toLowerCase()).not.toContain("deleted");
+    expect(unsupported).toContain("could not be determined");
+    expect(new AppError(ErrorCode.FACEBOOK_POST_DELETED).userMessage).toContain("explicitly reported");
   });
 });

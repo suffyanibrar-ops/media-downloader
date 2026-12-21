@@ -1,0 +1,108 @@
+name: Facebook public URL integration (manual only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      facebook_url:
+        description: "Public or owner-authorized Facebook post/share/reel/watch URL"
+        type: string
+        default: "https://www.facebook.com/share/p/1Mgke8vaG8/"
+        required: true
+      confirm_public:
+        description: "Confirm signed-out public/owner-authorized testing; no login or bypass is used"
+        type: boolean
+        default: false
+        required: true
+      confirm_download:
+        description: "Additionally authorize one selected-format download; media is verified, hashed and deleted"
+        type: boolean
+        default: false
+        required: true
+      option_id:
+        description: "Optional server-returned format ID; defaults to the first offered format"
+        type: string
+        default: ""
+        required: false
+      item_index:
+        description: "Optional zero-based item index for a multi-media post"
+        type: string
+        default: ""
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  facebook-live:
+    name: Facebook extraction and optional one-file download
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require public-content confirmation
+        env:
+          CONFIRM_PUBLIC: ${{ inputs.confirm_public }}
+        run: |
+          if [ "$CONFIRM_PUBLIC" != "true" ]; then
+            echo "Refusing live test without explicit public/owner-authorized confirmation."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: services/requirements-runtime.txt
+      - name: Install FFmpeg / ffprobe
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install pinned engine dependencies
+        run: pip install -r services/requirements-runtime.txt
+      - name: Trace extraction and optionally download one item
+        env:
+          CONFIRM_PUBLIC: ${{ inputs.confirm_public }}
+          CONFIRM_DOWNLOAD: ${{ inputs.confirm_download }}
+          FACEBOOK_URL: ${{ inputs.facebook_url }}
+          OPTION_ID: ${{ inputs.option_id }}
+          ITEM_INDEX: ${{ inputs.item_index }}
+          PYTHONPATH: ${{ github.workspace }}/services
+          MEDIA_STORAGE_DIR: ${{ github.workspace }}/.runtime/tmp/facebook-live
+        run: |
+          status=0
+          args=(--json-out facebook-live.json)
+          if [ "$CONFIRM_DOWNLOAD" = "true" ]; then
+            args+=(--download)
+          fi
+          if [ -n "$OPTION_ID" ]; then
+            args+=(--option-id "$OPTION_ID")
+          fi
+          if [ -n "$ITEM_INDEX" ]; then
+            args+=(--item-index "$ITEM_INDEX")
+          fi
+          python3 scripts/test-facebook-live.py "${args[@]}" || status=$?
+          if [ -f facebook-live.json ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import html
+          import json
+          from pathlib import Path
+          report = json.loads(Path("facebook-live.json").read_text(encoding="utf-8"))
+          print("### Facebook live integration")
+          print("<pre>" + html.escape(json.dumps(report, ensure_ascii=False, indent=2)) + "</pre>")
+          PY
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("facebook-live.json").read_text(encoding="utf-8"))
+          encoded = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+          encoded = encoded.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          level = "notice" if report.get("ok") else "error"
+          print(f"::{level} title=Facebook live report::{encoded}")
+          PY
+          fi
+          exit "$status"
+      - name: Upload sanitized Facebook report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: live-facebook-report
+          path: facebook-live.json
+          retention-days: 30
+          if-no-files-found: ignore

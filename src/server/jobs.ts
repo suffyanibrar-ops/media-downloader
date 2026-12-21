@@ -79,6 +79,7 @@ export type MediaPayload = {
   platform: string;
   platformLabel: string;
   sourceUrl: string;
+  resolvedUrl?: string;
   webpageUrl?: string;
   extractor?: string | null;
   extractorVersion?: string | null;

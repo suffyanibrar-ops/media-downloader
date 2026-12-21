@@ -92,18 +92,33 @@ describe("URL normalization", () => {
     expect(normalized("https://www.facebook.com/share/p/1Mgke8vaG8/")).toBe(
       "https://www.facebook.com/share/p/1Mgke8vaG8/",
     );
+    expect(normalized("https://www.facebook.com/share/v/AbCd1234/")).toBe(
+      "https://www.facebook.com/share/v/AbCd1234/",
+    );
+    expect(normalized("https://www.facebook.com/reel.php?v=1943984979901727")).toBe(
+      "https://www.facebook.com/reel/1943984979901727/",
+    );
     expect(normalized("https://www.facebook.com/nasa/videos/10153231379946729/")).toBe(
       "https://www.facebook.com/nasa/videos/10153231379946729/",
     );
-    expect(normalized("https://www.facebook.com/photo/?fbid=1580109494162175&set=a.123")).toBe(
-      "https://www.facebook.com/photo/?fbid=1580109494162175",
+    expect(
+      normalized("https://m.facebook.com/nasa/videos/pcb.1234567890/10153231379946729/?ref=share"),
+    ).toBe("https://www.facebook.com/nasa/videos/pcb.1234567890/10153231379946729/");
+    expect(normalized("https://www.facebook.com/nasa/videos/pfbid0AbCdEf12345/")).toBe(
+      "https://www.facebook.com/nasa/videos/pfbid0AbCdEf12345/",
     );
+    expect(
+      normalized("https://www.facebook.com/photo/?fbid=1580109494162175&set=a.123&id=100000000000000&type=3&utm_source=share"),
+    ).toBe("https://www.facebook.com/photo/?fbid=1580109494162175&id=100000000000000&set=a.123&type=3");
     expect(normalized("https://www.facebook.com/photo.php?fbid=1580109494162175")).toBe(
       "https://www.facebook.com/photo/?fbid=1580109494162175",
     );
     expect(
       normalized("https://www.facebook.com/permalink.php?story_fbid=1234567890&id=100000000000000"),
     ).toBe("https://www.facebook.com/permalink.php?story_fbid=1234567890&id=100000000000000");
+    expect(
+      normalized("https://m.facebook.com/story.php?story_fbid=1234567890&id=100000000000000&substory_index=2&ref=share"),
+    ).toBe("https://www.facebook.com/story.php?story_fbid=1234567890&id=100000000000000&substory_index=2");
     expect(
       normalized(
         "https://www.facebook.com/lidlbulgaria/posts/pfbid0MW5S6ETQoHH2i63SNLUwdG7SoeKyrQvvHz1zh4MyGKxzgR3RwHepLS43wVPeS49Rl?rdid=1",
