@@ -112,6 +112,9 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: Install real Chromium
         run: npx playwright install --with-deps chromium
+      - name: Install optional public-image inspectors
+        if: ${{ inputs.confirm_download == true }}
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg tesseract-ocr
       - name: Capture anonymous provider access
         env:
           CONFIRM_PUBLIC: ${{ inputs.confirm_public }}
@@ -122,6 +125,7 @@ jobs:
         if: ${{ inputs.confirm_public == true }}
         env:
           PUBLIC_URL: ${{ inputs.browser_probe_url }}
+          CONFIRM_DOWNLOAD: ${{ inputs.confirm_download }}
         run: |
           PYTHONPATH=services python3 - <<'PY'
           import json, os, re
@@ -130,6 +134,7 @@ jobs:
           from media_core.config import get_settings
           from media_core.opengraph import fetch_public_page, parse_page_metadata
           from media_core.platforms import detect_platform, normalize_url
+          from scripts.probe_public_image import inspect_public_image
 
           def safe_url(value):
               parts = urlsplit(value)
@@ -156,6 +161,15 @@ jobs:
                   "metadataVideos": len(metadata.videos),
                   "measurementCapBytes": 16 * 1024 * 1024,
               }
+              if os.environ.get("CONFIRM_DOWNLOAD") == "true" and metadata.images:
+                  try:
+                      report["mediaInspection"] = inspect_public_image(metadata.images[0], settings)
+                  except Exception as exc:
+                      report["mediaInspection"] = {
+                          "ok": False,
+                          "errorType": type(exc).__name__,
+                          "error": re.sub(r"https?://[^\s\"'<>]+", "<redacted-url>", str(exc))[:500],
+                      }
           except Exception as exc:
               report["error"] = re.sub(r"https?://[^\s\"'<>]+", "<redacted-url>", str(exc))[:800]
               report["errorType"] = type(exc).__name__
