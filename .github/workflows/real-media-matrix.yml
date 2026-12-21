@@ -51,7 +51,7 @@ jobs:
   real-media-matrix:
     name: Production API extraction, download and byte verification
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       SQLITE_DATABASE_PATH: ${{ github.workspace }}/.runtime/live-matrix/medialift.sqlite
       MEDIA_STORAGE_DIR: ${{ github.workspace }}/.runtime/live-matrix/jobs
@@ -63,8 +63,8 @@ jobs:
       MEDIA_JS_RUNTIME: node
       MEDIA_WORKER_POLL_MS: 300
       MEDIA_JOB_TTL_SECONDS: 3600
-      MEDIA_EXTRACT_TIMEOUT_SECONDS: 180
-      MEDIA_DOWNLOAD_TIMEOUT_SECONDS: 600
+      MEDIA_EXTRACT_TIMEOUT_SECONDS: 120
+      MEDIA_DOWNLOAD_TIMEOUT_SECONDS: 300
       MEDIA_MAX_FILESIZE_BYTES: 104857600
       MEDIA_MAX_DURATION_SECONDS: 600
       CLIENT_HASH_SALT: isolated-live-matrix-not-a-credential

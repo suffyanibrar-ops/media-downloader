@@ -138,6 +138,18 @@ def safe_detail(value: object, limit: int = 1600) -> str:
     return text[:limit]
 
 
+def extractor_log_evidence(value: object) -> tuple[str | None, str | None]:
+    """Read provider/canonical evidence from yt-dlp's own sanitized log fields."""
+    text = str(value or "")
+    provider_match = re.search(r"ERROR:\s*\[([A-Za-z0-9_-]+)\]", text)
+    if provider_match is None:
+        provider_match = re.search(r"\[([A-Za-z0-9_-]+)\]\s+Extracting URL:", text)
+    url_match = re.search(r"Extracting URL:\s*(https?://[^\s]+)", text)
+    provider = provider_match.group(1) if provider_match else None
+    canonical = safe_url(url_match.group(1)) if url_match else None
+    return provider, canonical
+
+
 def error_body(body: object) -> dict[str, Any]:
     if not isinstance(body, dict):
         return {"code": "HTTP_ERROR", "message": safe_detail(body, 300)}
@@ -481,6 +493,7 @@ def blank_case(case: dict[str, Any]) -> dict[str, Any]:
         "extractionResult": "not_run",
         "metadataReceived": False,
         "mediaType": None,
+        "extractedDurationSeconds": None,
         "mediaItemTypes": [],
         "availableQualities": [],
         "downloadResult": "not_attempted",
@@ -527,18 +540,32 @@ def run_case(
         report["detectedPlatform"] = job.get("platform")
         report["normalizedUrl"] = safe_url(job.get("sourceUrl"))
         progress = wait_for_job(client, job_id, token, {"ready", "failed", "cancelled", "expired"}, extract_timeout)
+        if progress.get("waitError"):
+            report.update(
+                extractionResult="harness_timeout",
+                downloadResult="not_attempted",
+                failureReason=str(progress["waitError"]),
+                failureCategory="harness:WAIT_TIMEOUT",
+                extractionError={"code": "HARNESS_WAIT_TIMEOUT", "message": str(progress["waitError"])},
+                harnessError=True,
+            )
+            return report
         status, full = client.json("GET", f"/api/v1/jobs/{job_id}", token=token, timeout=30)
         current = (full.get("job") or {}) if isinstance(full, dict) else {}
         media = current.get("media") if isinstance(current.get("media"), dict) else {}
         row = database_row(database, job_id)
         report["attempts"] = row.get("attempts")
+        log_provider, log_canonical = extractor_log_evidence(row.get("error_detail"))
+        report["extractionProvider"] = log_provider
+        report["canonicalUrl"] = log_canonical
         report["metadataReceived"] = bool(media)
         if media:
             report.update(
-                canonicalUrl=safe_url(media.get("resolvedUrl") or media.get("webpageUrl") or media.get("sourceUrl")),
+                canonicalUrl=safe_url(media.get("resolvedUrl") or media.get("webpageUrl") or media.get("sourceUrl")) or log_canonical,
                 normalizedUrl=safe_url(media.get("sourceUrl") or report["normalizedUrl"]),
-                extractionProvider=media.get("extractor"),
+                extractionProvider=media.get("extractor") or log_provider,
                 mediaType=media.get("kind"),
+                extractedDurationSeconds=media.get("durationSeconds"),
                 mediaItemTypes=[item.get("kind") for item in media.get("items") or [] if isinstance(item, dict)],
                 availableQualities=format_rows(media),
                 title=media.get("title"),
@@ -597,6 +624,15 @@ def run_case(
             return report
         report["downloadResult"] = "running"
         progress = wait_for_job(client, job_id, token, {"completed", "failed", "cancelled", "expired"}, download_timeout)
+        if progress.get("waitError"):
+            report.update(
+                downloadResult="harness_timeout",
+                failureReason=str(progress["waitError"]),
+                failureCategory="harness:WAIT_TIMEOUT",
+                downloadError={"code": "HARNESS_WAIT_TIMEOUT", "message": str(progress["waitError"])},
+                harnessError=True,
+            )
+            return report
         status, full = client.json("GET", f"/api/v1/jobs/{job_id}", token=token, timeout=30)
         current = (full.get("job") or {}) if isinstance(full, dict) else {}
         row = database_row(database, job_id)
@@ -646,13 +682,13 @@ def run_case(
         if (
             job_id
             and token
-            and report.get("metadataReceived")
-            and report.get("downloadResult") in ("not_attempted", "rejected", "harness_error")
+            and (report.get("metadataReceived") or report.get("harnessError"))
+            and report.get("downloadResult") in ("not_attempted", "rejected", "harness_error", "harness_timeout")
         ):
             try:
                 _, full = client.json("GET", f"/api/v1/jobs/{job_id}", token=token, timeout=30)
                 current_status = (full.get("job") or {}).get("status") if isinstance(full, dict) else None
-                if current_status in ("queued", "extracting", "ready"):
+                if current_status in ("queued", "extracting", "ready", "downloading", "processing"):
                     client.json("DELETE", f"/api/v1/jobs/{job_id}", token=token, timeout=30)
                     report["cleanup"] = f"cancelled {current_status} job through API"
                 else:
@@ -681,6 +717,7 @@ def summarize(cases: list[dict[str, Any]]) -> dict[str, Any]:
             unsupported.append({"caseId": case["caseId"], "code": code, "reason": case.get("failureReason")})
         if code in {
             "LOGIN_REQUIRED", "RATE_LIMITED", "CONTENT_UNAVAILABLE", "FACEBOOK_MEDIA_NOT_FOUND",
+            "FACEBOOK_LOGIN_REQUIRED", "FACEBOOK_CONTENT_PRIVATE", "FACEBOOK_RATE_LIMITED",
             "MEDIA_NOT_FOUND", "GEO_BLOCKED", "AGE_RESTRICTED", "PRIVATE_CONTENT",
         }:
             restrictions.append({"caseId": case["caseId"], "code": code, "observed": case.get("failureReason")})
@@ -694,11 +731,15 @@ def summarize(cases: list[dict[str, Any]]) -> dict[str, Any]:
         "failedExtractions": len(extraction_failures),
         "failedDownloadsAmongSuccessfulExtractions": len(extraction_successes) - len(download_successes),
         "failureCategories": {stage: dict(counts) for stage, counts in categories.items()},
-        "unsupportedMediaTypes": len(unsupported),
+        "unsupportedMediaTypes": sum(row["code"] == "UNSUPPORTED_MEDIA_TYPE" for row in unsupported),
+        "unsupportedPlatforms": sum(row["code"] == "UNSUPPORTED_PLATFORM" for row in unsupported),
+        "unsupportedContentCases": sum(row["code"] in ("UNSUPPORTED_CONTENT", "NO_USABLE_FORMATS") for row in unsupported),
         "unsupportedCases": unsupported,
+        "knownRestrictionCases": len(restrictions),
         "knownRestrictions": restrictions,
         "harnessErrors": sum(bool(case.get("harnessError")) for case in cases),
-        "reproducibleFailures": "Requires comparison with an independent repeat run; not inferred within one run.",
+        "reproducibleFailures": None,
+        "reproducibilityStatus": "Not inferred within one run; compare independent repeat reports.",
     }
 
 

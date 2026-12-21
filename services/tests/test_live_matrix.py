@@ -35,6 +35,15 @@ def test_safe_detail_redacts_urls_and_long_tokens():
     assert "<redacted-token>" in detail
 
 
+def test_extractor_log_evidence_preserves_provider_and_safe_canonical_url():
+    provider, canonical = live.extractor_log_evidence(
+        "ERROR: [facebook] post: Unable to download webpage: HTTP Error 404\n"
+        "[facebook] Extracting URL: https://www.facebook.com/NASA/posts/pfbid02abc?__tn__=secret"
+    )
+    assert provider == "facebook"
+    assert canonical == "https://www.facebook.com/NASA/posts/pfbid02abc"
+
+
 def test_magic_and_html_detection_do_not_use_filename():
     assert live.magic_type(b"\x89PNG\r\n\x1a\n" + b"x" * 20) == "png"
     assert live.magic_type(b"\xff\xd8\xff\xe0" + b"x" * 20) == "jpeg"
@@ -90,7 +99,10 @@ def test_summary_separates_metadata_extraction_from_verified_download():
     assert totals["successfulDownloads"] == 1
     assert totals["failedExtractions"] == 2
     assert totals["failedDownloadsAmongSuccessfulExtractions"] == 1
-    assert totals["unsupportedMediaTypes"] == 1
+    assert totals["unsupportedMediaTypes"] == 0
+    assert totals["unsupportedPlatforms"] == 1
+    assert totals["knownRestrictionCases"] == 1
+    assert totals["reproducibleFailures"] is None
     assert totals["failureCategories"]["download"] == {"TIMEOUT": 1}
     assert [row["caseId"] for row in totals["knownRestrictions"]] == ["restricted"]
 
@@ -160,6 +172,41 @@ def test_verify_download_requires_matching_stored_and_endpoint_bytes(tmp_path, m
     assert changed["result"] == "failed_verification"
     assert changed["checks"]["endpointMatchesStored"] is False
     assert changed["checks"]["apiReportedSizeMatches"] is False
+
+
+def test_extraction_wait_timeout_is_harness_error_and_cancels_active_job(tmp_path, monkeypatch):
+    job_id = "12345678-1234-4234-8234-123456789abc"
+
+    class TimeoutClient:
+        def __init__(self):
+            self.calls = []
+
+        def json(self, method, path, body=None, token=None, timeout=60):
+            self.calls.append((method, path))
+            if method == "POST" and path == "/api/v1/extract":
+                return 202, {"job": {"id": job_id, "platform": "youtube", "sourceUrl": body["url"]}, "jobToken": "token"}
+            if method == "GET":
+                return 200, {"job": {"id": job_id, "status": "extracting"}}
+            if method == "DELETE":
+                return 200, {"job": {"id": job_id, "status": "cancelled"}}
+            raise AssertionError((method, path))
+
+    monkeypatch.setattr(live, "wait_for_job", lambda *_args, **_kwargs: {"waitError": "client wait expired"})
+    client = TimeoutClient()
+    result = live.run_case(
+        {"id": "timeout", "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw"},
+        client,
+        tmp_path / "unused.sqlite",
+        tmp_path / "jobs",
+        "ffprobe",
+        1,
+        1,
+    )
+    assert result["extractionResult"] == "harness_timeout"
+    assert result["failureCategory"] == "harness:WAIT_TIMEOUT"
+    assert result["harnessError"] is True
+    assert result["cleanup"] == "cancelled extracting job through API"
+    assert ("DELETE", f"/api/v1/jobs/{job_id}") in client.calls
 
 
 def test_default_matrix_covers_required_and_currently_supported_platforms():
