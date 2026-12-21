@@ -2,12 +2,14 @@
 adapter isolation and extractor health."""
 from __future__ import annotations
 
+import copy
 import dataclasses
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from yt_dlp import YoutubeDL
 
 from media_core import extractors, ffmpeg
 from media_core.config import Settings
@@ -513,8 +515,11 @@ def test_native_download_uses_refreshed_entry_without_extracting_page_twice(monk
                 "acodec": "mp4a",
                 "width": 1280,
                 "height": 720,
+                "http_headers": {"Referer": "https://www.youtube.com/"},
             }
         ],
+        "requested_formats": [{"format_id": "stale", "url": "https://stale.example/video"}],
+        "requested_downloads": [{"filepath": "/stale/output.mp4"}],
     }
     option = {
         "id": "best",
@@ -537,6 +542,65 @@ def test_native_download_uses_refreshed_entry_without_extracting_page_twice(monk
     assert processed[0] is not entry
     assert processed[0]["title"] == "mutated copy"
     assert entry["title"] == "Refreshed entry"
+    assert "requested_formats" not in processed[0]
+    assert "requested_downloads" not in processed[0]
+    assert processed[0]["formats"][0]["http_headers"] == {"Referer": "https://www.youtube.com/"}
+    assert entry["requested_formats"][0]["format_id"] == "stale"
+
+
+def test_best_option_selector_resolves_to_its_advertised_streams(settings):
+    entry = {
+        "_type": "video",
+        "id": "abcdefghijk",
+        "title": "Selector consistency",
+        "extractor": "youtube",
+        "extractor_key": "Youtube",
+        "webpage_url": "https://www.youtube.com/watch?v=abcdefghijk",
+        "duration": 2,
+        "formats": [
+            {
+                "format_id": "137", "url": "http://127.0.0.1/avc.mp4", "ext": "mp4",
+                "protocol": "http", "vcodec": "avc1", "acodec": "none",
+                "width": 1280, "height": 720, "tbr": 1000, "filesize": 1_000_000,
+            },
+            {
+                "format_id": "248", "url": "http://127.0.0.1/vp9.webm", "ext": "webm",
+                "protocol": "http", "vcodec": "vp09", "acodec": "none",
+                "width": 1280, "height": 720, "tbr": 4000, "filesize": 4_000_000,
+            },
+            {
+                "format_id": "140", "url": "http://127.0.0.1/aac.m4a", "ext": "m4a",
+                "protocol": "http", "vcodec": "none", "acodec": "mp4a",
+                "abr": 64, "tbr": 64, "filesize": 100_000,
+            },
+            {
+                "format_id": "251", "url": "http://127.0.0.1/opus.webm", "ext": "webm",
+                "protocol": "http", "vcodec": "none", "acodec": "opus",
+                "abr": 160, "tbr": 160, "filesize": 200_000,
+            },
+        ],
+    }
+    option = next(option for option in build_formats(entry, settings) if option["id"] == "best")
+    assert option["selector"] == "137+140"
+    assert option["container"] == "mp4"
+    assert option["sizeBytes"] == 1_100_000
+    assert "H.264" in option["codecs"] and "AAC" in option["codecs"]
+
+    options = YouTubeAdapter()._network_options(settings, extractors._CaptureLogger())
+    options.update(
+        skip_download=True,
+        format=option["selector"],
+        merge_output_format=option["container"],
+    )
+    with YoutubeDL(options) as ydl:
+        processed = ydl.process_ie_result(copy.deepcopy(entry), download=False)
+    selected = processed.get("requested_formats") or [processed]
+
+    # The higher-bitrate VP9/Opus formats must not silently replace the H.264/AAC
+    # streams whose codec, container and size were shown to the user.
+    assert [fmt["format_id"] for fmt in selected] == ["137", "140"]
+    assert processed["vcodec"] == "avc1" and processed["acodec"] == "mp4a"
+    assert option["sizeBytes"] == sum(fmt["filesize"] for fmt in selected)
 
 
 def test_direct_image_delivery_uses_inspected_format_not_url_extension(monkeypatch, settings, tmp_path):
@@ -651,6 +715,7 @@ def test_provider_network_policies_are_bounded_and_isolated(settings):
     instagram = InstagramAdapter()._network_options(settings, logger)
     pinterest = PinterestAdapter()._network_options(settings, logger)
     assert youtube["socket_timeout"] == 30 and youtube["fragment_retries"] == 3
+    assert youtube["trim_file_name"] is False
     assert instagram["retries"] == 1 and instagram["extractor_retries"] == 0
     assert pinterest["retries"] == 1 and pinterest["fragment_retries"] == 1
 

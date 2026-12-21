@@ -107,3 +107,89 @@ def test_selector_validation_rejects_shell_metacharacters():
     assert is_valid_selector("137; rm -rf /") is False
     assert is_valid_selector("$(whoami)") is False
     assert is_valid_selector("") is False
+
+
+def test_best_option_selector_matches_its_displayed_streams(sample_info, settings):
+    option = find_option(build_formats(sample_info, with_ffmpeg(settings)), "best")
+
+    assert option["selector"] == "137+140"
+    assert option["container"] == "mp4"
+    assert option["sizeBytes"] == 43_000_000
+    assert option["requiresMerge"] is True
+    assert "H.264" in option["codecs"] and "AAC" in option["codecs"]
+
+
+def test_opus_only_merge_uses_the_actual_audio_stream_and_container(sample_info, settings):
+    sample_info["formats"] = [
+        fmt for fmt in sample_info["formats"] if fmt["format_id"] in ("137", "251")
+    ]
+    options = build_formats(sample_info, with_ffmpeg(settings))
+
+    for option_id in ("best", "v1080"):
+        option = find_option(options, option_id)
+        assert option["selector"] == "137+251"
+        assert option["container"] == "mkv"
+        assert option["sizeBytes"] == 44_000_000
+        assert "Opus" in option["codecs"]
+
+
+def test_best_option_supports_a_progressive_source_without_dimensions(settings):
+    options = build_formats(
+        {
+            "formats": [
+                {
+                    "format_id": "hd",
+                    "url": "https://video.xx.fbcdn.net/public.mp4",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                }
+            ]
+        },
+        with_ffmpeg(settings),
+    )
+
+    option = find_option(options, "best")
+    assert option["selector"] == "hd"
+    assert option["container"] == "mp4"
+    assert option["height"] is None
+    assert option["requiresMerge"] is False
+    assert "AAC" in option["codecs"]
+
+
+def test_display_cap_preserves_every_audio_option(settings):
+    formats = [
+        {
+            "format_id": f"v{height}",
+            "ext": "mp4",
+            "vcodec": "avc1",
+            "acodec": "none",
+            "height": height,
+            "tbr": 1_000,
+        }
+        for height in (2160, 1440, 1080, 720, 480, 360)
+    ]
+    formats.extend(
+        {
+            "format_id": f"p{height}",
+            "ext": "mp4",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "height": height,
+            "tbr": 500,
+        }
+        for height in (720, 480, 360)
+    )
+    formats.extend(
+        [
+            {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "abr": 128},
+            {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160},
+        ]
+    )
+
+    options = build_formats({"formats": formats}, with_ffmpeg(settings))
+    ids = {option["id"] for option in options}
+
+    assert len(options) == 12
+    assert {"a-m4a", "a-opus", "a-mp3"} <= ids
+    assert "pp360" not in ids
