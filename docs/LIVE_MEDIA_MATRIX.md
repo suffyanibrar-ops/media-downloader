@@ -1,292 +1,124 @@
-# Real public-media support matrix
+# Real public-media acceptance matrix
 
 ## Verdict
 
-**Partial support was verified; this is not a universal platform-support claim.** The maintained 11-case matrix produced **3 successful extractions with fully verified downloads, 8 failed extractions, 0 completed-but-unverified downloads, and 0 harness errors**. TikTok remains outside the current allowlist. Failed candidates have undetermined media types unless the application actually returned metadata.
+**Five of the 11 original URLs were verified end to end in the final same-run matrix; six remain undeliverable in the signed-out production path.** This is a result for these exact URLs and this code, not a universal platform-support claim.
 
-The evidence comes from an isolated production build in hosted GitHub Actions, not from a Render deployment. Render remains undeployed and unverified. Workflow completion is reported separately from media success.
+Final code under test: `ab15fb87b0d98000573e5fac398b09daad06bf5e` (`ab15fb8`). Final evidence: [run 50866116201](https://github.com/suffyanibrar-ops/media-downloader/actions/runs/50866116201), job/check-run `157000516698`.
 
-## Evidence sources and success definition
+| Final measurement | Count |
+| --- | ---: |
+| Original URLs tested | 11 |
+| Successful metadata extractions | 5 |
+| Fully verified API downloads | 5 |
+| Fully verified native Chromium downloads | 5 |
+| Failed extractions / not deliverable in the UI | 6 |
+| Failed downloads among successful extractions | 0 |
+| Completed but unverified downloads | 0 |
+| Harness errors | 0 |
 
-| Evidence | Run / SHA | Use and limitation |
+The workflow was intentionally run with `require_success=false` so provider-restricted cases could be recorded without hiding them. Its green workflow status means the diagnostic harness completed; **the 5/11 media result above comes from the reconstructed case evidence, not from workflow status**.
+
+## Evidence standard and scope
+
+A success counts only when all of the following happened against the exact original input URL:
+
+1. The real production Next.js API extracted metadata and completed a download.
+2. The stored file and authenticated file endpoint were nonempty and non-HTML.
+3. Stored and endpoint byte counts and SHA-256 hashes matched each other and the API report.
+4. Independent `ffprobe` inspection succeeded at both locations and agreed with the reported MIME/media properties.
+5. The real UI showed the formats, selected the API-tested format, reached completion, and triggered Chromium's native download event.
+6. The browser-saved file had the expected filename, byte count, and SHA-256; it was non-HTML, readable by `ffprobe`, matched both API locations, and was deleted after inspection.
+
+Every successful case passed all **14 API/file checks** and all **12 browser checks**. Metadata-only responses, mocked downloads, thumbnails mislabeled as source photos, historical merges, and green CI do not count.
+
+Testing used an isolated production build in hosted GitHub Actions, including its real API, SQLite job store, file endpoint, UI, and Chromium. This is not evidence for an undeployed Render instance. No accounts, cookies, CAPTCHA solving, proxy rotation, or access-control bypass was used.
+
+## All original URLs: final outcome
+
+| Case | Exact original input URL | Final result |
 | --- | --- | --- |
-| [Baseline matrix run 50835460978](https://github.com/suffyanibrar-ops/media-downloader/actions/runs/50835460978) | `f27f2e5b7350a6641b647e14d38b66d18f398c0d` | Earlier independent observation. Its derived local baseline is explicitly `complete=false`; invalid escapes were repaired with a repair record and Facebook Reel was truncated. It is not untouched complete raw evidence. |
-| [Repeat matrix run 50837869897](https://github.com/suffyanibrar-ops/media-downloader/actions/runs/50837869897) | `5a68fbb7c48145ad235c6954a789c204d3f7ec90` | Complete chunked Checks annotations for all 11 cases plus totals. All payloads parsed without escape repairs; recomputed totals matched and validation errors were empty. |
-| [Dedicated exact-share check 50833959617](https://github.com/suffyanibrar-ops/media-downloader/actions/runs/50833959617) | Earlier dedicated resolver evidence | Supplies the full resolved canonical URL for the required share link. The later matrix log value is ellipsized and is not presented as complete. |
+| Facebook photo | `https://www.facebook.com/photo.php?fbid=1587644152730955` | Failed extraction: `FACEBOOK_LOGIN_REQUIRED` |
+| Facebook multi-photo candidate | `https://www.facebook.com/NASA/posts/pfbid0zJ6mq7LDUr5ZxqeqrrPDCWnv87PJXe1qg9YoKpQNyULieuLXMdJjXJ2DEUAcTwfyl` | Failed extraction: `FACEBOOK_MEDIA_NOT_FOUND` |
+| Facebook video | `https://www.facebook.com/NASA/videos/890067148162282/` | Failed extraction: `FACEBOOK_LOGIN_REQUIRED` |
+| Facebook Reel | `https://www.facebook.com/reel/1943984979901727` | **Verified API + Chromium delivery** |
+| Facebook required share | `https://www.facebook.com/share/p/1Mgke8vaG8/` | Failed extraction: `FACEBOOK_MEDIA_NOT_FOUND` |
+| Instagram post | `https://www.instagram.com/p/DE3I3_Vyg6X/` | **Verified API + Chromium delivery** |
+| Instagram Reel | `https://www.instagram.com/reel/DeTUk4sDSp-/` | **Verified API + Chromium delivery** |
+| TikTok video | `https://www.tiktok.com/@tiktok/video/7509169947533184287` | **Verified API + Chromium delivery** |
+| YouTube video | `https://www.youtube.com/watch?v=jNQXAC9IVRw` | Failed extraction: `CONTENT_UNAVAILABLE` |
+| Pinterest Pin | `https://www.pinterest.com/pin/10825381462809760/` | Failed extraction: `CONTENT_UNAVAILABLE` |
+| LinkedIn post | `https://www.linkedin.com/posts/nasa_the-universe-is-calling-apply-to-be-a-nasa-activity-7170837163293532160-KxO-` | **Verified API + Chromium delivery after native-routing fix** |
 
-A download is counted as successful only when the API completed and the stored file and authenticated endpoint bytes were nonempty, non-HTML, SHA-256-identical, independently readable by ffprobe at both locations, and consistent with reported size, MIME, and verification metadata. Metadata-only results and workflow status do not count as media success.
+For failed cases, the candidate labels do not establish the upstream media type. No media file, dimensions, duration, or hash is claimed for them.
 
-Repeat raw annotations: 15 chunks forming 12 JSON payloads; SHA-256 `79e0f92095a94daf8b74cef9ec653a38cbf4abdbe5c72db39c815d7c593b0cff`. Reconstructed report SHA-256: `0335dfa9fef9774e8a83c515e729e88882542a72ba3dd240042ac853b3fc4a52`. Baseline raw annotations SHA-256: `07c2af3f22cf64aec7cdea023121532e07134a40c832b37985e9b30c476f19bb`; derived baseline SHA-256: `a24cc87604312171467c00c43630a5d9f16940188528474c5bae06c089889b1d`. Dedicated exact-share annotations SHA-256: `66a883c1c91358208663f3c53f9da6119c9394ceed403c208686856f1ad96f1f`.
+## Verified delivered media
 
-The uploaded ZIP artifact could not be retrieved: both the direct artifact API and `gh run download` failed with blob-storage EOF. No artifact content is claimed as retrieved evidence. The complete Checks annotations are the repeat evidence used here.
+All values below are from final run `50866116201`, not copied from an earlier run.
 
-## Repeat totals and failure categories
+| Case | Saved filename | Inspected media | Bytes | Duration | SHA-256 |
+| --- | --- | --- | ---: | ---: | --- |
+| Facebook Reel | `1_3M_views_64K_reactions_Where_they_came_from_where_they_wen_1920p.mp4` | MP4/MOV; AV1 video 1080×1920 + AAC audio | 25,272,247 | 87.893000 s | `0ba3a133c327a7c34cda436b4ec158e8473adaab1afae7682f166224171359ba` |
+| Instagram post | `Video_by_nasa.jpg` | JPEG/MJPEG image 1080×1350; source image, not a video thumbnail | 746,038 | Not applicable | `835a875f951d9c8586dd6b9525418715f977f9f8058d2aa9bc47e59e43199d62` |
+| Instagram Reel | `Video_by_nasa_1908p.mp4` | MP4/MOV; VP9 video 1074×1908 + AAC audio | 8,052,811 | 43.766667 s | `ab978f3b7eaa6b2032715b19d7241e86683f73004e50d8e03f403ec2fdd8f2ea` |
+| TikTok video | `a_song_written_for_one_person_that_s_reached_millions_1920p.mp4` | MP4/MOV; HEVC video 1080×1920 + AAC audio | 7,524,883 | 87.879546 s | `76ef7337586e85f559c3cf8f2456d644e41ee3fd7fa927467f611cbbd164018b` |
+| LinkedIn post | `The_Universe_is_Calling_Apply_to_Be_a_NASA_Astronaut_NASA_-.mp4` | MP4/MOV; H.264 video 1280×720 + AAC audio | 5,752,345 | 79.466009 s | `fd6fcf717a44598ecd744511713b7eac2b13c96a3e982641684a6f9c1e6245f5` |
 
-- Cases: **11**; successful extractions: **3**; verified downloads: **3**; failed extractions: **8**.
-- Failed downloads among successful extractions: **0**; completed but unverified: **0**; harness errors: **0**.
-- Unsupported media types: **0**; unsupported platforms: **1**; unsupported-content cases: **1**; known-restriction cases: **6**.
-- Repeat extraction failure categories: `FACEBOOK_LOGIN_REQUIRED=2`, `FACEBOOK_MEDIA_NOT_FOUND=2`, `CONTENT_UNAVAILABLE=2`, `UNSUPPORTED_CONTENT=1`, `UNSUPPORTED_PLATFORM=1`. Download, verification, and harness category maps are empty.
-- Known restrictions: Facebook photo, multi-photo candidate, video, and required share; YouTube bot verification; Pinterest content unavailable. Instagram post is counted separately as unsupported content; TikTok as unsupported platform.
+The Instagram image's stored-file probe reports a 0.04-second image-sequence duration; it is not presented as a video duration. The endpoint probe correctly reports no duration for the piped JPEG.
 
-## Summary matrix
+### API and browser job correlation
 
-| Case | Detected | Provider / extraction | Media type | Qualities returned | Download | Actual file | Bytes | Seconds | Failure category |
-| --- | --- | --- | --- | ---: | --- | --- | ---: | ---: | --- |
-| Facebook single-photo candidate | facebook | generic / failed | undetermined | 0 | not_attempted | — | — | — | FACEBOOK_LOGIN_REQUIRED |
-| Facebook multiple-photo candidate | facebook | facebook / failed | undetermined | 0 | not_attempted | — | — | — | FACEBOOK_MEDIA_NOT_FOUND |
-| Facebook video candidate | facebook | facebook / failed | undetermined | 0 | not_attempted | — | — | — | FACEBOOK_LOGIN_REQUIRED |
-| Facebook Reel | facebook | Facebook / success | video | 5 | success | MP4/MOV; AAC+AV1; 1080×1920 | 25272247 | 87.893 | — |
-| Facebook required exact share URL | facebook | facebook / failed | undetermined | 0 | not_attempted | — | — | — | FACEBOOK_MEDIA_NOT_FOUND |
-| Instagram post candidate | instagram | Instagram / failed | undetermined | 0 | not_attempted | — | — | — | UNSUPPORTED_CONTENT |
-| Instagram Reel | instagram | Instagram / success | video | 5 | success | MP4/MOV; AAC+VP9; 1074×1908 | 8052811 | 43.766667 | — |
-| TikTok video — current allowlist boundary | none — allowlist reject | none / rejected | undetermined | 0 | not_attempted | — | — | — | UNSUPPORTED_PLATFORM |
-| YouTube reference video | youtube | youtube / failed | undetermined | 0 | not_attempted | — | — | — | CONTENT_UNAVAILABLE |
-| Pinterest Pin candidate | pinterest | Pinterest / failed | undetermined | 0 | not_attempted | — | — | — | CONTENT_UNAVAILABLE |
-| LinkedIn post candidate | linkedin | Generic / success | video | 1 | success | MP4/MOV; AAC+H264; 1138×640 | 4669911 | 79.466009 | — |
+| Case | Extraction provider | Selected format | API job | Chromium job | Browser result |
+| --- | --- | --- | --- | --- | --- |
+| Facebook Reel | `Facebook` | `best` | `593aece3-3bdf-4537-b7b6-af2241c2fa76` | `6956e8ec-af97-4932-9728-bd7dc2f7440e` | Native save; all checks passed |
+| Instagram post | `Instagram` | `img-image-0` | `96a83d81-743b-4fc0-a89f-71e68910a92b` | `e0d08c98-3074-49d2-9d1c-ca9ab55a7c93` | Native save; all checks passed |
+| Instagram Reel | `Instagram` | `best` | `dbd28b09-7efd-4330-b504-cb1bc610e446` | `9b74c6ec-2afb-4301-b23e-434451ed18bd` | Native save; all checks passed |
+| TikTok video | `TikTok` | `best` | `a48f06c4-2277-4966-b664-5860fe270b93` | `36d6495b-858e-4827-8343-0db8f19d54cc` | Native save; all checks passed |
+| LinkedIn post | `LinkedIn` | `best` | `69143636-ba33-45c5-9192-23e76fdd588b` | `3a774fc3-b928-4aa2-b1a0-852f87b8b0ed` | Native save; all checks passed |
 
-‘Qualities returned’ means options returned by this application, not the total offered by the upstream platform. ‘Undetermined’ is deliberate where extraction failed.
+For each row, the browser filename, byte count, and hash matched the API job's stored file and authenticated endpoint. Temporary browser downloads were deleted after validation.
 
-## Case-by-case evidence
+## Unresolved provider/access failures
 
-Candidate notes below are pre-test provenance and hypotheses, not findings. For failed cases, labels such as ‘photo’, ‘multi-photo’, ‘video’, creator, and ‘public’ remain unverified; only the recorded application result is evidence.
+These are the final run's actual responses. They do **not** prove that content was deleted, private, or universally unavailable, and earlier targeted runs produced some different Facebook classifications. Reproducibility and a universal root cause are not inferred.
 
-### 1. Facebook single-photo candidate
+| Case | Observed technical evidence | Result and limit |
+| --- | --- | --- |
+| Facebook photo | Generic extraction followed redirects into Facebook's login flow; classified as `FACEBOOK_LOGIN_REQUIRED`. | No signed-out media was returned. No login or cookie bypass attempted. |
+| Facebook multi-photo candidate | Facebook extractor received HTTP 404 while downloading the post webpage; classified as `FACEBOOK_MEDIA_NOT_FOUND`. | Availability and upstream media type remain unknown. |
+| Facebook video | Facebook extractor reported `No video found` for ID `890067148162282` and asked whether the post is accessible without login; classified as `FACEBOOK_LOGIN_REQUIRED`. | No signed-out video was returned. The error's suggestion to use cookies was not followed. |
+| Facebook required share | Facebook extractor received HTTP 404; classified as `FACEBOOK_MEDIA_NOT_FOUND`. | The exact share URL remains undeliverable in this run; no target media type is inferred. |
+| YouTube video | Player responses ended with `Sign in to confirm you’re not a bot`; classified as `CONTENT_UNAVAILABLE`. | The verification boundary remains intact; no cookies or CAPTCHA/access-control bypass used. |
+| Pinterest Pin | Pin JSON metadata returned HTTP 404. The public HTML fallback then fetched `www.pinterest.com` successfully but published no usable Open Graph, Twitter-card, or JSON-LD media URL. | Classified as `CONTENT_UNAVAILABLE`; both the original extractor error and fallback outcome are retained. A local TLS probe was inconclusive and is not substituted for this hosted evidence. |
 
-- **Case ID:** `facebook_photo`
-- **Input URL:** `https://www.facebook.com/photo.php?fbid=1587644152730955`
-- **Pre-test candidate note (unverified):** Public NASA photo candidate; media type is established only by extractor output.
-- **Detected platform:** facebook.
-- **Canonical URL:** `https://www.facebook.com/login/` (`canonicalUrlTruncated=false`).
-- **Normalized URL:** `https://www.facebook.com/photo/?fbid=1587644152730955`
-- **Extraction:** provider `generic`; result `failed`; metadata received `false`.
-- **Metadata / media type:** `undetermined`; item count `unavailable`; extracted duration `not supplied`; title `not returned`.
-- **Available qualities:** none returned by the app. This does not establish that the upstream source has no qualities.
-- **Download result:** `not_attempted`.
-- **Actual file type / bytes / duration:** unavailable; no media file was downloaded.
-- **Download attempt:** not attempted because extraction offered no downloadable format.
-- **Failure category:** `extraction:FACEBOOK_LOGIN_REQUIRED`.
-- **Failure reason:** FACEBOOK_LOGIN_REQUIRED: Facebook did not serve this post to a signed-out request. Only public videos, Reels and posts are accessible — we never use accounts or cookies.
-- **Interpretation limit:** this error does not by itself prove deletion, privacy, upstream media type, or general accessibility.
+## Fixes established by real acceptance evidence
 
-### 2. Facebook multiple-photo candidate
+- **Instagram image delivery:** earlier real runs exposed metadata-limit handling and then a rejected 150×150, 2,921-byte thumbnail. Format selection was corrected; the final exact post delivered a 1080×1350, 746,038-byte JPEG through both API and Chromium.
+- **TikTok support:** platform detection, normalization, Python adapter routing, UI/platform copy, sitemap, and tests were added. The final exact TikTok URL delivered the verified MP4 listed above; it is no longer rejected as an unsupported platform.
+- **LinkedIn native routing:** the original `/posts/` slug has a short/trailing suffix that yt-dlp's native `/posts/` matcher does not accept. It previously fell through to Generic extraction. Python and TypeScript now canonicalize activity posts to `https://www.linkedin.com/feed/update/urn:li:activity:7170837163293532160/`, preserving the original input separately. A regression checks the exact URL against `LinkedInIE.suitable`. Final extraction provider is `LinkedIn`, not `Generic`.
+- **Diagnostic preservation:** public-metadata fallback failures retain both the original extractor error and the fallback result instead of replacing one with the other.
+- **Complete hosted evidence transport:** GitHub silently truncated the earlier per-case notice annotations at ten per step, omitting LinkedIn's browser result and totals. The harness now emits compact, quota-checked reports and fails loudly rather than exceeding the budget. The final run reconstructs all 11 API cases and all 11 browser outcomes from **7 matrix + 3 browser annotations**.
 
-- **Case ID:** `facebook_multi_photo`
-- **Input URL:** `https://www.facebook.com/NASA/posts/pfbid0zJ6mq7LDUr5ZxqeqrrPDCWnv87PJXe1qg9YoKpQNyULieuLXMdJjXJ2DEUAcTwfyl`
-- **Pre-test candidate note (unverified):** Public NASA post candidate discovered as a possible four-photo post; not assumed.
-- **Detected platform:** facebook.
-- **Canonical URL:** `https://www.facebook.com/NASA/posts/pfbid0zJ6mq7LDUr5ZxqeqrrPDCWnv87PJXe1qg9YoKpQNyULieuLXMdJjXJ2DEUAcTwfyl/` (`canonicalUrlTruncated=false`).
-- **Normalized URL:** `https://www.facebook.com/NASA/posts/pfbid0zJ6mq7LDUr5ZxqeqrrPDCWnv87PJXe1qg9YoKpQNyULieuLXMdJjXJ2DEUAcTwfyl/`
-- **Extraction:** provider `facebook`; result `failed`; metadata received `false`.
-- **Metadata / media type:** `undetermined`; item count `unavailable`; extracted duration `not supplied`; title `not returned`.
-- **Available qualities:** none returned by the app. This does not establish that the upstream source has no qualities.
-- **Download result:** `not_attempted`.
-- **Actual file type / bytes / duration:** unavailable; no media file was downloaded.
-- **Download attempt:** not attempted because extraction offered no downloadable format.
-- **Failure category:** `extraction:FACEBOOK_MEDIA_NOT_FOUND`.
-- **Failure reason:** FACEBOOK_MEDIA_NOT_FOUND: Facebook could not find the requested media. The post's availability remains unknown.
-- **Interpretation limit:** this error does not by itself prove deletion, privacy, upstream media type, or general accessibility.
+## LinkedIn history and final reconciliation
 
-### 3. Facebook video candidate
+Earlier observations are retained rather than erased:
 
-- **Case ID:** `facebook_video`
-- **Input URL:** `https://www.facebook.com/NASA/videos/890067148162282/`
-- **Pre-test candidate note (unverified):** Public NASA video candidate; media type is established only by extractor output.
-- **Detected platform:** facebook.
-- **Canonical URL:** `https://www.facebook.com/NASA/videos/890067148162282/` (`canonicalUrlTruncated=false`).
-- **Normalized URL:** `https://www.facebook.com/NASA/videos/890067148162282/`
-- **Extraction:** provider `facebook`; result `failed`; metadata received `false`.
-- **Metadata / media type:** `undetermined`; item count `unavailable`; extracted duration `not supplied`; title `not returned`.
-- **Available qualities:** none returned by the app. This does not establish that the upstream source has no qualities.
-- **Download result:** `not_attempted`.
-- **Actual file type / bytes / duration:** unavailable; no media file was downloaded.
-- **Download attempt:** not attempted because extraction offered no downloadable format.
-- **Failure category:** `extraction:FACEBOOK_LOGIN_REQUIRED`.
-- **Failure reason:** FACEBOOK_LOGIN_REQUIRED: Facebook did not serve this post to a signed-out request. Only public videos, Reels and posts are accessible — we never use accounts or cookies.
-- **Interpretation limit:** this error does not by itself prove deletion, privacy, upstream media type, or general accessibility.
+- Run `50858967041` genuinely timed out in the browser after API success; no root cause is claimed for that timeout.
+- Run `50861881883` later passed API and native Chromium delivery through Generic extraction: 4,669,911 bytes, 1138×640, SHA-256 `577fbbfa9d0a0ef64fe0edb0289c025c5fd5ff6cd14a1d3ac074c8c7b5b79b5d`.
+- Run `50862928266` also recorded that Generic API success, but annotation truncation removed its browser result and totals.
+- Run `50864334146` exposed a real intermittent download-phase Generic `Unsupported URL` failure after metadata success.
+- The native-routing fix at `ab15fb8` passed isolated run `50865715777` with `require_success=true`, then passed the complete final run `50866116201` with identical 5,752,345-byte/hash evidence in both runs.
 
-### 4. Facebook Reel
+The final native LinkedIn rendition differs from the earlier Generic rendition. The table above deliberately uses the final run's measured 1280×720 file and hash; the older values are history, not the current result.
 
-- **Case ID:** `facebook_reel`
-- **Input URL:** `https://www.facebook.com/reel/1943984979901727`
-- **Pre-test candidate note (unverified):** Existing maintained public Reel candidate.
-- **Detected platform:** facebook.
-- **Canonical URL:** `https://www.facebook.com/reel/1943984979901727/` (`canonicalUrlTruncated=false`).
-- **Normalized URL:** `https://www.facebook.com/reel/1943984979901727/`
-- **Extraction:** provider `Facebook`; result `success`; metadata received `true`.
-- **Metadata / media type:** `video`; item count `1`; extracted duration `87 seconds`; title `1.3M views · 64K reactions | Where they came from 🆚 where they went! How many did you get right, Madridistas? 🤔 ¿Sabrías decirnos de qué equipo vinieron y a cuál se fueron? 🎬 Parte 1/2 BMW España | #BMWiX5 | Real Madrid C.F.`.
-- **Available qualities returned by the app:**
-  - `best` — video; Best available quality · up to 1920p; container `mp4`; 1080×1920; merge=`true`; transcode=`false`.
-  - `v1920` — video; 1920p · MP4 · video + audio merged; container `mp4`; 1080×1920; merge=`true`; transcode=`false`.
-  - `v1280` — video; 1280p · MP4 · video + audio merged; container `mp4`; 720×1280; merge=`true`; transcode=`false`.
-  - `a-m4a` — audio; Audio only · M4A · AAC ~46 kbps; container `m4a`; merge=`false`; transcode=`false`.
-  - `a-mp3` — audio; Audio only · MP3 192 kbps (converted); container `mp3`; merge=`false`; transcode=`true`.
-- **Download result:** `success`; selected `best` (Best available quality · up to 1920p).
-- **Actual file type:** magic `iso-base-media`; container `mov,mp4,m4a,3gp,3g2,mj2`; streams `audio, video`; codecs `aac, av1`; declared MIME `video/mp4`; ffprobe dimensions `1080×1920`.
-- **Byte size / duration:** **25272247 bytes**; **87.893 seconds** from independent ffprobe.
-- **Stored evidence:** 25272247 bytes; SHA-256 `0ba3a133c327a7c34cda436b4ec158e8473adaab1afae7682f166224171359ba`; non-HTML=`true`; ffprobe readable=`true`.
-- **Endpoint evidence:** HTTP 200; 25272247 bytes; SHA-256 `0ba3a133c327a7c34cda436b4ec158e8473adaab1afae7682f166224171359ba`; Content-Type `video/mp4`; non-HTML=`true`; ffprobe readable=`true`.
-- **Verification:** stored/endpoint hashes and sizes match; all **14** recorded checks are true (`true`), including API output verification and reported-size/MIME consistency.
+## Regression and evidence integrity
 
-### 5. Facebook required exact share URL
+- Final local regression pass: **285/285 Python tests** and **163/163 Vitest tests**, plus ESLint, strict TypeScript, diff checks, and the production Next.js build. The LinkedIn change adds a parameterized exact-URL case and a dedicated native-matcher regression.
+- Hosted CI at `ab15fb8` passed the complete Engine and Web suites, production build, Docker image smoke test, and deterministic production-SQLite/Chromium E2E. These checks supplement, but do not replace, the real-media matrix.
+- Final compact matrix payload SHA-256: `0fc3b6d4e565e844ffa1ad3aa65d80939350647d8342ec70c33129c07011b7a3`.
+- Reconstructed local evidence is under `.runtime/acceptance/50866116201/`; isolated LinkedIn evidence is under `.runtime/acceptance/50865715777/`. These are ignored generated artifacts.
+- GitHub artifact and raw-log downloads repeatedly failed with blob-storage EOF, including the final artifact attempt. No unretrieved artifact content is claimed. The portable evidence references are the hosted run/check-run and the complete compact annotations reconstructed above.
 
-- **Case ID:** `facebook_required_share`
-- **Input URL:** `https://www.facebook.com/share/p/1Mgke8vaG8/`
-- **Pre-test candidate note (unverified):** Required exact share URL. Do not infer its media type when access fails.
-- **Detected platform:** facebook.
-- **Canonical URL — full dedicated resolver output:** `https://www.facebook.com/goldcoastphysicaltherapy/posts/pfbid02rbB55SGHKfEjjSDWVWTAwJytXQyQzP5n6RVdiNJdq5MsvGFRxaG23aG7BBXGf3aCl`
-- **Matrix log canonical value:** `https://www.facebook.com/goldcoastphysicaltherapy/posts/pfbid02rbB55SGHKfEjjSDWVWTAwJytXQyQzP5n6R...FRxaG23aG7BBXGf3aCl/`
-- **Canonical limitation:** `canonicalUrlTruncated=true`. The matrix value contains logger ellipsis and is not treated as a complete canonical URL; the full value above comes only from dedicated run 50833959617.
-- **Normalized URL:** `https://www.facebook.com/share/p/1Mgke8vaG8/`
-- **Extraction:** provider `facebook`; result `failed`; metadata received `false`.
-- **Metadata / media type:** `undetermined`; item count `unavailable`; extracted duration `not supplied`; title `not returned`.
-- **Available qualities:** none returned by the app. This does not establish that the upstream source has no qualities.
-- **Download result:** `not_attempted`.
-- **Actual file type / bytes / duration:** unavailable; no media file was downloaded.
-- **Download attempt:** not attempted because extraction offered no downloadable format.
-- **Failure category:** `extraction:FACEBOOK_MEDIA_NOT_FOUND`.
-- **Failure reason:** FACEBOOK_MEDIA_NOT_FOUND: Facebook could not find the requested media. The post's availability remains unknown.
-- **Interpretation limit:** this error does not by itself prove deletion, privacy, upstream media type, or general accessibility.
+## Remaining limitations
 
-### 6. Instagram post candidate
-
-- **Case ID:** `instagram_post`
-- **Input URL:** `https://www.instagram.com/p/DE3I3_Vyg6X/`
-- **Pre-test candidate note (unverified):** Public NASA photo-post candidate reported by a secondary source; not assumed accessible.
-- **Detected platform:** instagram.
-- **Canonical URL:** `https://www.instagram.com/p/DE3I3_Vyg6X/` (`canonicalUrlTruncated=false`).
-- **Normalized URL:** `https://www.instagram.com/p/DE3I3_Vyg6X/`
-- **Extraction:** provider `Instagram`; result `failed`; metadata received `false`.
-- **Metadata / media type:** `undetermined`; item count `unavailable`; extracted duration `not supplied`; title `not returned`.
-- **Available qualities:** none returned by the app. This does not establish that the upstream source has no qualities.
-- **Download result:** `not_attempted`.
-- **Actual file type / bytes / duration:** unavailable; no media file was downloaded.
-- **Download attempt:** not attempted because extraction offered no downloadable format.
-- **Failure category:** `extraction:UNSUPPORTED_CONTENT`.
-- **Failure reason:** UNSUPPORTED_CONTENT: Instagram did not return accessible media for this link. It may be private, deleted, or require a signed-in session.
-- **Interpretation limit:** this error does not by itself prove deletion, privacy, upstream media type, or general accessibility.
-
-### 7. Instagram Reel
-
-- **Case ID:** `instagram_reel`
-- **Input URL:** `https://www.instagram.com/reel/DeTUk4sDSp-/`
-- **Pre-test candidate note (unverified):** Public NASA Reel candidate; accessibility is established only by this run.
-- **Detected platform:** instagram.
-- **Canonical URL:** `https://www.instagram.com/reel/DeTUk4sDSp-/` (`canonicalUrlTruncated=false`).
-- **Normalized URL:** `https://www.instagram.com/reel/DeTUk4sDSp-/`
-- **Extraction:** provider `Instagram`; result `success`; metadata received `true`.
-- **Metadata / media type:** `video`; item count `1`; extracted duration `not supplied`; title `Video by nasa`.
-- **Available qualities returned by the app:**
-  - `best` — video; Best available quality · up to 1908p; container `mp4`; 1074×1908; merge=`true`; transcode=`false`.
-  - `v1908` — video; 1908p · MP4 · video + audio merged; container `mp4`; 1074×1908; merge=`true`; transcode=`false`.
-  - `v1276` — video; 1276p · MP4 · video + audio merged; container `mp4`; 718×1276; merge=`true`; transcode=`false`.
-  - `a-m4a` — audio; Audio only · M4A · AAC ~71 kbps; container `m4a`; merge=`false`; transcode=`false`.
-  - `a-mp3` — audio; Audio only · MP3 192 kbps (converted); container `mp3`; merge=`false`; transcode=`true`.
-- **Download result:** `success`; selected `best` (Best available quality · up to 1908p).
-- **Actual file type:** magic `iso-base-media`; container `mov,mp4,m4a,3gp,3g2,mj2`; streams `audio, video`; codecs `aac, vp9`; declared MIME `video/mp4`; ffprobe dimensions `1074×1908`.
-- **Byte size / duration:** **8052811 bytes**; **43.766667 seconds** from independent ffprobe.
-- **Stored evidence:** 8052811 bytes; SHA-256 `ab978f3b7eaa6b2032715b19d7241e86683f73004e50d8e03f403ec2fdd8f2ea`; non-HTML=`true`; ffprobe readable=`true`.
-- **Endpoint evidence:** HTTP 200; 8052811 bytes; SHA-256 `ab978f3b7eaa6b2032715b19d7241e86683f73004e50d8e03f403ec2fdd8f2ea`; Content-Type `video/mp4`; non-HTML=`true`; ffprobe readable=`true`.
-- **Verification:** stored/endpoint hashes and sizes match; all **14** recorded checks are true (`true`), including API output verification and reported-size/MIME consistency.
-
-### 8. TikTok video — current allowlist boundary
-
-- **Case ID:** `tiktok_video`
-- **Input URL:** `https://www.tiktok.com/@tiktok/video/7509169947533184287`
-- **Pre-test candidate note (unverified):** Official TikTok public-video candidate; current allowlist support is under test.
-- **Detected platform:** None — rejected before a job was created.
-- **Canonical URL:** Unavailable (`canonicalUrlTruncated=unavailable`).
-- **Normalized URL:** Unavailable
-- **Extraction:** provider `none`; result `rejected`; metadata received `false`.
-- **Metadata / media type:** `undetermined`; item count `unavailable`; extracted duration `not supplied`; title `not returned`.
-- **Available qualities:** none returned by the app. This does not establish that the upstream source has no qualities.
-- **Download result:** `not_attempted`.
-- **Actual file type / bytes / duration:** unavailable; no media file was downloaded.
-- **Download attempt:** not attempted because platform rejected before extraction.
-- **Failure category:** `extraction:UNSUPPORTED_PLATFORM`.
-- **Failure reason:** HTTP 422 UNSUPPORTED_PLATFORM: This platform is not supported. We currently support YouTube, Instagram, Pinterest, Facebook and LinkedIn links.
-- **Interpretation limit:** this error does not by itself prove deletion, privacy, upstream media type, or general accessibility.
-
-### 9. YouTube reference video
-
-- **Case ID:** `youtube_video`
-- **Input URL:** `https://www.youtube.com/watch?v=jNQXAC9IVRw`
-- **Pre-test candidate note (unverified):** Me at the zoo, stable public reference video.
-- **Detected platform:** youtube.
-- **Canonical URL:** `https://www.youtube.com/watch?v=jNQXAC9IVRw` (`canonicalUrlTruncated=false`).
-- **Normalized URL:** `https://www.youtube.com/watch?v=jNQXAC9IVRw`
-- **Extraction:** provider `youtube`; result `failed`; metadata received `false`.
-- **Metadata / media type:** `undetermined`; item count `unavailable`; extracted duration `not supplied`; title `not returned`.
-- **Available qualities:** none returned by the app. This does not establish that the upstream source has no qualities.
-- **Download result:** `not_attempted`.
-- **Actual file type / bytes / duration:** unavailable; no media file was downloaded.
-- **Download attempt:** not attempted because extraction offered no downloadable format.
-- **Failure category:** `extraction:CONTENT_UNAVAILABLE`.
-- **Failure reason:** CONTENT_UNAVAILABLE: The platform asked for a signed-in verification challenge, which we do not bypass.
-- **Interpretation limit:** this error does not by itself prove deletion, privacy, upstream media type, or general accessibility.
-
-### 10. Pinterest Pin candidate
-
-- **Case ID:** `pinterest_pin`
-- **Input URL:** `https://www.pinterest.com/pin/10825381462809760/`
-- **Pre-test candidate note (unverified):** Existing maintained public Pin candidate.
-- **Detected platform:** pinterest.
-- **Canonical URL:** `https://www.pinterest.com/pin/10825381462809760/` (`canonicalUrlTruncated=false`).
-- **Normalized URL:** `https://www.pinterest.com/pin/10825381462809760/`
-- **Extraction:** provider `Pinterest`; result `failed`; metadata received `false`.
-- **Metadata / media type:** `undetermined`; item count `unavailable`; extracted duration `not supplied`; title `not returned`.
-- **Available qualities:** none returned by the app. This does not establish that the upstream source has no qualities.
-- **Download result:** `not_attempted`.
-- **Actual file type / bytes / duration:** unavailable; no media file was downloaded.
-- **Download attempt:** not attempted because extraction offered no downloadable format.
-- **Failure category:** `extraction:CONTENT_UNAVAILABLE`.
-- **Failure reason:** CONTENT_UNAVAILABLE: The content is unavailable. It may have been deleted, region-blocked or age-restricted.
-- **Interpretation limit:** this error does not by itself prove deletion, privacy, upstream media type, or general accessibility.
-
-### 11. LinkedIn post candidate
-
-- **Case ID:** `linkedin_post`
-- **Input URL:** `https://www.linkedin.com/posts/nasa_the-universe-is-calling-apply-to-be-a-nasa-activity-7170837163293532160-KxO-`
-- **Pre-test candidate note (unverified):** Public NASA post candidate; signed-out availability is under test.
-- **Detected platform:** linkedin.
-- **Canonical URL:** `https://www.linkedin.com/posts/nasa_the-universe-is-calling-apply-to-be-a-nasa-activity-7170837163293532160-KxO-` (`canonicalUrlTruncated=false`).
-- **Normalized URL:** `https://www.linkedin.com/posts/nasa_the-universe-is-calling-apply-to-be-a-nasa-activity-7170837163293532160-KxO-`
-- **Extraction:** provider `Generic`; result `success`; metadata received `true`.
-- **Metadata / media type:** `video`; item count `1`; extracted duration `79 seconds`; title `The Universe is Calling: Apply to Be a NASA Astronaut`.
-- **Available qualities returned by the app:**
-  - `best` — video; Best available quality; container `mp4`; merge=`false`; transcode=`false`.
-- **Download result:** `success`; selected `best` (Best available quality).
-- **Actual file type:** magic `iso-base-media`; container `mov,mp4,m4a,3gp,3g2,mj2`; streams `audio, video`; codecs `aac, h264`; declared MIME `video/mp4`; ffprobe dimensions `1138×640`.
-- **Byte size / duration:** **4669911 bytes**; **79.466009 seconds** from independent ffprobe.
-- **Stored evidence:** 4669911 bytes; SHA-256 `577fbbfa9d0a0ef64fe0edb0289c025c5fd5ff6cd14a1d3ac074c8c7b5b79b5d`; non-HTML=`true`; ffprobe readable=`true`.
-- **Endpoint evidence:** HTTP 200; 4669911 bytes; SHA-256 `577fbbfa9d0a0ef64fe0edb0289c025c5fd5ff6cd14a1d3ac074c8c7b5b79b5d`; Content-Type `video/mp4`; non-HTML=`true`; ffprobe readable=`true`.
-- **Verification:** stored/endpoint hashes and sizes match; all **14** recorded checks are true (`true`), including API output verification and reported-size/MIME consistency.
-
-## Independent-run comparison and reproducibility
-
-The baseline and repeat both reported 11 cases, 3 successful extractions/downloads, 8 failed extractions, 0 completed-but-unverified downloads, and 0 harness errors. All eight cases failed again. Six unaffected cases retained exactly the same failure category. The two targeted cases retained their underlying provider evidence but received corrected categories after the verified fixes. All three successful downloads repeated with identical byte sizes and SHA-256 hashes.
-
-| Case | Baseline | Repeat | Assessment |
-| --- | --- | --- | --- |
-| Facebook single-photo candidate | failed — FACEBOOK_PHOTO_EXTRACTION_FAILED | failed — FACEBOOK_LOGIN_REQUIRED | Failed again at the Facebook login URL. The category changed from the old generic photo-extraction failure to FACEBOOK_LOGIN_REQUIRED; no media type was established. |
-| Facebook multiple-photo candidate | failed — FACEBOOK_MEDIA_NOT_FOUND | failed — FACEBOOK_MEDIA_NOT_FOUND | Same FACEBOOK_MEDIA_NOT_FOUND result in both matrix runs. |
-| Facebook video candidate | failed — FACEBOOK_LOGIN_REQUIRED | failed — FACEBOOK_LOGIN_REQUIRED | Same FACEBOOK_LOGIN_REQUIRED result in both matrix runs. |
-| Facebook Reel | verified download; 25272247 bytes (partial annotation) | verified download; 25272247 bytes | Verified download repeated with identical bytes and SHA-256. The baseline annotation was partial; the repeat record is complete. |
-| Facebook required exact share URL | failed — FACEBOOK_MEDIA_NOT_FOUND | failed — FACEBOOK_MEDIA_NOT_FOUND | Same FACEBOOK_MEDIA_NOT_FOUND result. Both matrix log values are ellipsized; the full resolver output comes from dedicated run 50833959617. |
-| Instagram post candidate | failed — EXTRACTOR_FAILURE | failed — UNSUPPORTED_CONTENT | The same ‘There is no video in this post’ engine evidence appeared again. Fallback handling changed the category to UNSUPPORTED_CONTENT, but no accessible media or format was returned. |
-| Instagram Reel | verified download; 8052811 bytes | verified download; 8052811 bytes | Verified download repeated with identical bytes and SHA-256. |
-| TikTok video — current allowlist boundary | rejected — UNSUPPORTED_PLATFORM | rejected — UNSUPPORTED_PLATFORM | Same HTTP 422 UNSUPPORTED_PLATFORM boundary; no extraction job or download was created. |
-| YouTube reference video | failed — CONTENT_UNAVAILABLE | failed — CONTENT_UNAVAILABLE | Same signed-in bot-verification challenge and CONTENT_UNAVAILABLE category. |
-| Pinterest Pin candidate | failed — CONTENT_UNAVAILABLE | failed — CONTENT_UNAVAILABLE | Same extractor HTTP 404 JSON-metadata failure and CONTENT_UNAVAILABLE category. |
-| LinkedIn post candidate | verified download; 4669911 bytes | verified download; 4669911 bytes | Verified download repeated with identical bytes and SHA-256. |
-
-This supports reproducibility **for these candidates in these two hosted observations only**. It does not guarantee future availability, bypass rate limits, or establish universal platform support. The baseline comparison inherits its documented derived/partial-evidence limitation; the repeat itself is complete at the annotation-payload level.
-
-## Verification and remaining limitations
-
-- Code under test: `5a68fbb7c48145ad235c6954a789c204d3f7ec90` (`5a68fbb`).
-- Local regression evidence: **260/260 Python services tests**, **153/153 Vitest tests**, lint and strict TypeScript passed; production Next.js build passed; embedded-SQLite lifecycle **56/56** passed.
-- Hosted FFmpeg/ffprobe were installed as a matched apt pair. Historical mismatched local npm binaries were not used as provider evidence.
-- Instagram image fallback and Facebook login-redirect classification have deterministic regressions. The repeat shows their new categories, but neither candidate yielded a download.
-- TikTok returned HTTP 422 `UNSUPPORTED_PLATFORM` before extraction. No TikTok extraction, media type, or download success is claimed.
-- No cookies, accounts, CAPTCHA solving, proxy rotation, or access-control bypass was used. Sign-in and verification boundaries remain restrictions, not defects to work around.
-- Workspace evidence is under `.runtime/hosted/50835460978/`, `.runtime/hosted/50837869897/`, `.runtime/hosted/50833959617/`, and `.runtime/hosted/comparison-50835460978-50837869897.json`. These local reconstruction files are ignored generated artifacts; the hosted run links above are the portable source references.
+Six original URLs still have no verified delivered file. Their provider/access responses must be resolved by the provider or by a publicly accessible source; this project will not bypass sign-in, verification, cookies, CAPTCHA, or other access controls. Provider responses can vary between runs, so the final table is an observation at `ab15fb8`, not a guarantee of future availability.
