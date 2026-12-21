@@ -124,22 +124,41 @@ try {
       result: "failed",
       apiJobId: item.jobId,
       expectedFormatId: item.selectedFormat?.id,
+      stage: "open",
       checks: {},
     };
     results.push(result);
     let context;
     let page;
     let temporaryPath;
+    const jobSnapshots = [];
     try {
       context = await browser.newContext({ acceptDownloads: true, baseURL: baseUrl });
       page = await context.newPage();
       page.setDefaultTimeout(120_000);
+      page.on("response", (response) => {
+        const pathname = new URL(response.url()).pathname;
+        if (!/\/api\/v1\/jobs\/[^/]+\/progress$/.test(pathname)) return;
+        void response.json().then((body) => {
+          jobSnapshots.push({
+            jobId: pathname.split("/")[4],
+            status: body.status,
+            stage: body.stage,
+            progressStage: body.progress?.stage,
+            percent: body.progress?.percent,
+            error: body.error ? { code: body.error.code, message: body.error.message } : undefined,
+          });
+          if (jobSnapshots.length > 12) jobSnapshots.shift();
+        }).catch(() => undefined);
+      });
+      result.stage = "extractingInUi";
       await page.goto("/");
       await page.getByLabel("Media link").fill(item.inputUrl);
       await page.getByRole("button", { name: "Get formats" }).click();
       await page.getByText("Available formats", { exact: true }).waitFor({ timeout: 180_000 });
       result.checks.uiFormatsVisible = true;
 
+      result.stage = "startingDownload";
       const downloadRequestPromise = page.waitForRequest(
         (request) =>
           request.method() === "POST" && /\/api\/v1\/jobs\/[^/]+\/download$/.test(new URL(request.url()).pathname),
@@ -156,8 +175,19 @@ try {
         throw new Error(`UI requested ${posted.formatId}, expected ${item.selectedFormat?.id}`);
       }
 
-      await page.getByText("Your file is ready", { exact: true }).waitFor({ timeout: 660_000 });
+      result.stage = "waitingForUiCompletion";
+      const readyLocator = page.getByText("Your file is ready", { exact: true });
+      const alertLocator = page.locator("#downloader [role=alert]").first();
+      const uiOutcome = await Promise.race([
+        readyLocator.waitFor({ timeout: 660_000 }).then(() => "ready"),
+        alertLocator.waitFor({ timeout: 660_000 }).then(() => "error"),
+      ]);
+      if (uiOutcome === "error") {
+        result.uiError = (await alertLocator.innerText()).slice(0, 800);
+        throw new Error(`UI returned an error while downloading: ${result.uiError}`);
+      }
       result.checks.uiCompleted = true;
+      result.stage = "savingNativeDownload";
       const nativeDownloadPromise = page.waitForEvent("download", { timeout: 180_000 });
       await page.getByRole("link", { name: "Save file" }).click();
       const nativeDownload = await nativeDownloadPromise;
@@ -167,6 +197,7 @@ try {
       result.checks.nativeDownloadCompleted = failure === null;
       if (failure) throw new Error(`Chromium download failed: ${failure}`);
 
+      result.stage = "validatingNativeDownload";
       temporaryPath = path.join(outputDir, `${item.caseId.replace(/[^a-zA-Z0-9_-]/g, "_")}-${result.suggestedFilename}`);
       await nativeDownload.saveAs(temporaryPath);
       const bytes = fs.readFileSync(temporaryPath);
@@ -186,11 +217,21 @@ try {
       result.result = result.checks.allPassed ? "success" : "failed";
       if (result.result === "failed") {
         result.failureReason = `Failed checks: ${Object.entries(result.checks).filter(([, passed]) => !passed).map(([name]) => name).join(", ")}`;
+      } else {
+        result.stage = "validated";
       }
     } catch (error) {
       result.result = "failed";
-      result.failureReason = error instanceof Error ? error.message : String(error);
-      if (page) await page.close().catch(() => undefined);
+      result.failureStage = result.stage;
+      result.failureReason = (error instanceof Error ? error.message : String(error)).slice(0, 1200);
+      if (page) {
+        const alert = page.locator("#downloader [role=alert]").first();
+        if (await alert.isVisible().catch(() => false)) {
+          result.uiError = (await alert.innerText().catch(() => "")).slice(0, 800);
+        }
+        result.downloaderText = (await page.locator("#downloader").innerText().catch(() => "")).slice(0, 1000);
+      }
+      result.jobSnapshots = jobSnapshots.slice(-6);
     } finally {
       if (context) await context.close().catch(() => undefined);
       if (temporaryPath && fs.existsSync(temporaryPath)) {
