@@ -166,6 +166,22 @@ def test_public_page_http_failures_keep_their_meaning(
     assert excinfo.value.retryable is retryable
 
 
+def test_public_page_unclassified_fetch_failure_preserves_diagnostic(monkeypatch, settings, pinterest_url):
+    adapter = PinterestAdapter()
+    monkeypatch.setattr(adapter, "probe_info", _no_video_formats)
+
+    def refuse(url, timeout, **kwargs):
+        raise PageFetchError("HTTP 400", status=400)
+
+    monkeypatch.setattr(extractors, "fetch_public_page", refuse)
+    with pytest.raises(MediaError) as excinfo:
+        adapter.extract(pinterest_url, settings)
+
+    assert excinfo.value.code == ErrorCode.CONTENT_UNAVAILABLE
+    assert "public metadata fallback" in (excinfo.value.detail or "")
+    assert "public page fetch failed (HTTP 400)" in (excinfo.value.detail or "")
+
+
 def test_public_page_without_media_records_both_failure_stages(monkeypatch, settings, pinterest_url):
     adapter = PinterestAdapter()
     monkeypatch.setattr(adapter, "probe_info", _no_video_formats)

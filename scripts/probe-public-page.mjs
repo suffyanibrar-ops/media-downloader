@@ -109,7 +109,7 @@ try {
     const html = document.documentElement.innerHTML;
     return [...new Set(html.match(/urn:li:(?:activity|ugcPost|share):\d+/g) ?? [])].slice(0, 50);
   }).catch(() => []);
-  evidence.publicMetadata = await page.evaluate(() => {
+  const publicMetadata = await page.evaluate(() => {
     const read = (selector, attribute) => document.querySelector(selector)?.getAttribute(attribute) ?? null;
     return {
       canonical: read('link[rel="canonical"]', "href"),
@@ -119,6 +119,12 @@ try {
       twitterImage: read('meta[name="twitter:image"]', "content"),
     };
   }).catch(() => null);
+  evidence.publicMetadata = publicMetadata ? Object.fromEntries(
+    Object.entries(publicMetadata).map(([key, value]) => [
+      key,
+      typeof value === "string" && key !== "ogType" ? safeUrl(value) : value,
+    ]),
+  ) : null;
   evidence.accessMarkers = {
     signIn: /sign in|log in|authwall|checkpoint|join to view/i.test(evidence.bodyText),
     commentGate: /to view or add a comment/i.test(evidence.bodyText),

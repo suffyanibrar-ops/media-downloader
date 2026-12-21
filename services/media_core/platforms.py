@@ -20,6 +20,8 @@ _FB_CODE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _FB_TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,120}$")
 _LI_URN = re.compile(r"^urn:li:(activity|ugcPost):\d{10,25}$")
 _LI_ACTIVITY = re.compile(r"activity-(?P<id>\d{10,25})")
+_LI_SHARE_POST = re.compile(r"-share-\d{10,25}-\w{4}$")
+_LI_SHORT_CODE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TIKTOK_ID = re.compile(r"^\d{5,25}$")
 _TIKTOK_USER = re.compile(r"^@[A-Za-z0-9._-]{1,64}$")
 
@@ -372,21 +374,69 @@ def _normalize_facebook(url: str, original: str) -> ValidatedUrl:
     raise MediaError(ErrorCode.UNSUPPORTED_CONTENT, message=_FB_UNSUPPORTED, detail=f"unsupported facebook path: {parts.path}")
 
 
-def _normalize_linkedin(url: str, original: str) -> ValidatedUrl:
-    """Canonicalize public LinkedIn post URLs."""
+def _normalize_linkedin(url: str, original: str, settings: Settings) -> ValidatedUrl:
+    """Canonicalize public LinkedIn posts and guarded `/p/` short links."""
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
     segments = [seg for seg in (parts.path or "/").split("/") if seg]
 
     if _host_matches(host, "lnkd.in"):
-        raise MediaError(
-            ErrorCode.UNSUPPORTED_CONTENT,
-            message=(
-                "lnkd.in short links redirect through a LinkedIn sign-in gate. Open the post in a "
-                "browser and copy its full linkedin.com URL instead."
-            ),
-            detail="lnkd.in short links are session-gated",
+        if segments[:1] != ["p"]:
+            raise MediaError(
+                ErrorCode.UNSUPPORTED_CONTENT,
+                message=(
+                    "Only LinkedIn /p/ post short links are supported. Open the post in a browser "
+                    "and copy its full linkedin.com URL instead."
+                ),
+                detail="unsupported lnkd.in path",
+            )
+        if len(segments) != 2 or not _LI_SHORT_CODE.fullmatch(segments[1]):
+            raise MediaError(
+                ErrorCode.INVALID_URL,
+                message="That LinkedIn /p/ short link is not valid.",
+                detail=f"bad lnkd.in post code: {parts.path!r}",
+            )
+
+        short_url = f"https://lnkd.in/p/{segments[1]}"
+
+        def stop_at_public_post(candidate: str) -> bool:
+            candidate_parts = urlsplit(candidate)
+            candidate_path = (candidate_parts.path or "").lower()
+            if any(marker in candidate_path for marker in ("/login", "/checkpoint", "/authwall")):
+                raise MediaError(
+                    ErrorCode.LOGIN_REQUIRED,
+                    message=(
+                        "LinkedIn shows this post only to signed-in visitors. Only public posts can be "
+                        "processed, and we never collect accounts or session cookies."
+                    ),
+                    detail="LinkedIn short-link redirect returned a sign-in wall; no bypass attempted",
+                )
+            candidate_segments = [seg for seg in candidate_path.split("/") if seg]
+            is_post = candidate_segments[:1] == ["posts"] and len(candidate_segments) >= 2
+            is_feed_update = candidate_segments[:2] == ["feed", "update"] and len(candidate_segments) >= 3
+            return is_post or is_feed_update
+
+        resolved = resolve_redirects(
+            short_url,
+            is_allowed_host=lambda candidate_host: detect_platform(candidate_host, settings) is Platform.LINKEDIN,
+            stop_when=stop_at_public_post,
         )
+        resolved_host = (urlsplit(resolved).hostname or "").lower()
+        if _host_matches(resolved_host, "lnkd.in"):
+            raise MediaError(
+                ErrorCode.CONTENT_UNAVAILABLE,
+                message=(
+                    "We could not resolve that LinkedIn short link to a public post. Open it in your "
+                    "browser and copy the full linkedin.com URL instead."
+                ),
+                detail="lnkd.in did not produce a canonical LinkedIn post URL",
+            )
+        # Re-run the same canonical post validation as a directly pasted URL.
+        # The resolver has already revalidated every redirect host and address.
+        url = resolved
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        segments = [seg for seg in (parts.path or "/").split("/") if seg]
 
     if segments[:2] == ["feed", "update"] and len(segments) >= 3:
         urn = segments[2]
@@ -396,6 +446,11 @@ def _normalize_linkedin(url: str, original: str) -> ValidatedUrl:
 
     if segments[:1] == ["posts"] and len(segments) >= 2:
         slug = segments[1]
+        if _LI_SHARE_POST.search(slug):
+            # New LinkedIn Copy Link destinations use -share-<id>-<suffix>.
+            # Preserve this native yt-dlp form; the numeric share id is not
+            # necessarily an activity URN and must not be rewritten as one.
+            return ValidatedUrl(Platform.LINKEDIN, f"https://www.linkedin.com/posts/{slug}/", "post", original)
         activity = _LI_ACTIVITY.search(slug)
         if activity:
             # Canonicalize to the activity URN supported by yt-dlp's native
@@ -413,7 +468,7 @@ def _normalize_linkedin(url: str, original: str) -> ValidatedUrl:
         raise MediaError(
             ErrorCode.UNSUPPORTED_CONTENT,
             message=_LI_UNSUPPORTED,
-            detail="linkedin post url without an activity id",
+            detail="linkedin post url without a supported activity or share id",
         )
 
     if segments[:1] == ["events"] and len(segments) >= 2 and _FB_ID.match(segments[1]):
@@ -473,7 +528,7 @@ def normalize_url(raw: str, settings: Settings | None = None) -> ValidatedUrl:
     if platform is Platform.FACEBOOK:
         return _normalize_facebook(checked.url, original)
     if platform is Platform.LINKEDIN:
-        return _normalize_linkedin(checked.url, original)
+        return _normalize_linkedin(checked.url, original, settings)
     if platform is Platform.TIKTOK:
         return _normalize_tiktok(checked.url, original)
     # Generic allowlisted host (opt-in via MEDIA_EXTRA_HOSTS).

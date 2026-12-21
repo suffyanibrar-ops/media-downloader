@@ -145,6 +145,14 @@ describe("URL normalization", () => {
         "https://www.linkedin.com/posts/nasa_the-universe-is-calling-apply-to-be-a-nasa-activity-7170837163293532160-KxO-",
       ),
     ).toBe("https://www.linkedin.com/feed/update/urn:li:activity:7170837163293532160/");
+    expect(
+      normalized(
+        "https://www.linkedin.com/posts/frequently-asked-questions-1-share-7536459797425164288-Jk1z/?utm_source=share",
+      ),
+    ).toBe("https://www.linkedin.com/posts/frequently-asked-questions-1-share-7536459797425164288-Jk1z/");
+    expect(normalized("https://lnkd.in/p/deVC9aDa?utm_source=share")).toBe("https://lnkd.in/p/deVC9aDa");
+    expect(normalized("https://lnkd.in/p/gmVX-B74/")).toBe("https://lnkd.in/p/gmVX-B74");
+    expect(normalized("https://lnkd.in/p/dU_hfctq")).toBe("https://lnkd.in/p/dU_hfctq");
     expect(validateMediaUrl("https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/")).toMatchObject({
       ok: true,
       value: { platform: "linkedin", kind: "post" },
@@ -204,6 +212,10 @@ describe("rejection of unsafe or unsupported input", () => {
     ["https://www.linkedin.com/company/acme/", "UNSUPPORTED_CONTENT"],
     ["https://www.linkedin.com/posts/johndoe", "UNSUPPORTED_CONTENT"],
     ["https://lnkd.in/AbCdEfG", "UNSUPPORTED_CONTENT"],
+    ["https://lnkd.in/p/", "INVALID_URL"],
+    ["https://lnkd.in/p/bad!", "INVALID_URL"],
+    ["https://lnkd.in/p/deVC9aDa/extra", "INVALID_URL"],
+    [`https://lnkd.in/p/${"a".repeat(65)}`, "INVALID_URL"],
   ])("rejects %j with %s", (raw, code) => {
     const result = validateMediaUrl(raw);
     expect(result.ok).toBe(false);

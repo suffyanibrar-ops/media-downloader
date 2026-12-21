@@ -489,6 +489,13 @@ class YtDlpAdapter:
                 raise MediaError(ErrorCode.RATE_LIMITED, detail=detail, retryable=True) from fetch_error
             if status is not None and status >= 500:
                 raise MediaError(ErrorCode.SERVICE_UNAVAILABLE, detail=detail, retryable=True) from fetch_error
+            # Network errors and less common HTTP statuses must not erase the
+            # fallback evidence: the original extractor error alone cannot
+            # distinguish a provider refusal from a secondary fetch failure.
+            original_error.detail = (
+                f"{original_error.detail or original_error.message}\n"
+                f"--- public metadata fallback ---\n{detail}"
+            )
             raise original_error
 
         if looks_like_login_wall(html, final_url, self.platform.value):

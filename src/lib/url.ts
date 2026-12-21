@@ -42,6 +42,8 @@ const FB_CODE = /^[A-Za-z0-9_-]{4,64}$/;
 const FB_TOKEN = /^[A-Za-z0-9_-]{8,120}$/;
 const LI_URN = /^urn:li:(activity|ugcPost):\d{10,25}$/;
 const LI_ACTIVITY = /activity-(\d{10,25})/;
+const LI_SHARE_POST = /-share-\d{10,25}-\w{4}$/;
+const LI_SHORT_CODE = /^[A-Za-z0-9_-]{1,64}$/;
 const TIKTOK_ID = /^\d{5,25}$/;
 const TIKTOK_USER = /^@[A-Za-z0-9._-]{1,64}$/;
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
@@ -113,7 +115,8 @@ const MESSAGES = {
     "Paste a link to a single Facebook video, Reel, photo or post — profile, page and group pages are not supported.",
   linkedin: "Paste a link to a single LinkedIn post — profile, company and feed pages are not supported.",
   linkedinShort:
-    "lnkd.in short links redirect through a LinkedIn sign-in gate. Open the post and copy its full linkedin.com URL.",
+    "Only LinkedIn /p/ post short links are supported. Open the post and copy its full linkedin.com URL.",
+  linkedinShortInvalid: "That LinkedIn /p/ short link is not valid.",
   tiktok: "Paste a link to a single TikTok video — profiles, photos, LIVE and short links are not supported.",
 } as const;
 
@@ -398,7 +401,15 @@ function normalizeLinkedIn(url: URL): UrlValidation {
     },
   });
 
-  if (hostMatches(host, "lnkd.in")) return fail("UNSUPPORTED_CONTENT", MESSAGES.linkedinShort);
+  if (hostMatches(host, "lnkd.in")) {
+    if (segments[0] !== "p") return fail("UNSUPPORTED_CONTENT", MESSAGES.linkedinShort);
+    if (segments.length !== 2 || !LI_SHORT_CODE.test(segments[1] ?? "")) {
+      return fail("INVALID_URL", MESSAGES.linkedinShortInvalid);
+    }
+    // The authoritative Python core resolves this short URL with bounded,
+    // host-revalidated redirects. Keep it intact for that network step.
+    return ok(`https://lnkd.in/p/${segments[1]}`);
+  }
 
   if (segments[0] === "feed" && segments[1] === "update" && segments[2]) {
     if (LI_URN.test(segments[2])) return ok(`https://www.linkedin.com/feed/update/${segments[2]}/`);
@@ -406,6 +417,11 @@ function normalizeLinkedIn(url: URL): UrlValidation {
   }
 
   if (segments[0] === "posts" && segments[1]) {
+    if (LI_SHARE_POST.test(segments[1])) {
+      // New Copy Link destinations use -share-<id>-<suffix>. This is already
+      // a native yt-dlp form; do not mislabel its numeric id as an activity.
+      return ok(`https://www.linkedin.com/posts/${segments[1]}/`);
+    }
     const activity = segments[1].match(LI_ACTIVITY);
     // Match the Python core's native-extractor canonical form. In particular,
     // short/trailing /posts/ suffixes must not fall through to Generic yt-dlp.
