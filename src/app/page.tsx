@@ -10,7 +10,7 @@ import { pageMetadata, siteName, siteUrl } from "@/lib/seo";
 export const metadata = pageMetadata({
   title: "MediaLift — download public video, audio and images",
   description:
-    "Paste a public YouTube, Instagram, Pinterest, Facebook or LinkedIn link and get the formats the source really publishes. Merged with FFmpeg, verified with ffprobe, deleted automatically.",
+    "Paste a public YouTube, Instagram, Pinterest, Facebook, LinkedIn or TikTok link and get the formats the source really publishes. Merged with FFmpeg, verified with ffprobe, deleted automatically.",
   path: "/",
 });
 

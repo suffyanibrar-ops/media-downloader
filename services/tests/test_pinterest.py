@@ -166,6 +166,24 @@ def test_public_page_http_failures_keep_their_meaning(
     assert excinfo.value.retryable is retryable
 
 
+def test_public_page_without_media_records_both_failure_stages(monkeypatch, settings, pinterest_url):
+    adapter = PinterestAdapter()
+    monkeypatch.setattr(adapter, "probe_info", _no_video_formats)
+    _public_pin_page(
+        monkeypatch,
+        "<html><head><title>Public page without media</title></head><body></body></html>",
+    )
+
+    with pytest.raises(MediaError) as excinfo:
+        adapter.extract(pinterest_url, settings)
+
+    assert excinfo.value.code == ErrorCode.CONTENT_UNAVAILABLE
+    assert "No video formats found" in (excinfo.value.detail or "")
+    assert "public metadata fallback" in (excinfo.value.detail or "")
+    assert "public page fetch succeeded for www.pinterest.com" in (excinfo.value.detail or "")
+    assert "no usable Open Graph" in (excinfo.value.detail or "")
+
+
 def test_no_video_error_has_an_accurate_pinterest_message(settings):
     adapter = PinterestAdapter()
     logger = extractors._CaptureLogger()

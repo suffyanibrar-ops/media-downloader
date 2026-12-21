@@ -16,18 +16,34 @@ from .formats import build_formats
 from .platforms import PLATFORM_LABELS, Platform, ValidatedUrl, detect_platform
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _TAG_RE = re.compile(r"<[^>]{0,300}>")
 _WS_RE = re.compile(r"\s+")
+
+
+def _utf16_prefix(value: str, limit: int) -> str:
+    """Match JavaScript's UTF-16 length limits without splitting a code point."""
+    encoded = value.encode("utf-16-le")
+    if len(encoded) <= limit * 2:
+        return value
+    prefix = encoded[: limit * 2]
+    # Do not leave a high surrogate when the limit falls inside a non-BMP char.
+    if len(prefix) >= 2 and 0xD800 <= int.from_bytes(prefix[-2:], "little") <= 0xDBFF:
+        prefix = prefix[:-2]
+    return prefix.decode("utf-16-le")
 
 
 def safe_text(value: Any, limit: int = 300) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = _TAG_RE.sub("", _CONTROL_RE.sub(" ", value))
+    # Python/JSON can hold lone surrogates that JavaScript cannot faithfully
+    # transport. Remove those before applying the cross-runtime length limit.
+    cleaned = _SURROGATE_RE.sub("", cleaned)
     cleaned = _WS_RE.sub(" ", cleaned).strip()
     if not cleaned:
         return None
-    return cleaned[:limit]
+    return _utf16_prefix(cleaned, limit)
 
 
 def safe_https_url(value: Any) -> str | None:

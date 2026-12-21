@@ -89,7 +89,7 @@ export function Hero({
 
             <p className="type-lead measure mt-5">
               {lead ??
-                "Paste a public YouTube, Instagram, Pinterest, Facebook or LinkedIn link. MediaLift reads the formats the source actually publishes, merges streams with FFmpeg when needed, and hands you a temporary file that cleans itself up."}
+                "Paste a public YouTube, Instagram, Pinterest, Facebook, LinkedIn or TikTok link. MediaLift reads the formats the source actually publishes, merges streams with FFmpeg when needed, and hands you a temporary file that cleans itself up."}
             </p>
 
             {/* Desktop: trust points sit beside the downloader. */}

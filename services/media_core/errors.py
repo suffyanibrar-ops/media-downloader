@@ -86,7 +86,7 @@ HTTP_STATUS = {
 MESSAGES = {
     ErrorCode.INVALID_URL: "That does not look like a valid link. Paste a full https:// link to a supported post or video.",
     ErrorCode.BLOCKED_HOST: "This address points to a private or internal destination and cannot be fetched.",
-    ErrorCode.UNSUPPORTED_PLATFORM: "This platform is not supported. We currently support YouTube, Instagram, Pinterest, Facebook and LinkedIn links.",
+    ErrorCode.UNSUPPORTED_PLATFORM: "This platform is not supported. We currently support YouTube, Instagram, Pinterest, Facebook, LinkedIn and TikTok links.",
     ErrorCode.UNSUPPORTED_CONTENT: "This link does not contain downloadable media we can access.",
     ErrorCode.PRIVATE_CONTENT: "This content is private. Only public or owner-authorized media can be processed.",
     ErrorCode.LOGIN_REQUIRED: "This content requires a signed-in session, which we never collect or reuse.",

@@ -60,7 +60,12 @@ from media_core.platforms import Platform, normalize_url
         # --- LinkedIn ---
         (
             "https://www.linkedin.com/posts/jane-doe_product-launch-activity-7215634000000000000-AbCd?utm_source=share",
-            "https://www.linkedin.com/posts/jane-doe_product-launch-activity-7215634000000000000-AbCd",
+            "https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/",
+            "post",
+        ),
+        (
+            "https://www.linkedin.com/posts/nasa_the-universe-is-calling-apply-to-be-a-nasa-activity-7170837163293532160-KxO-",
+            "https://www.linkedin.com/feed/update/urn:li:activity:7170837163293532160/",
             "post",
         ),
         (
@@ -84,6 +89,20 @@ def test_supported_urls_are_normalized(settings, raw, expected, kind):
     result = normalize_url(raw, settings)
     assert result.url == expected
     assert result.kind == kind
+
+
+def test_original_linkedin_activity_url_uses_native_extractor_canonical_form(settings):
+    from yt_dlp.extractor.linkedin import LinkedInIE
+
+    original = (
+        "https://www.linkedin.com/posts/nasa_the-universe-is-calling-apply-to-be-a-nasa-"
+        "activity-7170837163293532160-KxO-"
+    )
+    result = normalize_url(original, settings)
+    assert result.original == original
+    assert result.url == "https://www.linkedin.com/feed/update/urn:li:activity:7170837163293532160/"
+    assert LinkedInIE.suitable(result.url)
+    assert not LinkedInIE.suitable(original)
 
 
 @pytest.mark.parametrize(

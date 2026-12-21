@@ -19,8 +19,9 @@ _FB_ID = re.compile(r"^\d{5,25}$")
 _FB_CODE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _FB_TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,120}$")
 _LI_URN = re.compile(r"^urn:li:(activity|ugcPost):\d{10,25}$")
-_LI_ACTIVITY = re.compile(r"activity-\d{10,25}")
-_LI_ACTIVITY_ANY = re.compile(r"-activity-\d{10,25}")
+_LI_ACTIVITY = re.compile(r"activity-(?P<id>\d{10,25})")
+_TIKTOK_ID = re.compile(r"^\d{5,25}$")
+_TIKTOK_USER = re.compile(r"^@[A-Za-z0-9._-]{1,64}$")
 
 # Official Pinterest URL hosts recognized by the maintained yt-dlp extractor.
 # Keep this explicit: a suffix lookalike such as pinterest.com.evil.example is
@@ -79,6 +80,7 @@ class Platform(str, Enum):
     PINTEREST = "pinterest"
     FACEBOOK = "facebook"
     LINKEDIN = "linkedin"
+    TIKTOK = "tiktok"
     GENERIC = "generic"
 
 
@@ -88,6 +90,7 @@ PLATFORM_LABELS = {
     Platform.PINTEREST: "Pinterest",
     Platform.FACEBOOK: "Facebook",
     Platform.LINKEDIN: "LinkedIn",
+    Platform.TIKTOK: "TikTok",
     Platform.GENERIC: "Supported site",
 }
 
@@ -126,6 +129,8 @@ def detect_platform(host: str, settings: Settings | None = None) -> Platform | N
         return Platform.FACEBOOK
     if _host_matches(host, "linkedin.com") or _host_matches(host, "lnkd.in"):
         return Platform.LINKEDIN
+    if _host_matches(host, "tiktok.com"):
+        return Platform.TIKTOK
     for extra in settings.extra_hosts:
         if _host_matches(host, extra):
             return Platform.GENERIC
@@ -391,8 +396,20 @@ def _normalize_linkedin(url: str, original: str) -> ValidatedUrl:
 
     if segments[:1] == ["posts"] and len(segments) >= 2:
         slug = segments[1]
-        if _LI_ACTIVITY.search(slug):
-            return ValidatedUrl(Platform.LINKEDIN, f"https://www.linkedin.com/posts/{slug}", "post", original)
+        activity = _LI_ACTIVITY.search(slug)
+        if activity:
+            # Canonicalize to the activity URN supported by yt-dlp's native
+            # LinkedIn extractor. Some public /posts/ slugs have a short or
+            # trailing suffix that its /posts/ matcher does not accept; leaving
+            # those URLs unchanged silently falls through to Generic extraction
+            # and can fail again when the download phase refreshes media URLs.
+            urn = f"urn:li:activity:{activity.group('id')}"
+            return ValidatedUrl(
+                Platform.LINKEDIN,
+                f"https://www.linkedin.com/feed/update/{urn}/",
+                "post",
+                original,
+            )
         raise MediaError(
             ErrorCode.UNSUPPORTED_CONTENT,
             message=_LI_UNSUPPORTED,
@@ -406,6 +423,28 @@ def _normalize_linkedin(url: str, original: str) -> ValidatedUrl:
         return ValidatedUrl(Platform.LINKEDIN, f"https://www.linkedin.com/pulse/{segments[1]}/", "post", original)
 
     raise MediaError(ErrorCode.UNSUPPORTED_CONTENT, message=_LI_UNSUPPORTED, detail=f"unsupported linkedin path: {parts.path}")
+
+
+def _normalize_tiktok(url: str, original: str) -> ValidatedUrl:
+    """Canonicalize one public TikTok video; do not resolve short links."""
+    parts = urlsplit(url)
+    segments = [segment for segment in (parts.path or "/").split("/") if segment]
+    if (
+        len(segments) >= 3
+        and _TIKTOK_USER.fullmatch(segments[0])
+        and segments[1] == "video"
+        and _TIKTOK_ID.fullmatch(segments[2])
+    ):
+        canonical = f"https://www.tiktok.com/{segments[0]}/video/{segments[2]}/"
+        return ValidatedUrl(Platform.TIKTOK, canonical, "video", original)
+    raise MediaError(
+        ErrorCode.UNSUPPORTED_CONTENT,
+        message=(
+            "Paste a link to a single TikTok video — profiles, photos, LIVE and short links "
+            "are not supported."
+        ),
+        detail=f"unsupported tiktok path: {parts.path}",
+    )
 
 
 def normalize_url(raw: str, settings: Settings | None = None) -> ValidatedUrl:
@@ -435,5 +474,7 @@ def normalize_url(raw: str, settings: Settings | None = None) -> ValidatedUrl:
         return _normalize_facebook(checked.url, original)
     if platform is Platform.LINKEDIN:
         return _normalize_linkedin(checked.url, original)
+    if platform is Platform.TIKTOK:
+        return _normalize_tiktok(checked.url, original)
     # Generic allowlisted host (opt-in via MEDIA_EXTRA_HOSTS).
     return ValidatedUrl(Platform.GENERIC, _clean(checked.url), "media", original)

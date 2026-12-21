@@ -63,6 +63,7 @@ PLATFORM_EXTRACTORS: dict[str, tuple[str, ...]] = {
     "pinterest": ("Pinterest",),
     "facebook": ("Facebook", "FacebookReel", "FacebookPluginsVideo"),
     "linkedin": ("LinkedIn",),
+    "tiktok": ("TikTok",),
     "generic": (),
 }
 

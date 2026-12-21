@@ -84,6 +84,22 @@ describe("engine result validation", () => {
     expect(() => parseMediaPayload({ ...media(), unavailableItemCount: 1 })).toThrow("invalid result");
   });
 
+  it("enforces UTF-16 metadata limits at the JavaScript trust boundary", () => {
+    const atLimit = "🤹".repeat(300);
+    expect(atLimit).toHaveLength(600);
+    expect(parseMediaPayload({ ...media(), description: atLimit }).description).toBe(atLimit);
+    let failure: unknown;
+    try {
+      parseMediaPayload({ ...media(), description: `${atLimit}a` });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({
+      name: "AppError",
+      detail: "media.description is too long or contains control characters",
+    });
+  });
+
   it("rejects duplicate format ids and gallery item mismatches", () => {
     expect(() => parseMediaPayload({ ...media(), formats: [FORMAT, FORMAT] })).toThrow("invalid result");
     const gallery = {

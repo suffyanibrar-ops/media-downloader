@@ -18,6 +18,7 @@ from media_core.extractors import (
     InstagramAdapter,
     LinkedInAdapter,
     PinterestAdapter,
+    TikTokAdapter,
     YouTubeAdapter,
     _expected_streams,
     _impersonate_target,
@@ -333,6 +334,7 @@ def test_adapter_registry_is_isolated_per_platform():
         "pinterest",
         "facebook",
         "linkedin",
+        "tiktok",
         "generic",
     ]
     adapters = {platform: get_adapter(platform) for platform in Platform}
@@ -341,8 +343,9 @@ def test_adapter_registry_is_isolated_per_platform():
     assert isinstance(adapters[Platform.PINTEREST], PinterestAdapter)
     assert isinstance(adapters[Platform.FACEBOOK], FacebookAdapter)
     assert isinstance(adapters[Platform.LINKEDIN], LinkedInAdapter)
+    assert isinstance(adapters[Platform.TIKTOK], TikTokAdapter)
     assert isinstance(adapters[Platform.GENERIC], GenericAdapter)
-    assert len({id(adapter) for adapter in adapters.values()}) == 6
+    assert len({id(adapter) for adapter in adapters.values()}) == 7
     for platform, adapter in adapters.items():
         assert adapter.platform is platform
 
@@ -424,8 +427,8 @@ def test_no_cookie_or_credential_options_are_ever_set(settings):
 
 def test_platform_extractor_health_reports_maintained_extractors():
     health = platform_extractor_health()
-    assert set(health) == {"youtube", "instagram", "pinterest", "facebook", "linkedin", "generic"}
-    for platform in ("youtube", "instagram", "pinterest", "facebook", "linkedin"):
+    assert set(health) == {"youtube", "instagram", "pinterest", "facebook", "linkedin", "tiktok", "generic"}
+    for platform in ("youtube", "instagram", "pinterest", "facebook", "linkedin", "tiktok"):
         assert health[platform]["available"] is True, health
         assert health[platform]["resolvedKeys"], health
     assert "FacebookReel" in health["facebook"]["resolvedKeys"]

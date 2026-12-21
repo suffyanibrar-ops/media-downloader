@@ -139,7 +139,12 @@ describe("URL normalization", () => {
       normalized(
         "https://www.linkedin.com/posts/jane-doe_product-launch-activity-7215634000000000000-AbCd?utm_source=share",
       ),
-    ).toBe("https://www.linkedin.com/posts/jane-doe_product-launch-activity-7215634000000000000-AbCd");
+    ).toBe("https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/");
+    expect(
+      normalized(
+        "https://www.linkedin.com/posts/nasa_the-universe-is-calling-apply-to-be-a-nasa-activity-7170837163293532160-KxO-",
+      ),
+    ).toBe("https://www.linkedin.com/feed/update/urn:li:activity:7170837163293532160/");
     expect(validateMediaUrl("https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/")).toMatchObject({
       ok: true,
       value: { platform: "linkedin", kind: "post" },

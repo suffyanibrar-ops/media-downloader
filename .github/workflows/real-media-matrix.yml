@@ -49,7 +49,7 @@ permissions:
 
 jobs:
   real-media-matrix:
-    name: Production API extraction, download and byte verification
+    name: Production API and real-browser download verification
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -147,6 +147,15 @@ jobs:
             cat .runtime/live-matrix/live-matrix-summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
+      - name: Install Chromium for real UI delivery verification
+        run: npx playwright install --with-deps chromium
+      - name: Download verified media through the production UI
+        env:
+          REAL_MEDIA_MATRIX_REPORT: .runtime/live-matrix/live-matrix.json
+          BROWSER_MATRIX_OUTPUT_DIR: .runtime/live-matrix/browser
+          E2E_BASE_URL: http://127.0.0.1:3100
+          REQUIRE_SUCCESS: ${{ inputs.require_success }}
+        run: node scripts/verify-browser-matrix.mjs
       - name: Upload sanitized matrix report
         if: always()
         uses: actions/upload-artifact@v7
@@ -155,6 +164,8 @@ jobs:
           path: |
             .runtime/live-matrix/live-matrix.json
             .runtime/live-matrix/live-matrix-summary.md
+            .runtime/live-matrix/browser/browser-matrix.json
+            .runtime/live-matrix/browser/browser-matrix-summary.md
           retention-days: 30
           if-no-files-found: ignore
       - name: Stop isolated API

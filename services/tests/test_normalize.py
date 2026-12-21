@@ -33,6 +33,17 @@ def test_safe_text_and_url_helpers():
     assert safe_https_url(None) is None
 
 
+def test_safe_text_enforces_javascript_utf16_limits_without_splitting_emoji():
+    result = safe_text("🤹" * 301, limit=600)
+    assert result == "🤹" * 300
+    assert len(result.encode("utf-16-le")) // 2 == 600
+    assert safe_text("aaa🤹x", limit=4) == "aaa"
+
+
+def test_safe_text_removes_lone_surrogates_before_cross_runtime_transport():
+    assert safe_text("ok\ud800x") == "okx"
+
+
 def test_live_streams_are_rejected(sample_info, settings, validated):
     info = copy.deepcopy(sample_info)
     info["live_status"] = "is_live"
