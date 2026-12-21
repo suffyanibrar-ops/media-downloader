@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
- * Verify real browser delivery against an existing real API matrix report.
+ * Verify every real API matrix case in the production UI with real Chromium.
  *
- * This deliberately uses the production UI and Chromium's native download
- * event. It does not mock API responses or substitute direct HTTP downloads.
- * Temporary media is inspected, hashed, probed, and then deleted.
+ * Failed extractions are submitted in the browser too; they are never copied
+ * into the report without a UI observation. Successful cases must explicitly
+ * select the API-tested format, complete a native Chromium download, match the
+ * verified API bytes/SHA-256, independently verify file-endpoint headers/bytes,
+ * and pass an appropriate file inspector.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,81 +16,334 @@ import { chromium } from "@playwright/test";
 
 const reportPath = process.env.REAL_MEDIA_MATRIX_REPORT;
 const baseUrl = process.env.E2E_BASE_URL ?? "http://127.0.0.1:3100";
-const outputDir = process.env.BROWSER_MATRIX_OUTPUT_DIR ?? ".runtime/live-matrix/browser";
+const outputDir = path.resolve(process.env.BROWSER_MATRIX_OUTPUT_DIR ?? ".runtime/live-matrix/browser");
 const ffprobe = process.env.MEDIA_FFPROBE_PATH ?? "ffprobe";
+const pdfinfo = process.env.PDFINFO_PATH ?? "pdfinfo";
 const requireSuccess = process.env.REQUIRE_SUCCESS === "true";
 
-if (!reportPath) {
-  throw new Error("REAL_MEDIA_MATRIX_REPORT must point to a real API matrix report");
-}
-
+if (!reportPath) throw new Error("REAL_MEDIA_MATRIX_REPORT must point to a real API matrix report");
 const matrix = JSON.parse(fs.readFileSync(reportPath, "utf8"));
-if (!Array.isArray(matrix.cases)) {
-  throw new Error("The real API matrix report has no cases array");
-}
-
+if (!Array.isArray(matrix.cases)) throw new Error("The real API matrix report has no cases array");
 fs.mkdirSync(outputDir, { recursive: true });
+fs.mkdirSync(path.join(outputDir, ".tmp"), { recursive: true });
 const outputPath = path.join(outputDir, "browser-matrix.json");
 const summaryPath = path.join(outputDir, "browser-matrix-summary.md");
 const results = [];
+let browserVersion = "not launched";
+const sensitiveField = /token|secret|cookie|authorization|signature|^sig$|expires|key-pair-id/i;
 
-function workflowCommand(level, title, encoded) {
-  const escapeData = (value) => value.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
-  const escapeProperty = (value) => escapeData(value).replaceAll(":", "%3A").replaceAll(",", "%2C");
-  return `::${level} title=${escapeProperty(title)}::${escapeData(encoded)}`;
+function collectTraceSecrets(value, secrets, field = "") {
+  if (Array.isArray(value)) {
+    for (const item of value) collectTraceSecrets(item, secrets, field);
+    return;
+  }
+  if (value && typeof value === "object") {
+    if (typeof value.name === "string" && sensitiveField.test(value.name)) {
+      collectTraceSecrets(value.value, secrets, value.name);
+    }
+    for (const [key, item] of Object.entries(value)) collectTraceSecrets(item, secrets, key);
+    return;
+  }
+  if (typeof value !== "string") return;
+  if (sensitiveField.test(field) && value.length >= 8) secrets.add(value);
+  const candidate = value.trim();
+  if (/^(https?:\/\/|\/)/.test(candidate)) {
+    try {
+      const url = new URL(candidate, baseUrl);
+      for (const [key, item] of url.searchParams) {
+        if (sensitiveField.test(key) && item.length >= 8) secrets.add(item);
+      }
+    } catch { /* not a URL */ }
+  }
+  if (/^[[{]/.test(candidate)) {
+    try { collectTraceSecrets(JSON.parse(candidate), secrets); } catch { /* plain text */ }
+  }
+}
+
+function redact(value, field = "") {
+  if (Array.isArray(value)) return value.map((item) => redact(item, field));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      key,
+      /token|secret|cookie|authorization/i.test(key) ? "<redacted>" : redact(item, key),
+    ]));
+  }
+  if (typeof value === "string") {
+    const sanitized = value
+      .replace(/https?:\/\/[^\s"'<>]+/gi, (url) => safeUrl(url))
+      .replace(/(token|jobToken|accessToken|authorization)(["']?\s*[:=]\s*["']?)[^\s,&"'}]+/gi, "$1$2<redacted>");
+    return /sha256|filename/i.test(field) ? sanitized : sanitized.replace(/[A-Za-z0-9_=-]{40,}/g, "<redacted-token>");
+  }
+  return value;
+}
+
+function safeUrl(value) {
+  try {
+    const original = new URL(value, baseUrl);
+    const url = new URL(original.origin + original.pathname);
+    for (const key of ["v", "fbid", "id", "set", "type", "story_fbid", "substory_index", "list"]) {
+      for (const item of original.searchParams.getAll(key)) url.searchParams.append(key, item);
+    }
+    return url.toString();
+  } catch {
+    return "<invalid-url>";
+  }
+}
+
+function caseSlug(value) {
+  return value.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
 function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function readDatabaseDiagnostics(jobIds) {
+  const database = process.env.MEDIA_MATRIX_DATABASE;
+  const ids = [...new Set(jobIds.filter(Boolean))];
+  if (!database || !fs.existsSync(database) || ids.length === 0) return [];
+  const script = `
+import json, sqlite3, sys
+from pathlib import Path
+ids = json.loads(sys.argv[2])
+uri = Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+with sqlite3.connect(uri, uri=True, timeout=10) as connection:
+    connection.row_factory = sqlite3.Row
+    placeholders = ",".join("?" for _ in ids)
+    rows = connection.execute(
+        "SELECT id, status, error_code, error_message, error_detail, attempts, download_attempts "
+        f"FROM media_jobs WHERE id IN ({placeholders})", ids,
+    ).fetchall()
+print(json.dumps([dict(row) for row in rows]))
+`;
+  const output = execFileSync("python3", ["-c", script, database, JSON.stringify(ids)], {
+    encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+  });
+  return JSON.parse(output);
+}
+
+function sanitizeTrace(tracePath, secrets) {
+  const script = `
+import json, os, re, sys, zipfile
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+path = Path(sys.argv[1])
+config = json.loads(sys.stdin.read())
+secrets = [value for value in config["secrets"] if len(value) >= 8]
+safe_keys = {"v", "fbid", "id", "set", "type", "story_fbid", "substory_index", "list"}
+sensitive = re.compile(r"token|secret|cookie|authorization|signature|^sig$|expires|key-pair-id", re.I)
+query_sensitive = re.compile(r"([?&](?:token|jobtoken|accesstoken|authorization|sig|signature|expires|key-pair-id|e|t)=)[^&\\s\\\"'<>\\\\}]+", re.I)
+absolute_url = re.compile(r"https?://[^\\s\\\"'<>\\\\)\\]]+", re.I)
+relative_url = re.compile(r"(?<![A-Za-z0-9])/[^\\s\\\"'<>\\\\?]+\\?[^\\s\\\"'<>\\\\]+")
+text_extensions = (".trace", ".network", ".stacks", ".json", ".html", ".htm", ".js", ".css", ".txt", ".xml", ".svg")
+
+def safe_url(value):
+    try:
+        parts = urlsplit(value)
+        query = urlencode([(key, item) for key, item in parse_qsl(parts.query, keep_blank_values=True) if key in safe_keys])
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+    except ValueError:
+        return "<invalid-url>"
+
+def clean_string(value):
+    value = absolute_url.sub(lambda match: safe_url(match.group(0)), value)
+    value = relative_url.sub(lambda match: safe_url(match.group(0)), value)
+    return query_sensitive.sub(r"\\1<redacted>", value)
+
+def clean(value):
+    if isinstance(value, list):
+        return [clean(item) for item in value]
+    if isinstance(value, dict):
+        if isinstance(value.get("name"), str) and sensitive.search(value["name"]) and "value" in value:
+            value["value"] = "<redacted>"
+        return {key: "<redacted>" if sensitive.search(key) else clean(item) for key, item in value.items()}
+    return clean_string(value) if isinstance(value, str) else value
+
+def clean_text(name, text):
+    if name.endswith((".trace", ".network")):
+        lines = []
+        for line in text.splitlines():
+            try:
+                lines.append(json.dumps(clean(json.loads(line)), separators=(",", ":"), ensure_ascii=False))
+            except (ValueError, TypeError):
+                lines.append(clean_string(line))
+        return "\\n".join(lines) + ("\\n" if text.endswith("\\n") else "")
+    if name.endswith(".json"):
+        try:
+            return json.dumps(clean(json.loads(text)), separators=(",", ":"), ensure_ascii=False)
+        except (ValueError, TypeError):
+            pass
+    return clean_string(text)
+
+temporary = path.with_suffix(path.suffix + ".sanitizing")
+text_entries = 0
+with zipfile.ZipFile(path, "r") as source, zipfile.ZipFile(temporary, "w") as target:
+    for info in source.infolist():
+        data = source.read(info.filename)
+        if info.filename.endswith(text_extensions):
+            text = data.decode("utf-8")
+            data = clean_text(info.filename, text).encode("utf-8")
+            text_entries += 1
+        target.writestr(info, data)
+os.replace(temporary, path)
+with zipfile.ZipFile(path, "r") as archive:
+    assert archive.testzip() is None
+    entries = len(archive.infolist())
+    for info in archive.infolist():
+        data = archive.read(info.filename)
+        if any(secret.encode("utf-8") in data for secret in secrets):
+            raise RuntimeError(f"sensitive marker remains in trace entry {info.filename}")
+print(json.dumps({"ok": True, "entries": entries, "textEntries": text_entries, "sensitiveMarkersChecked": len(secrets)}))
+`;
+  const output = execFileSync("python3", ["-c", script, tracePath], {
+    input: JSON.stringify({ secrets }),
+    encoding: "utf8", timeout: 60_000, stdio: ["pipe", "pipe", "pipe"],
+  });
+  return JSON.parse(output);
+}
+
+function textPrefix(bytes) {
+  return bytes.subarray(0, 2048).toString("utf8").trimStart().toLowerCase();
+}
+
 function looksLikeHtml(bytes) {
-  const prefix = bytes.subarray(0, 512).toString("utf8").trimStart().toLowerCase();
+  const prefix = textPrefix(bytes);
   return prefix.startsWith("<!doctype html") || prefix.startsWith("<html") || prefix.includes("<body");
 }
 
-function probe(filePath) {
-  const output = execFileSync(
-    ffprobe,
-    [
-      "-v", "error",
-      "-show_entries", "format=format_name,size:stream=codec_type,codec_name,width,height",
-      "-of", "json",
-      filePath,
-    ],
-    { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  return JSON.parse(output);
+function looksLikeAuthDocument(bytes) {
+  const prefix = textPrefix(bytes);
+  return /sign in to confirm|log in to continue|sign in \| linkedin|authwall|checkpoint\/challenge/.test(prefix);
+}
+
+function inspectDownload(filePath, bytes) {
+  if (bytes.subarray(0, 4).toString("binary") === "PK\x03\x04" || path.extname(filePath).toLowerCase() === ".zip") {
+    const script = `
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    rows = archive.infolist()
+    names = [row.filename for row in rows]
+    uncompressed = sum(row.file_size for row in rows)
+    within_limits = bool(rows) and len(rows) <= 10000 and 0 < uncompressed <= 268435456
+    bad = archive.testzip() if within_limits else "inspection limit exceeded"
+    print(json.dumps({
+        "ok": within_limits and bad is None,
+        "badMember": bad,
+        "memberCount": len(rows),
+        "uncompressedBytes": uncompressed,
+        "hasUnsafePaths": any(name.startswith(("/", chr(92))) or (len(name) >= 2 and name[1] == ":") or ".." in name.replace(chr(92), "/").split("/") for name in names),
+        "members": [{"name": row.filename, "size": row.file_size, "compressedSize": row.compress_size} for row in rows[:200]],
+    }))
+`;
+    const output = execFileSync("python3", ["-c", script, filePath], {
+      encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { kind: "zip", zip: JSON.parse(output) };
+  }
+  if (bytes.subarray(0, 5).toString("binary") === "%PDF-") {
+    const output = execFileSync(pdfinfo, [filePath], {
+      encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"],
+    });
+    const fields = Object.fromEntries(output.split(/\r?\n/).map((line) => {
+      const index = line.indexOf(":");
+      return index < 0 ? [line, ""] : [line.slice(0, index), line.slice(index + 1).trim()];
+    }));
+    return {
+      kind: "pdf",
+      pdf: {
+        ok: Number(fields.Pages) > 0 && fields.Encrypted?.toLowerCase() !== "yes",
+        pages: Number(fields.Pages) || null,
+        encrypted: fields.Encrypted ?? null,
+        pageSize: fields["Page size"] ?? null,
+        pdfVersion: fields["PDF version"] ?? null,
+      },
+    };
+  }
+  const output = execFileSync(ffprobe, [
+    "-v", "error",
+    "-show_entries", "format=format_name,size,duration:stream=codec_type,codec_name,width,height",
+    "-of", "json", filePath,
+  ], { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
+  return { kind: "media", ...JSON.parse(output) };
+}
+
+function mimeMatchesInspected(mimeType, inspected, mediaType) {
+  const mime = String(mimeType ?? "").split(";", 1)[0].toLowerCase();
+  if (inspected.kind === "zip") return mime === "application/zip" || mime === "application/octet-stream";
+  if (inspected.kind === "pdf") return mime === "application/pdf";
+  const types = new Set((inspected.streams ?? []).map((stream) => stream.codec_type));
+  if (mediaType === "image") return mime.startsWith("image/") && types.has("video") && !types.has("audio");
+  if (mediaType === "video") return mime.startsWith("video/") && types.has("video");
+  if (mediaType === "audio") return mime.startsWith("audio/") && types.has("audio") && !types.has("video");
+  return false;
+}
+
+function downloadLengthsConsistent(responses, byteSize) {
+  return responses.every((response) => {
+    const headers = response.headers;
+    if (response.status === 200 && headers["content-length"]) {
+      return Number(headers["content-length"]) === byteSize;
+    }
+    if (response.status === 206) {
+      const total = String(headers["content-range"] ?? "").match(/\/(\d+)$/)?.[1];
+      if (total) return Number(total) === byteSize;
+      if (headers["content-length"]) return Number(headers["content-length"]) <= byteSize;
+    }
+    return true;
+  });
+}
+
+async function waitForOutcome(page, stage) {
+  const readyText = stage === "extraction" ? "Available formats" : "Your file is ready";
+  const timeout = stage === "extraction" ? 360_000 : 660_000;
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    const alert = page.locator("#downloader [role=alert]").first();
+    if (await alert.isVisible().catch(() => false)) {
+      const text = (await alert.innerText().catch(() => "")).trim();
+      if (text) return { outcome: "error", text: text.slice(0, 1200) };
+    }
+    if (await page.getByText(readyText, { exact: true }).isVisible().catch(() => false)) {
+      return { outcome: "ready", text: readyText };
+    }
+    if (stage === "extraction" && await page.getByText("The extractor did not return downloadable formats for this link.", { exact: true }).isVisible().catch(() => false)) {
+      return { outcome: "no_formats", text: "The extractor did not return downloadable formats" };
+    }
+    await page.waitForTimeout(250);
+  }
+  return { outcome: "timeout", text: `${stage} timed out after ${timeout}ms` };
 }
 
 function writeEvidence(appendSummary = false) {
   const verified = results.filter((result) => result.result === "success").length;
   const failed = results.filter((result) => result.result === "failed").length;
   const notDeliverable = results.filter((result) => result.result === "not_deliverable").length;
+  const safeResults = redact(results);
   const evidence = {
-    schemaVersion: 1,
-    mode: "real production UI in Chromium with native browser download events",
+    schemaVersion: 2,
+    mode: "every case submitted in production UI; native Chromium downloads + independent endpoint/header and file inspection",
     baseUrl,
+    browserVersion,
     sourceMatrix: reportPath,
-    successDefinition: "UI selected the API-tested format + native download + byte/SHA-256 match + ffprobe",
+    successDefinition: "explicit UI format selection + native download + independent endpoint GET with matching bytes/headers + API byte/SHA-256 match + ffprobe/PDF/ZIP inspection",
     totals: { cases: results.length, verified, failed, notDeliverable },
-    results,
+    results: safeResults,
   };
   fs.writeFileSync(outputPath, `${JSON.stringify(evidence, null, 2)}\n`);
   const lines = [
     "### Real Chromium UI delivery",
     "",
-    "These results come from the production UI and native browser download events, not mocked API responses.",
+    "Every case was opened, filled and submitted in Chromium. Failed extractions include UI evidence; no API result is copied as a browser observation.",
     "",
-    `Verified browser downloads: **${verified}** · failed: **${failed}** · not deliverable because extraction/download failed: **${notDeliverable}**`,
+    `Verified browser downloads: **${verified}** · failed: **${failed}** · not deliverable: **${notDeliverable}**`,
     "",
-    "| Case | Browser result | Bytes | SHA-256 matches API | Checks |",
+    "| Case | Browser result | Bytes | SHA-256 matches API | Evidence |",
     "| --- | --- | ---: | --- | --- |",
   ];
-  for (const result of results) {
-    lines.push(
-      `| ${result.caseId} | ${result.result} | ${result.byteSize ?? "—"} | ${result.sha256MatchesApi ?? "—"} | ${result.failureReason ?? "all passed"} |`,
-    );
+  for (const result of safeResults) {
+    const detail = String(result.failureReason ?? result.artifacts?.evidence ?? "all passed").replaceAll("|", "\\|").replaceAll("\n", " ");
+    lines.push(`| ${result.caseId} | ${result.result} | ${result.byteSize ?? "—"} | ${result.sha256MatchesApi ?? "—"} | ${detail} |`);
   }
   fs.writeFileSync(summaryPath, `${lines.join("\n")}\n`);
   if (appendSummary && process.env.GITHUB_STEP_SUMMARY) {
@@ -100,74 +355,101 @@ function writeEvidence(appendSummary = false) {
 function compactBrowserResult(result) {
   const keys = [
     "caseId", "result", "apiJobId", "browserJobId", "expectedFormatId", "requestedFormatId",
-    "suggestedFilename", "byteSize", "sha256", "sha256MatchesApi", "checks", "stage",
-    "failureStage", "failureReason", "uiError", "apiExtractionResult", "apiDownloadResult",
-    "temporaryFileDeleted",
+    "expectedItemIndex", "requestedItemIndex", "suggestedFilename", "byteSize", "sha256", "sha256MatchesApi", "stage", "failureStage",
+    "uiExtractionOutcome", "uiJobStatus", "uiErrorCode", "uiExtractionProvider", "uiMediaType",
+    "uiCanonicalUrl", "apiExtractionResult", "apiDownloadResult", "temporaryFileDeleted",
+    "databaseDiagnostic",
   ];
   const compact = Object.fromEntries(keys.filter((key) => result[key] !== undefined).map((key) => [key, result[key]]));
-  if (result.actualFileType) {
-    compact.actualFileType = {
-      format: result.actualFileType.format?.format_name,
-      streams: result.actualFileType.streams?.map((stream) => ({
-        codec: stream.codec_name,
-        type: stream.codec_type,
-        width: stream.width,
-        height: stream.height,
-      })),
-    };
+  compact.checks = {
+    allPassed: result.checks.allPassed ?? null,
+    failed: Object.entries(result.checks).filter(([, passed]) => !passed).map(([name]) => name),
+  };
+  compact.evidence = result.artifacts?.evidence;
+  if (compact.databaseDiagnostic?.error_detail) {
+    compact.databaseDiagnostic.error_detail = compact.databaseDiagnostic.error_detail.slice(0, 800);
   }
-  if (result.jobSnapshots) compact.jobSnapshots = result.jobSnapshots.slice(-3);
+  if (compact.databaseDiagnostic?.error_message) {
+    compact.databaseDiagnostic.error_message = compact.databaseDiagnostic.error_message.slice(0, 300);
+  }
+  if (result.failureReason) compact.failureReason = result.failureReason.slice(0, 600);
+  if (result.uiError) compact.uiError = result.uiError.slice(0, 300);
+  if (result.selectedOptionText) compact.selectedOptionText = result.selectedOptionText.slice(0, 200);
+  if (result.downloadResponse) {
+    compact.downloadHttp = result.downloadResponse.slice(-3).map((response) => ({
+      status: response.status,
+      contentType: response.headers["content-type"],
+      contentLength: response.headers["content-length"],
+      contentRange: response.headers["content-range"],
+    }));
+  }
+  if (result.actualFileType) {
+    if (result.actualFileType.kind === "media") {
+      compact.actualFileType = {
+        kind: "media",
+        format: result.actualFileType.format?.format_name,
+        streams: result.actualFileType.streams?.map((stream) => ({
+          codec: stream.codec_name, type: stream.codec_type, width: stream.width, height: stream.height,
+        })),
+      };
+    } else if (result.actualFileType.kind === "zip") {
+      const zip = result.actualFileType.zip;
+      compact.actualFileType = { kind: "zip", zip: {
+        ok: zip.ok, badMember: zip.badMember, memberCount: zip.memberCount,
+        uncompressedBytes: zip.uncompressedBytes, hasUnsafePaths: zip.hasUnsafePaths,
+      } };
+    } else compact.actualFileType = result.actualFileType;
+  }
+  if (result.jobSnapshots) {
+    compact.jobSnapshots = result.jobSnapshots.slice(-3).map((snapshot) => ({
+      httpStatus: snapshot.httpStatus, status: snapshot.status, stage: snapshot.stage,
+      error: snapshot.error ? { code: snapshot.error.code, message: String(snapshot.error.message ?? "").slice(0, 300) } : undefined,
+    }));
+  }
   return compact;
 }
 
+function workflowCommand(level, title, encoded) {
+  const escapeData = (value) => value.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+  const escapeProperty = (value) => escapeData(value).replaceAll(":", "%3A").replaceAll(",", "%2C");
+  return `::${level} title=${escapeProperty(title)}::${escapeData(encoded)}`;
+}
+
 function browserAnnotationLines(evidence) {
-  const level = evidence.totals.failed > 0 ? "error" : "notice";
+  const level = evidence.totals.failed > 0 || (requireSuccess && evidence.totals.notDeliverable > 0) ? "error" : "notice";
   const title = "Real browser acceptance report";
   const groups = [];
   let current = { totals: evidence.totals, results: [] };
-  const lineFor = (payload, index = 1, total = 1) =>
-    workflowCommand(level, `${title} [${index}/${total}]`, JSON.stringify(payload));
-
+  const lineFor = (payload, index = 1, total = 1) => workflowCommand(level, `${title} [${index}/${total}]`, JSON.stringify(payload));
   for (const result of evidence.results.map(compactBrowserResult)) {
     const candidate = { ...current, results: [...current.results, result] };
     if (current.results.length > 0 && Buffer.byteLength(lineFor(candidate)) > 3000) {
       groups.push(current);
       current = { results: [result] };
-    } else {
-      current = candidate;
-    }
+    } else current = candidate;
   }
   if (current.results.length > 0 || groups.length === 0) groups.push(current);
   const lines = groups.map((payload, index) => lineFor(payload, index + 1, groups.length));
-  // GitHub silently drops annotations beyond its per-step quota. Fail loudly
-  // rather than presenting a partial browser report as complete evidence.
   if (lines.length > 10 || lines.some((line) => Buffer.byteLength(line) > 3500)) {
     throw new Error("compact browser acceptance report exceeds GitHub's annotation budget");
   }
   return lines;
 }
 
-const deliverable = matrix.cases.filter(
-  (item) => item.downloadResult === "success" && item.download?.stored?.sha256,
-);
-for (const item of matrix.cases) {
-  if (deliverable.includes(item)) continue;
-  const result = {
-    caseId: item.caseId,
-    result: "not_deliverable",
-    apiExtractionResult: item.extractionResult,
-    apiDownloadResult: item.downloadResult,
-    failureReason: item.failureReason ?? "No verified API media file was available to deliver",
-  };
-  results.push(result);
-}
-
 let browser;
 try {
-  if (deliverable.length > 0) {
-    browser = await chromium.launch({ headless: true });
+  if (matrix.cases.length > 0) {
+    browser = await chromium.launch({
+      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || undefined,
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+    });
+    browserVersion = browser.version();
   }
-  for (const item of deliverable) {
+  for (const item of matrix.cases) {
+    const slug = caseSlug(item.caseId);
+    const caseDir = path.join(outputDir, "cases", slug);
+    fs.mkdirSync(caseDir, { recursive: true });
     const result = {
       caseId: item.caseId,
       result: "failed",
@@ -175,71 +457,202 @@ try {
       expectedFormatId: item.selectedFormat?.id,
       stage: "open",
       checks: {},
+      apiExtractionResult: item.extractionResult,
+      apiDownloadResult: item.downloadResult,
+      artifacts: {
+        evidence: `cases/${slug}/evidence.json`,
+        trace: `cases/${slug}/trace.zip`,
+        screenshots: [`cases/${slug}/01-submitted.png`, `cases/${slug}/02-extraction.png`],
+      },
     };
     results.push(result);
     let context;
     let page;
     let temporaryPath;
     const jobSnapshots = [];
+    const fileResponses = [];
+    const responsePromises = [];
+    const traceSecrets = new Set();
+    const evidence = {
+      schemaVersion: 2,
+      caseId: item.caseId,
+      submittedUrl: item.inputUrl,
+      expectedPlatform: item.expectedPlatform,
+      environment: baseUrl,
+      browser: `Chromium ${browserVersion}`,
+      apiMatrix: {
+        jobId: item.jobId,
+        canonicalUrl: item.canonicalUrl,
+        normalizedUrl: item.normalizedUrl,
+        detectedPlatform: item.detectedPlatform,
+        extractionProvider: item.extractionProvider,
+        extractionResult: item.extractionResult,
+        mediaType: item.mediaType,
+        mediaItemTypes: item.mediaItemTypes,
+        availableQualities: item.availableQualities,
+        selectedFormat: item.selectedFormat,
+        downloadResult: item.downloadResult,
+        failureReason: item.failureReason,
+        extractionError: item.extractionError,
+        downloadError: item.downloadError,
+      },
+      console: [], pageErrors: [], requestFailures: [], apiCalls: [], jobSnapshots, fileResponses,
+    };
     try {
       context = await browser.newContext({ acceptDownloads: true, baseURL: baseUrl });
+      await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
       page = await context.newPage();
       page.setDefaultTimeout(120_000);
-      page.on("response", (response) => {
-        const pathname = new URL(response.url()).pathname;
-        if (!/\/api\/v1\/jobs\/[^/]+\/progress$/.test(pathname)) return;
-        void response.json().then((body) => {
-          jobSnapshots.push({
-            jobId: pathname.split("/")[4],
-            status: body.status,
-            stage: body.stage,
-            progressStage: body.progress?.stage,
-            percent: body.progress?.percent,
-            error: body.error ? { code: body.error.code, message: body.error.message } : undefined,
-          });
-          if (jobSnapshots.length > 12) jobSnapshots.shift();
-        }).catch(() => undefined);
+      evidence.userAgent = await page.evaluate(() => navigator.userAgent);
+      page.on("console", (message) => {
+        if (["warning", "error"].includes(message.type())) {
+          evidence.console.push(redact({ type: message.type(), text: message.text().slice(0, 2000), location: message.location() }));
+        }
       });
-      result.stage = "extractingInUi";
-      await page.goto("/");
+      page.on("pageerror", (error) => evidence.pageErrors.push(redact(error.message.slice(0, 2000))));
+      page.on("requestfailed", (request) => {
+        collectTraceSecrets(request.url(), traceSecrets);
+        evidence.requestFailures.push(redact({ method: request.method(), url: safeUrl(request.url()), resourceType: request.resourceType(), failure: request.failure() }));
+      });
+      page.on("response", (response) => {
+        const url = new URL(response.url(), baseUrl);
+        const request = response.request();
+        collectTraceSecrets(request.url(), traceSecrets);
+        collectTraceSecrets(request.postData(), traceSecrets);
+        if (url.origin === new URL(baseUrl).origin && /\/api\/v1\/jobs\/[^/]+\/file$/.test(url.pathname)) return;
+        if (url.origin !== new URL(baseUrl).origin || !url.pathname.startsWith("/api/")) return;
+        const promise = (async () => {
+          const isProgress = /\/progress$/.test(url.pathname);
+          let body = null;
+          try {
+            const text = await response.text();
+            try {
+              const parsed = JSON.parse(text);
+              collectTraceSecrets(parsed, traceSecrets);
+              body = redact(parsed);
+            } catch { body = redact(text.slice(0, 12_000)); }
+          } catch (error) { body = { captureError: String(error) }; }
+          const call = redact({
+            method: request.method(), url: safeUrl(response.url()), status: response.status(),
+            headers: Object.fromEntries(Object.entries(response.headers()).filter(([key]) => /^(content-type|content-length|content-disposition|location)$/i.test(key))),
+            requestBody: redact(request.postData()), responseBody: body,
+          });
+          if (isProgress && body && typeof body === "object") {
+            jobSnapshots.push({
+              httpStatus: response.status(), url: safeUrl(response.url()), status: body.status,
+              stage: body.stage, progress: body.progress, error: body.error,
+            });
+            if (jobSnapshots.length > 20) jobSnapshots.shift();
+            if (response.status() >= 400) evidence.apiCalls.push(call);
+          } else {
+            evidence.apiCalls.push(call);
+          }
+        })();
+        responsePromises.push(promise);
+      });
+
+      result.stage = "submittingInUi";
+      await page.goto("/", { waitUntil: "domcontentloaded" });
       await page.getByLabel("Media link").fill(item.inputUrl);
+      await page.screenshot({ path: path.join(caseDir, "01-submitted.png"), fullPage: true });
       await page.getByRole("button", { name: "Get formats" }).click();
-      await page.getByText("Available formats", { exact: true }).waitFor({ timeout: 180_000 });
+      result.checks.uiSubmitted = true;
+      result.stage = "extractingInUi";
+      const extraction = await waitForOutcome(page, "extraction");
+      result.uiExtractionOutcome = extraction.outcome;
+      result.uiError = extraction.outcome === "error" ? extraction.text : undefined;
+      evidence.resultText = (await page.locator("#downloader").innerText().catch(() => "")).slice(0, 20_000);
+      await page.screenshot({ path: path.join(caseDir, "02-extraction.png"), fullPage: true });
+      result.checks.uiTerminalObserved = extraction.outcome !== "timeout";
+      await Promise.allSettled(responsePromises);
+      const jobCall = [...evidence.apiCalls].reverse().find((call) => call.responseBody?.job);
+      const uiJob = jobCall?.responseBody?.job;
+      result.uiJobStatus = uiJob?.status;
+      result.uiErrorCode = uiJob?.error?.code;
+      result.uiExtractionProvider = uiJob?.media?.extractor;
+      result.uiMediaType = uiJob?.media?.kind;
+      result.uiCanonicalUrl = uiJob?.media?.resolvedUrl || uiJob?.media?.webpageUrl;
+      const uiFormats = uiJob?.media?.formats ?? [];
+      const uiItems = uiJob?.media?.items ?? [];
+      result.uiAvailableFormats = [
+        ...uiFormats,
+        ...uiItems.flatMap((mediaItem) => mediaItem.formats ?? []),
+      ].map((format) => ({ id: format.id, label: format.label, kind: format.kind, itemIndex: format.itemIndex }));
+
+      if (extraction.outcome !== "ready") {
+        if (extraction.outcome === "timeout") throw new Error(extraction.text);
+        if (item.downloadResult === "success") {
+          throw new Error(`API verified a download but UI ended at ${extraction.outcome}: ${extraction.text}`);
+        }
+        result.result = "not_deliverable";
+        result.stage = "uiExtractionTerminal";
+        result.failureReason = extraction.text || item.failureReason || "No downloadable media was returned";
+        result.checks.uiErrorObserved = extraction.outcome === "error" || extraction.outcome === "no_formats";
+        result.checks.noDownloadAttempted = true;
+        continue;
+      }
+      if (item.downloadResult !== "success" || !item.download?.stored?.sha256) {
+        throw new Error("UI reached formats although the API matrix had no verified download; refusing to claim acceptance");
+      }
+
       result.checks.uiFormatsVisible = true;
+      result.stage = "selectingFormat";
+      evidence.mediaText = (await page.locator('section[aria-label="Extracted media"]').innerText().catch(() => "")).slice(0, 12_000);
+      evidence.formatText = (await page.locator("#format-panel").innerText().catch(() => "")).slice(0, 12_000);
+      const itemIndex = item.selectedFormat?.itemIndex;
+      if (Number.isInteger(itemIndex) && itemIndex > 0) {
+        const galleryTab = page.locator(`#gallery-tab-${itemIndex}`);
+        if (await galleryTab.count()) await galleryTab.click();
+      }
+      const kind = item.selectedFormat?.kind;
+      const kindTab = page.locator(`#format-tab-${kind}`);
+      if (kind && await kindTab.count()) await kindTab.click();
+      const label = item.selectedFormat?.label;
+      let option = label ? page.getByRole("radio").filter({ hasText: label }).first() : page.getByRole("radio").first();
+      if (await option.count() === 0) option = page.getByRole("radio").first();
+      if (await option.count() === 0) throw new Error("No format radio was rendered");
+      await option.click();
+      evidence.selectedOptionText = (await option.innerText()).slice(0, 2000);
+      result.selectedOptionText = evidence.selectedOptionText.slice(0, 500);
+      result.checks.optionSelectedInUi = await option.getAttribute("aria-checked") === "true";
+      if (!result.checks.optionSelectedInUi) throw new Error("The chosen format radio did not become selected");
 
       result.stage = "startingDownload";
-      const downloadRequestPromise = page.waitForRequest(
-        (request) =>
-          request.method() === "POST" && /\/api\/v1\/jobs\/[^/]+\/download$/.test(new URL(request.url()).pathname),
-        { timeout: 30_000 },
-      );
+      const downloadRequestPromise = page.waitForRequest((request) =>
+        request.method() === "POST" && /\/api\/v1\/jobs\/[^/]+\/download$/.test(new URL(request.url()).pathname),
+      { timeout: 30_000 });
       await page.getByRole("button", { name: /^Download/ }).click();
       const downloadRequest = await downloadRequestPromise;
       const posted = downloadRequest.postDataJSON();
-      const jobId = new URL(downloadRequest.url()).pathname.split("/")[4];
-      result.browserJobId = jobId;
+      result.browserJobId = new URL(downloadRequest.url()).pathname.split("/")[4];
       result.requestedFormatId = posted.formatId;
+      result.expectedItemIndex = item.selectedFormat?.itemIndex ?? null;
+      result.requestedItemIndex = posted.itemIndex ?? null;
       result.checks.selectedFormatMatched = posted.formatId === item.selectedFormat?.id;
-      if (!result.checks.selectedFormatMatched) {
-        throw new Error(`UI requested ${posted.formatId}, expected ${item.selectedFormat?.id}`);
-      }
+      result.checks.selectedItemMatched = result.requestedItemIndex === result.expectedItemIndex;
+      if (!result.checks.selectedFormatMatched) throw new Error(`UI requested ${posted.formatId}, expected ${item.selectedFormat?.id}`);
+      if (!result.checks.selectedItemMatched) throw new Error(`UI requested item ${result.requestedItemIndex}, expected ${result.expectedItemIndex}`);
 
       result.stage = "waitingForUiCompletion";
-      const readyLocator = page.getByText("Your file is ready", { exact: true });
-      const alertLocator = page.locator("#downloader [role=alert]").first();
-      const uiOutcome = await Promise.race([
-        readyLocator.waitFor({ timeout: 660_000 }).then(() => "ready"),
-        alertLocator.waitFor({ timeout: 660_000 }).then(() => "error"),
-      ]);
-      if (uiOutcome === "error") {
-        result.uiError = (await alertLocator.innerText()).slice(0, 800);
-        throw new Error(`UI returned an error while downloading: ${result.uiError}`);
-      }
+      const completion = await waitForOutcome(page, "download");
+      if (completion.outcome !== "ready") throw new Error(`UI download ended at ${completion.outcome}: ${completion.text}`);
       result.checks.uiCompleted = true;
+      await page.screenshot({ path: path.join(caseDir, "03-completed.png"), fullPage: true });
+      result.artifacts.screenshots.push(`cases/${slug}/03-completed.png`);
+
       result.stage = "savingNativeDownload";
+      const saveFileLink = page.getByRole("link", { name: "Save file" });
+      const fileHref = await saveFileLink.getAttribute("href");
+      if (!fileHref) throw new Error("The Save file link had no file endpoint");
+      const fileUrl = new URL(fileHref, page.url());
+      collectTraceSecrets(fileUrl.toString(), traceSecrets);
+      if (fileUrl.origin !== new URL(baseUrl).origin || !/\/api\/v1\/jobs\/[^/]+\/file$/.test(fileUrl.pathname)) {
+        throw new Error("The Save file link did not use the same-origin job file endpoint");
+      }
       const nativeDownloadPromise = page.waitForEvent("download", { timeout: 180_000 });
-      await page.getByRole("link", { name: "Save file" }).click();
+      await saveFileLink.click();
       const nativeDownload = await nativeDownloadPromise;
+      await page.waitForTimeout(250);
       result.suggestedFilename = nativeDownload.suggestedFilename();
       result.checks.suggestedFilenameMatched = result.suggestedFilename === item.download?.apiFile?.name;
       const failure = await nativeDownload.failure();
@@ -247,45 +660,123 @@ try {
       if (failure) throw new Error(`Chromium download failed: ${failure}`);
 
       result.stage = "validatingNativeDownload";
-      temporaryPath = path.join(outputDir, `${item.caseId.replace(/[^a-zA-Z0-9_-]/g, "_")}-${result.suggestedFilename}`);
+      const temporaryName = path.basename(result.suggestedFilename).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 180) || "download.bin";
+      temporaryPath = path.join(outputDir, ".tmp", `${slug}-${temporaryName}`);
       await nativeDownload.saveAs(temporaryPath);
       const bytes = fs.readFileSync(temporaryPath);
       const digest = sha256(bytes);
-      const inspected = probe(temporaryPath);
+
+      // Chromium handles native downloads outside Playwright's page response
+      // events. Keep that native event mandatory, then independently GET the
+      // same job endpoint to verify its actual headers and identical bytes.
+      result.stage = "verifyingFileEndpoint";
+      const endpointResponse = await context.request.get(fileUrl.toString());
+      const endpointBytes = await endpointResponse.body();
+      const headers = Object.fromEntries(Object.entries(endpointResponse.headers())
+        .filter(([key]) => /^(content-type|content-length|content-disposition|content-range|accept-ranges|cache-control|etag)$/i.test(key)));
+      fileResponses.push({
+        method: "GET", url: safeUrl(fileUrl.toString()), status: endpointResponse.status(), headers,
+        requestHeaders: { range: null }, capture: "independent endpoint GET; native Chromium download verified separately",
+      });
+      result.downloadResponse = fileResponses;
+      result.checks.fileEndpointMatchesNativeDownload = endpointBytes.equals(bytes);
+      const inspected = inspectDownload(temporaryPath, bytes);
       result.byteSize = bytes.length;
       result.sha256 = digest;
       result.actualFileType = inspected;
+      const expectedMime = item.download?.apiFile?.mimeType;
       result.checks.browserNonempty = bytes.length > 0;
       result.checks.browserNotHtml = !looksLikeHtml(bytes);
+      result.checks.browserNotAuthDocument = !looksLikeAuthDocument(bytes);
       result.checks.byteSizeMatchesApi = bytes.length === item.byteSize;
       result.checks.sha256MatchesStored = digest === item.download.stored.sha256;
       result.checks.sha256MatchesEndpoint = digest === item.download.endpoint.sha256;
       result.sha256MatchesApi = result.checks.sha256MatchesStored && result.checks.sha256MatchesEndpoint;
-      result.checks.ffprobeReadable = Boolean(inspected.format?.format_name);
+      result.checks.fileEndpointHeadersCaptured = fileResponses.length > 0;
+      result.checks.fileEndpointHttpSuccess = fileResponses.some((response) => response.status >= 200 && response.status < 300);
+      result.checks.fileEndpointMimeMatchedApi = Boolean(expectedMime) && fileResponses.some((response) =>
+        String(response.headers["content-type"] ?? "").split(";", 1)[0].toLowerCase() === String(expectedMime).split(";", 1)[0].toLowerCase());
+      result.checks.fileEndpointContentDisposition = fileResponses.some((response) => /attachment/i.test(response.headers["content-disposition"] ?? ""));
+      result.checks.fileEndpointLengthsConsistent = downloadLengthsConsistent(fileResponses, bytes.length);
+      result.checks.mimeMatchesInspectedMedia = mimeMatchesInspected(expectedMime, inspected, item.mediaType);
+      if (inspected.kind === "zip") {
+        result.checks.zipReadable = inspected.zip.ok && !inspected.zip.hasUnsafePaths && inspected.zip.uncompressedBytes > 0;
+        result.checks.inspectorReadable = result.checks.zipReadable;
+      } else if (inspected.kind === "pdf") {
+        result.checks.pdfReadable = inspected.pdf.ok;
+        result.checks.inspectorReadable = result.checks.pdfReadable;
+      } else {
+        result.checks.ffprobeReadable = Boolean(inspected.format?.format_name);
+        result.checks.inspectorReadable = result.checks.ffprobeReadable;
+      }
       result.checks.allPassed = Object.values(result.checks).every(Boolean);
       result.result = result.checks.allPassed ? "success" : "failed";
       if (result.result === "failed") {
         result.failureReason = `Failed checks: ${Object.entries(result.checks).filter(([, passed]) => !passed).map(([name]) => name).join(", ")}`;
-      } else {
-        result.stage = "validated";
-      }
+      } else result.stage = "validated";
     } catch (error) {
       result.result = "failed";
       result.failureStage = result.stage;
       result.failureReason = (error instanceof Error ? error.message : String(error)).slice(0, 1200);
+      evidence.harnessError = error instanceof Error ? error.stack : String(error);
       if (page) {
-        const alert = page.locator("#downloader [role=alert]").first();
-        if (await alert.isVisible().catch(() => false)) {
-          result.uiError = (await alert.innerText().catch(() => "")).slice(0, 800);
-        }
-        result.downloaderText = (await page.locator("#downloader").innerText().catch(() => "")).slice(0, 1000);
+        result.downloaderText = (await page.locator("#downloader").innerText().catch(() => "")).slice(0, 1500);
+        await page.screenshot({ path: path.join(caseDir, "99-harness-error.png"), fullPage: true }).catch(() => undefined);
+        result.artifacts.screenshots.push(`cases/${slug}/99-harness-error.png`);
       }
       result.jobSnapshots = jobSnapshots.slice(-6);
+      const logPath = process.env.MEDIA_SERVER_LOG;
+      if (logPath && fs.existsSync(logPath)) {
+        const jobIds = new Set([item.jobId, result.browserJobId].filter(Boolean));
+        const lines = fs.readFileSync(logPath, "utf8").split(/\r?\n/);
+        evidence.serverLogTail = lines.filter((line) =>
+          [...jobIds].some((jobId) => line.includes(jobId)),
+        ).slice(-300).map((line) => redact(line).slice(0, 4000));
+        if (evidence.serverLogTail.length > 0) {
+          fs.writeFileSync(path.join(caseDir, "server.log"), `${evidence.serverLogTail.join("\n")}\n`);
+          result.artifacts.serverLog = `cases/${slug}/server.log`;
+        }
+      }
     } finally {
-      if (context) await context.close().catch(() => undefined);
+      await Promise.allSettled(responsePromises);
+      try {
+        const diagnostics = readDatabaseDiagnostics([item.jobId, result.browserJobId]);
+        evidence.databaseDiagnostics = diagnostics;
+        const browserDiagnostic = diagnostics.find((row) => row.id === result.browserJobId);
+        if (browserDiagnostic) result.databaseDiagnostic = browserDiagnostic;
+      } catch (error) {
+        evidence.databaseDiagnosticError = redact(String(error)).slice(0, 1000);
+      }
+      if (context) {
+        const tracePath = path.join(caseDir, "trace.zip");
+        try {
+          await context.tracing.stop({ path: tracePath });
+          evidence.traceSanitization = sanitizeTrace(tracePath, [...traceSecrets]);
+          result.checks.traceSanitized = true;
+          if (result.result === "success") {
+            result.checks.allPassed = Object.entries(result.checks)
+              .filter(([name]) => name !== "allPassed")
+              .every(([, passed]) => passed === true);
+          }
+        } catch (error) {
+          evidence.traceError = redact(String(error)).slice(0, 1500);
+          result.result = "failed";
+          result.failureStage ??= "sanitizingTrace";
+          result.failureReason = `${result.failureReason ? `${result.failureReason}; ` : ""}trace sanitization failed`;
+          result.checks.traceSanitized = false;
+          result.checks.allPassed = false;
+          fs.rmSync(tracePath, { force: true });
+          fs.rmSync(`${tracePath}.sanitizing`, { force: true });
+        }
+        await context.close().catch(() => undefined);
+      }
+      evidence.result = result;
+      fs.writeFileSync(path.join(caseDir, "evidence.json"), `${JSON.stringify(redact(evidence), null, 2)}\n`);
       if (temporaryPath && fs.existsSync(temporaryPath)) {
         fs.unlinkSync(temporaryPath);
         result.temporaryFileDeleted = true;
+        evidence.result.temporaryFileDeleted = true;
+        fs.writeFileSync(path.join(caseDir, "evidence.json"), `${JSON.stringify(redact(evidence), null, 2)}\n`);
       }
       writeEvidence();
     }
@@ -297,8 +788,11 @@ try {
 const caseOrder = new Map(matrix.cases.map((item, index) => [item.caseId, index]));
 results.sort((left, right) => (caseOrder.get(left.caseId) ?? 0) - (caseOrder.get(right.caseId) ?? 0));
 const evidence = writeEvidence(true);
+const serverLog = process.env.MEDIA_SERVER_LOG;
+if (serverLog && fs.existsSync(serverLog)) {
+  const sanitized = fs.readFileSync(serverLog, "utf8").split(/\r?\n/).map((line) => redact(line).slice(0, 4000)).join("\n");
+  fs.writeFileSync(path.join(outputDir, "server.log"), sanitized);
+}
 for (const line of browserAnnotationLines(evidence)) console.log(line);
 console.log(JSON.stringify(evidence.totals, null, 2));
-if (evidence.totals.failed > 0 || (requireSuccess && evidence.totals.notDeliverable > 0)) {
-  process.exitCode = 1;
-}
+if (evidence.totals.failed > 0 || (requireSuccess && evidence.totals.notDeliverable > 0)) process.exitCode = 1;
