@@ -503,6 +503,16 @@ class YtDlpAdapter:
             html, final_url, platform=self.platform.value, source_url=validated.url
         )
         if not info.get("formats"):
+            # Preserve both sides of the diagnostic. Without this, a successful
+            # public-page fetch with no media metadata is indistinguishable from
+            # the original extractor failure in hosted acceptance reports.
+            fallback_host = urlsplit(final_url).hostname or "unknown host"
+            original_error.detail = (
+                f"{original_error.detail or original_error.message}\n"
+                "--- public metadata fallback ---\n"
+                f"public page fetch succeeded for {fallback_host}; "
+                "no usable Open Graph, Twitter-card or JSON-LD media URL was published"
+            )
             raise original_error
         return info
 
