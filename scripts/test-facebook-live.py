@@ -58,33 +58,49 @@ def _format_count(media: dict) -> int:
 
 def _format_summaries(media: dict) -> list[dict]:
     rows: list[dict] = []
-    for item_index, item in enumerate([None, *(media.get("items") or [])]):
-        formats = media.get("formats") if item is None else item.get("formats")
+
+    def append(formats: object, item_index: int | None) -> None:
         for option in formats or []:
             if not isinstance(option, dict):
                 continue
             rows.append({
                 "id": option.get("id"),
-                "itemIndex": None if item is None else item_index - 1,
+                "itemIndex": item_index,
                 "kind": option.get("kind"),
                 "label": option.get("label"),
                 "container": option.get("container"),
                 "width": option.get("width"),
                 "height": option.get("height"),
             })
+
+    append(media.get("formats"), None)
+    for item in media.get("items") or []:
+        if isinstance(item, dict):
+            index = item.get("index")
+            append(item.get("formats"), index if isinstance(index, int) and not isinstance(index, bool) else None)
     return rows
 
 
 def _select_option(media: dict, option_id: str | None, item_index: int | None) -> tuple[str, int | None]:
     items = [item for item in (media.get("items") or []) if isinstance(item, dict)]
+    selected_item_index: int | None = None
     if items:
         if item_index is None:
             if len(items) != 1:
                 raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, message="Choose one item for this multi-media post.")
-            item_index = 0
-        if item_index < 0 or item_index >= len(items):
-            raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail=f"item {item_index} not present")
-        formats = items[item_index].get("formats") or []
+            selected_item = items[0]
+        else:
+            selected_item = next((item for item in items if item.get("index") == item_index), None)
+            if selected_item is None:
+                raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail=f"source item {item_index} not present")
+        selected_item_index = selected_item.get("index")
+        if (
+            not isinstance(selected_item_index, int)
+            or isinstance(selected_item_index, bool)
+            or selected_item_index < 0
+        ):
+            raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="gallery item has no valid original index")
+        formats = selected_item.get("formats") or []
     else:
         if item_index is not None:
             raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="item index supplied for single media")
@@ -100,7 +116,7 @@ def _select_option(media: dict, option_id: str | None, item_index: int | None) -
     selected_id = str(selected.get("id") or "")
     if not selected_id:
         raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="selected option has no ID")
-    return selected_id, item_index
+    return selected_id, selected_item_index
 
 
 def _download_one(raw_url: str, media: dict, settings: Settings, option_id: str | None, item_index: int | None) -> dict:
@@ -120,6 +136,13 @@ def _download_one(raw_url: str, media: dict, settings: Settings, option_id: str 
         if size <= 0 or size != result.get("sizeBytes"):
             raise MediaError(ErrorCode.EXTRACTOR_FAILURE, detail="downloaded size changed during verification")
         output = result.get("outputInfo") or {}
+        if output.get("verified") is not True:
+            raise MediaError(
+                ErrorCode.EXTRACTOR_UNAVAILABLE,
+                detail="manual download refused output without literal ffprobe verification",
+            )
+        if output.get("sizeBytes") != size:
+            raise MediaError(ErrorCode.EXTRACTOR_FAILURE, detail="probe and downloaded sizes differ")
         return {
             "optionId": selected_id,
             "itemIndex": selected_item,
@@ -133,7 +156,7 @@ def _download_one(raw_url: str, media: dict, settings: Settings, option_id: str 
             "durationSeconds": output.get("durationSeconds"),
             "hasVideo": output.get("hasVideo"),
             "hasAudio": output.get("hasAudio"),
-            "verification": "adapter probe + size + SHA-256" if settings.has_ffmpeg else "size + SHA-256; ffprobe unavailable",
+            "verification": "ffprobe + envelope/probe/disk size + SHA-256",
         }
 
 

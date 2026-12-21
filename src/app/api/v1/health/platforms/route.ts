@@ -2,6 +2,7 @@ import { engineCapabilities } from "@/server/engine";
 import { AppError, ErrorCode, toAppError } from "@/server/errors";
 import { correlationId, errorResponse, jsonResponse, logError } from "@/server/http";
 import { platformHealthSummary } from "@/server/jobs";
+import { hasReadyEngine } from "@/server/media-validation";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -24,7 +25,7 @@ export async function GET() {
       platformHealthSummary(WINDOW_DAYS),
       engineCapabilities(),
     ]);
-    if (!engine) {
+    if (!hasReadyEngine(engine)) {
       throw new AppError(ErrorCode.SERVICE_UNAVAILABLE, {
         message: "Platform health is unavailable because the media engine could not be checked.",
         detail: "engine capabilities returned no result",

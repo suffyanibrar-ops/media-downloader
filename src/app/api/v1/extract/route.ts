@@ -1,8 +1,6 @@
-import { existsSync } from "node:fs";
-import path from "node:path";
-
-import { config } from "@/server/config";
 import { AppError, ErrorCode, isErrorCode, toAppError } from "@/server/errors";
+import { engineCapabilities } from "@/server/engine";
+import { hasReadyEngine } from "@/server/media-validation";
 import {
   clientHash,
   correlationId,
@@ -26,13 +24,6 @@ function extraHosts(): string[] {
     .filter(Boolean);
 }
 
-function engineReady(): boolean {
-  return (
-    existsSync(path.join(config.servicesDir, "media_core", "cli.py")) &&
-    existsSync(path.join(config.pythonDepsDir, "yt_dlp"))
-  );
-}
-
 /**
  * POST /api/v1/extract
  * Body: { "url": "https://..." }
@@ -41,9 +32,15 @@ function engineReady(): boolean {
 export async function POST(request: Request) {
   const correlation = correlationId();
   try {
-    if (!engineReady()) {
+    const capabilities = await engineCapabilities();
+    const engineStatus = {
+      engine: Boolean(capabilities?.engineVersion),
+      ffmpeg: Boolean(capabilities?.ffmpeg),
+      ffprobe: Boolean(capabilities?.ffprobe),
+    };
+    if (!hasReadyEngine(capabilities)) {
       throw new AppError(ErrorCode.EXTRACTOR_UNAVAILABLE, {
-        detail: `media_core or yt-dlp missing under ${config.servicesDir} / ${config.pythonDepsDir}; run scripts/bootstrap-runtime.sh`,
+        detail: `engine readiness failed (engine=${engineStatus.engine}, ffmpeg=${engineStatus.ffmpeg}, ffprobe=${engineStatus.ffprobe})`,
       });
     }
 

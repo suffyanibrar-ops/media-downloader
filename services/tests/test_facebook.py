@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -101,7 +102,23 @@ def test_selected_download_uses_the_same_canonical_post(monkeypatch, settings_no
         return path
 
     monkeypatch.setattr(FacebookAdapter, "_fetch", fake_fetch)
-    option_id = build_formats(_info(), settings_no_ffmpeg)[0]["id"]
+    monkeypatch.setattr(
+        extractors,
+        "describe",
+        lambda path, settings: {
+            "verified": True,
+            "sizeBytes": path.stat().st_size,
+            "hasVideo": True,
+            "hasAudio": True,
+            "durationSeconds": None,
+        },
+    )
+    verified_settings = dataclasses.replace(
+        settings_no_ffmpeg,
+        ffmpeg="/test/ffmpeg",
+        ffprobe="/test/ffprobe",
+    )
+    option_id = build_formats(_info(), verified_settings)[0]["id"]
     job_dir = tmp_path / "facebook-job"
     job_dir.mkdir()
 
@@ -110,7 +127,7 @@ def test_selected_download_uses_the_same_canonical_post(monkeypatch, settings_no
         option_id,
         None,
         job_dir,
-        settings_no_ffmpeg,
+        verified_settings,
         lambda event: None,
     )
 

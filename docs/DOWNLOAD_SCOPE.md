@@ -17,11 +17,13 @@ if it were the requested universal production service.
 - YouTube, Instagram, Pinterest, Facebook and LinkedIn URL patterns on the explicit allowlist.
 - Public/owner-authorized media that the deployed network and extractor can actually access.
 - One download per job, with server-returned format selection and per-job authorization.
-- Multi-image/multi-video posts through a gallery picker; the selected item is downloaded individually.
-- YouTube playlist metadata for at most `MEDIA_MAX_PLAYLIST_ITEMS` entries (default 12, code maximum
-  100). Entries are opened individually; the app does not create a bulk archive.
-- Bounded request/body/file/duration/active-job limits, retries for transient failures, expiry and
-  cleanup.
+- Multi-image/multi-video/audio posts through a gallery picker; unavailable entries are omitted and
+  the selected item retains its original source index for an individual download.
+- YouTube playlist metadata for at most `MEDIA_MAX_PLAYLIST_ITEMS` returned entries (default 12, code
+  maximum 100). Entries are opened individually; the app does not create a bulk archive. Source totals
+  and unavailable/not-returned counts are exposed rather than presenting a bounded list as complete.
+- Bounded request/body/per-stream/combined/final-file/duration/active-job limits, durable independent
+  extraction/download retries, expiry and cleanup.
 
 It does **not** currently provide profile/channel/search harvesting, unlimited pagination, thousands
 of items in one job, ZIP archives, credential/cookie import, CAPTCHA solving, private-account access,

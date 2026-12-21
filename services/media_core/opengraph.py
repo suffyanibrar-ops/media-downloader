@@ -120,7 +120,7 @@ def fetch_public_page(
     for _ in range(MAX_REDIRECTS + 1):
         try:
             connection, status, response = _open(current, timeout)
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise PageFetchError(f"network error: {exc}") from exc
         try:
             location = response.getheader("location")
@@ -136,7 +136,7 @@ def fetch_public_page(
                 charset = match.group(1)
             raw = response.read(max_bytes + 1)
             if len(raw) > max_bytes:
-                raw = raw[:max_bytes]
+                raise PageFetchError(f"public page exceeded {max_bytes} bytes")
             try:
                 html = raw.decode(charset, "replace")
             except LookupError:
@@ -431,6 +431,31 @@ def build_info(html: str, final_url: str, *, platform: str, source_url: str) -> 
 # --------------------------------------------------------------------------- direct download
 
 
+def _direct_status_error(status: int, url: str) -> MediaError:
+    """Preserve refusal/retry semantics without exposing signed media URLs."""
+    host = urlsplit(url).hostname or "media host"
+    detail = f"direct download HTTP {status} for host {host}"
+    if status == 401:
+        return MediaError(ErrorCode.LOGIN_REQUIRED, detail=detail)
+    if status == 403:
+        return MediaError(
+            ErrorCode.CONTENT_UNAVAILABLE,
+            message="The platform refused signed-out access to this media file.",
+            detail=detail + "; no access-control bypass attempted",
+        )
+    if status in (404, 410):
+        return MediaError(ErrorCode.CONTENT_UNAVAILABLE, detail=detail)
+    if status == 429:
+        return MediaError(ErrorCode.RATE_LIMITED, detail=detail, retryable=True)
+    if status >= 500:
+        return MediaError(ErrorCode.SERVICE_UNAVAILABLE, detail=detail, retryable=True)
+    return MediaError(
+        ErrorCode.EXTRACTOR_FAILURE,
+        message="The platform refused to serve this media file.",
+        detail=detail,
+    )
+
+
 def download_direct(
     url: str,
     job_dir: Path,
@@ -453,17 +478,34 @@ def download_direct(
     written = 0
 
     for _ in range(MAX_REDIRECTS + 1):
-        connection, status, response = _open(current, timeout=30.0)
+        try:
+            connection, status, response = _open(current, timeout=30.0)
+        except (OSError, http.client.HTTPException) as exc:
+            raise MediaError(
+                ErrorCode.SERVICE_UNAVAILABLE,
+                message="The media host could not be reached. Try again shortly.",
+                detail=f"direct download network error for host {urlsplit(current).hostname}",
+                retryable=True,
+            ) from exc
         try:
             location = response.getheader("location")
             if status in (301, 302, 303, 307, 308) and location:
                 current = check_url(urljoin(current, location)).url
                 continue
             if status >= 400:
+                raise _direct_status_error(status, current)
+            content_type = (response.getheader("content-type") or "").split(";", 1)[0].strip().lower()
+            if (
+                content_type.startswith("text/")
+                or content_type in ("application/json", "application/xml")
+                or content_type.endswith("+json")
+                or content_type.endswith("+xml")
+            ):
                 raise MediaError(
                     ErrorCode.EXTRACTOR_FAILURE,
-                    message="The platform refused to serve this media file.",
-                    detail=f"direct download HTTP {status} for host {urlsplit(current).hostname}",
+                    message="The platform returned a web page instead of media.",
+                    detail=f"direct download declared non-media Content-Type {content_type}",
+                    retryable=True,
                 )
             total_header = response.getheader("content-length")
             total = _int(total_header)

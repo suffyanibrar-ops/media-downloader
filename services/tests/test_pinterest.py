@@ -1,6 +1,8 @@
 """Pinterest image-Pin regressions using deterministic public-page metadata."""
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from media_core import extractors
@@ -76,6 +78,23 @@ def test_selected_image_option_downloads_its_public_metadata_url(
         return path
 
     monkeypatch.setattr(extractors, "download_direct", fake_download)
+    monkeypatch.setattr(
+        extractors,
+        "probe_image",
+        lambda path, settings: {
+            "verified": True,
+            "width": 1200,
+            "height": 1600,
+            "sizeBytes": path.stat().st_size,
+            "hasVideo": True,
+            "hasAudio": False,
+        },
+    )
+    verified_settings = dataclasses.replace(
+        settings_no_ffmpeg,
+        ffmpeg="/test/ffmpeg",
+        ffprobe="/test/ffprobe",
+    )
     job_dir = tmp_path / "pinterest-job"
     job_dir.mkdir()
 
@@ -84,7 +103,7 @@ def test_selected_image_option_downloads_its_public_metadata_url(
         "img-og-0",
         None,
         job_dir,
-        settings_no_ffmpeg,
+        verified_settings,
         lambda event: None,
     )
 

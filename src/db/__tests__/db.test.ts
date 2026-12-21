@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import Database from "better-sqlite3";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -47,6 +48,7 @@ describe("embedded SQLite store", () => {
     expect(schemaTablesPresent(sqliteClient()!)).toEqual({
       mediaJobs: true,
       platformHealthEvents: true,
+      clientRequestEvents: true,
       healthProbe: true,
     });
     expect(sqliteClient()!.pragma("journal_mode", { simple: true })).toBe("wal");
@@ -66,6 +68,52 @@ describe("embedded SQLite store", () => {
       .returning();
     expect(inserted.createdAt).toBeInstanceOf(Date);
     expect(inserted.media).toEqual({ title: "Round trip", nested: { ok: true } });
+  });
+
+  it("upgrades a legacy 0000 database and preserves its jobs", async () => {
+    const filename = databasePath();
+    const migrationsDir = path.join(process.cwd(), "drizzle");
+    const journal = JSON.parse(fs.readFileSync(path.join(migrationsDir, "meta", "_journal.json"), "utf8")) as {
+      entries: { tag: string; when: number }[];
+    };
+    const legacy = new Database(filename);
+    const legacySql = fs.readFileSync(path.join(migrationsDir, `${journal.entries[0].tag}.sql`), "utf8");
+    for (const statement of legacySql.split("--> statement-breakpoint")) legacy.exec(statement);
+    legacy.exec("CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, hash text NOT NULL, created_at numeric)");
+    legacy
+      .prepare("INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)")
+      .run("legacy-0000", journal.entries[0].when);
+    const id = randomUUID();
+    const now = Date.now();
+    legacy
+      .prepare(
+        `INSERT INTO media_jobs
+         (id, access_token_hash, client_hash, source_url, normalized_url, platform, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, "hash", "client", "https://example.com/legacy", "https://example.com/legacy", "generic", now, now);
+    legacy.close();
+
+    initializeDatabase();
+    const client = sqliteClient()!;
+    const jobColumns = (client.pragma("table_info(media_jobs)") as { name: string }[]).map((column) => column.name);
+    const healthColumns = (client.pragma("table_info(platform_health_events)") as { name: string }[]).map(
+      (column) => column.name,
+    );
+    expect(jobColumns).toEqual(expect.arrayContaining(["download_attempts", "next_attempt_at"]));
+    expect(healthColumns).toContain("engine_version");
+    expect(schemaTablesPresent(client).clientRequestEvents).toBe(true);
+    expect(client.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'media_jobs_claim_idx'").get()).toBeTruthy();
+
+    const rows = await db.select().from(mediaJobs);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id,
+      normalizedUrl: "https://example.com/legacy",
+      attempts: 0,
+      downloadAttempts: 0,
+      nextAttemptAt: null,
+    });
   });
 
   it("persists jobs across a close and reopen", async () => {

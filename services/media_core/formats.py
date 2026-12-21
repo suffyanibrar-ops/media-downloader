@@ -18,24 +18,39 @@ AUDIO_EXTS = {"m4a", "mp3", "opus", "ogg", "wav", "flac", "aac", "weba"}
 
 SELECTOR_RE = re.compile(r"^[A-Za-z0-9_.+\[\]=<>!*:,/-]{1,160}$")
 
+OPTION_CONTAINERS = {
+    "image": IMAGE_EXTS,
+    "audio": {"mp4", "m4a", "webm", "weba", "mkv", "ogg", "opus", "mp3", "wav", "flac", "aac"},
+    "video": {"mp4", "m4v", "webm", "mkv", "mov", "flv", "3gp", "ts", "avi", "ogg"},
+}
+
 MIME_BY_EXT = {
     "mp4": "video/mp4",
     "m4v": "video/mp4",
     "webm": "video/webm",
     "mkv": "video/x-matroska",
     "mov": "video/quicktime",
+    "flv": "video/x-flv",
+    "3gp": "video/3gpp",
+    "ts": "video/mp2t",
+    "avi": "video/x-msvideo",
     "mp3": "audio/mpeg",
     "m4a": "audio/mp4",
     "opus": "audio/ogg",
     "ogg": "audio/ogg",
     "wav": "audio/wav",
     "flac": "audio/flac",
+    "aac": "audio/aac",
+    "weba": "audio/webm",
     "jpg": "image/jpeg",
     "jpeg": "image/jpeg",
     "png": "image/png",
     "webp": "image/webp",
     "gif": "image/gif",
     "avif": "image/avif",
+    "heic": "image/heic",
+    "bmp": "image/bmp",
+    "tiff": "image/tiff",
 }
 
 
@@ -182,6 +197,11 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
             return
         if option.get("selector") and not is_valid_selector(option["selector"]):
             return
+        container = str(option.get("container") or "").lower()
+        kind = str(option.get("kind") or "")
+        if container not in MIME_BY_EXT or container not in OPTION_CONTAINERS.get(kind, set()):
+            return
+        option["container"] = container
         seen.add(option["id"])
         option.setdefault("itemIndex", item_index)
         options.append(option)
@@ -351,15 +371,16 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
         )
 
     # 4. Audio-only options (source formats, then an explicit converted option).
-    if audio_m4a is not None:
+    if audio_m4a is not None and str(audio_m4a.get("ext") or "").lower() in ("m4a", "mp4"):
         size, approx = _size(audio_m4a)
         abr = _int(audio_m4a.get("abr"))
+        audio_ext = str(audio_m4a.get("ext") or "m4a").lower()
         add(
             {
                 "id": f"{prefix}a-m4a",
-                "label": "Audio only · M4A" + (f" · AAC ~{abr} kbps" if abr else " · AAC"),
+                "label": f"Audio only · {audio_ext.upper()}" + (f" · AAC ~{abr} kbps" if abr else " · AAC"),
                 "kind": "audio",
-                "container": "m4a",
+                "container": audio_ext,
                 "selector": str(audio_m4a.get("format_id")),
                 "codecs": _codec_label(audio_m4a),
                 "sizeBytes": size,
@@ -371,14 +392,19 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
                 "note": "Audio stream exactly as offered by the source.",
             }
         )
-    if audio_opus is not None and (audio_m4a is None or audio_opus is not audio_m4a):
+    if (
+        audio_opus is not None
+        and (audio_m4a is None or audio_opus is not audio_m4a)
+        and str(audio_opus.get("ext") or "").lower() in ("webm", "weba", "ogg", "opus")
+    ):
         size, approx = _size(audio_opus)
+        audio_ext = str(audio_opus.get("ext") or "webm").lower()
         add(
             {
                 "id": f"{prefix}a-opus",
-                "label": "Audio only · Opus (WebM)",
+                "label": f"Audio only · Opus ({audio_ext.upper()})",
                 "kind": "audio",
-                "container": "webm",
+                "container": audio_ext,
                 "selector": str(audio_opus.get("format_id")),
                 "codecs": _codec_label(audio_opus),
                 "sizeBytes": size,

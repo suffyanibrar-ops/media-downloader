@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { AppError, ErrorCode, isErrorCode, toAppError } from "@/server/errors";
+import { config } from "@/server/config";
+import { errorResponse } from "@/server/http";
 
 describe("toAppError", () => {
   it("passes an AppError through untouched", () => {
@@ -68,6 +70,25 @@ describe("toAppError", () => {
     expect(publicEnvelope).not.toContain("/var/lib");
     expect(publicEnvelope).not.toContain("SQLITE_CANTOPEN");
   });
+});
+
+describe("Retry-After response contract", () => {
+  it.each([ErrorCode.RATE_LIMITED, ErrorCode.FACEBOOK_RATE_LIMITED, ErrorCode.QUEUE_OVERLOAD])(
+    "includes the configured retry hint for %s",
+    (code) => {
+      const response = errorResponse(new AppError(code), "correlation-test");
+      expect(response.headers.get("Retry-After")).toBe(String(config.rateLimitRetryAfterSeconds));
+    },
+  );
+
+  it.each([ErrorCode.SERVICE_UNAVAILABLE, ErrorCode.EXTRACTOR_UNAVAILABLE, ErrorCode.FACEBOOK_TEMPORARY_ERROR])(
+    "does not invent a queue retry hint for %s",
+    (code) => {
+      const response = errorResponse(new AppError(code), "correlation-test");
+      expect(response.status).toBe(503);
+      expect(response.headers.has("Retry-After")).toBe(false);
+    },
+  );
 });
 
 describe("Facebook diagnostic contract", () => {

@@ -63,6 +63,7 @@ def test_playlist_is_bounded_and_entries_link_back(settings, validated):
     media = normalize_media(info, Platform.YOUTUBE, validated, settings)
     assert media["isPlaylist"] is True
     assert media["itemCount"] == 250
+    assert media["unavailableItemCount"] == 250 - settings.max_playlist_items
     assert len(media["items"]) == settings.max_playlist_items
     assert media["items"][0]["entryUrl"] == "https://www.youtube.com/watch?v=abcdefghijk"
     assert media["formats"] == []
@@ -93,6 +94,103 @@ def test_gallery_items_keep_their_own_formats(settings, validated):
     assert "e1-best" in video_ids and "e1-pv" in video_ids
     progressive = next(option for option in media["items"][1]["formats"] if option["id"] == "e1-pv")
     assert progressive["requiresMerge"] is False and progressive["height"] == 720
+
+
+def test_gallery_omits_unavailable_entries_and_preserves_audio_and_indexes(settings, validated):
+    info = {
+        "title": "Mixed carousel",
+        "entries": [
+            {"title": "Unavailable", "formats": []},
+            {
+                "title": "Audio item",
+                "formats": [
+                    {"format_id": "a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "abr": 128}
+                ],
+            },
+            {
+                "title": "Image item",
+                "formats": [{"format_id": "i", "ext": "jpg", "width": 1080, "height": 1350}],
+            },
+        ],
+    }
+    media = normalize_media(info, Platform.INSTAGRAM, validated, settings)
+    assert media["kind"] == "gallery"
+    assert [item["index"] for item in media["items"]] == [1, 2]
+    assert [item["kind"] for item in media["items"]] == ["audio", "image"]
+    assert media["items"][0]["formats"][0]["itemIndex"] == 1
+    assert media["itemCount"] == 3
+    assert media["unavailableItemCount"] == 1
+    assert all(item["formats"] for item in media["items"])
+
+
+def test_null_gallery_entries_do_not_compact_original_indexes(settings, validated):
+    media = normalize_media(
+        {
+            "title": "Carousel with unavailable source positions",
+            "entries": [
+                None,
+                {
+                    "title": "Audio item",
+                    "formats": [
+                        {"format_id": "a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"}
+                    ],
+                },
+                None,
+                {
+                    "title": "Image item",
+                    "formats": [{"format_id": "i", "ext": "jpg", "width": 800, "height": 600}],
+                },
+            ],
+        },
+        Platform.INSTAGRAM,
+        validated,
+        settings,
+    )
+    assert [item["index"] for item in media["items"]] == [1, 3]
+    assert media["items"][0]["formats"][0]["id"].startswith("e1-")
+    assert media["items"][1]["formats"][0]["id"].startswith("e3-")
+    assert media["itemCount"] == 4
+    assert media["unavailableItemCount"] == 2
+
+
+def test_gallery_detection_looks_beyond_first_three_entries(settings, validated):
+    entries = [{"title": f"Unavailable {index}", "formats": []} for index in range(3)]
+    entries.append(
+        {
+            "title": "Later image",
+            "formats": [{"format_id": "i", "ext": "jpg", "width": 800, "height": 600}],
+        }
+    )
+    media = normalize_media({"title": "Delayed gallery", "entries": entries}, Platform.PINTEREST, validated, settings)
+    assert media["kind"] == "gallery"
+    assert media["isPlaylist"] is False
+    assert [item["index"] for item in media["items"]] == [3]
+    assert media["unavailableItemCount"] == 3
+
+
+def test_direct_cdn_url_does_not_turn_an_empty_gallery_into_a_playlist(settings, validated):
+    with pytest.raises(MediaError) as excinfo:
+        normalize_media(
+            {
+                "title": "Unavailable image post",
+                "entries": [{"title": "Gone", "url": "https://i.pinimg.com/originals/gone.jpg"}],
+            },
+            Platform.PINTEREST,
+            validated,
+            settings,
+        )
+    assert excinfo.value.code == ErrorCode.UNSUPPORTED_CONTENT
+
+
+def test_gallery_with_no_usable_entries_is_rejected(settings, validated):
+    with pytest.raises(MediaError) as excinfo:
+        normalize_media(
+            {"title": "Empty gallery", "entries": [{"title": "One", "formats": []}]},
+            Platform.INSTAGRAM,
+            validated,
+            settings,
+        )
+    assert excinfo.value.code == ErrorCode.UNSUPPORTED_CONTENT
 
 
 def test_empty_formats_raise_unsupported_content(settings, validated):

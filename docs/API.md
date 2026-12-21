@@ -12,7 +12,9 @@ Responses are JSON with `Cache-Control: no-store`, and every `/api/*` response c
 ```
 
 Diagnostics stay in server logs (`correlationId` links them); stack traces are never returned.
-`429` and queue-overload `503` responses include `Retry-After: <seconds>`.
+`429` and queue-overload `503` responses include `Retry-After: <seconds>`. This is a client
+retry hint (`MEDIA_RETRY_AFTER_SECONDS`), not the worker's durable provider-backoff schedule;
+other 503 failures do not invent a queue-delay header.
 
 ### Authentication model
 
@@ -46,9 +48,11 @@ Queues a metadata-extraction job.
 `UNSUPPORTED_CONTENT` (422), `LOGIN_REQUIRED` (403), `RATE_LIMITED` (429, with `Retry-After`),
 `QUEUE_OVERLOAD` (503), `EXTRACTOR_UNAVAILABLE` (503), `SERVICE_UNAVAILABLE` (503).
 
-Duplicate guard: a second extract for the same URL while one is active for the same client returns
-`429 RATE_LIMITED` ("That link is already being processed…"). The duplicate/rate-limit checks and
-insert share one SQLite immediate transaction, so concurrent requests cannot both pass the guard.
+Duplicate guard: a second extract for the same URL while one is active (including `ready`) for the
+same client returns `429 RATE_LIMITED` ("That link is already being processed…"). The durable
+request-window event, duplicate/rate-limit checks and insert share one SQLite immediate transaction,
+so concurrent requests cannot both pass the guard and rejected admissions remain accounted for after
+a restart.
 
 ## GET /api/v1/jobs/{job_id}
 
@@ -73,13 +77,25 @@ Header `X-Job-Token`. Returns the full job, including `media` once extraction fi
 For playlists, `media.isPlaylist` is `true`, `media.formats` is empty and `media.items[]` carries
 `title`, `durationSeconds`, `thumbnailUrl` and `entryUrl` (re-submit that URL to extract the single
 video). For carousels/multi-image Pins, `media.kind` is `"gallery"` and each `items[]` entry has its
-own `formats[]`; option ids are prefixed `e<index>-`.
+own `formats[]`; option ids are prefixed `e<index>-`. Gallery items may be `video`, `audio` or
+`image`. Unavailable entries are omitted, while each returned item and its formats retain the
+original zero-based source `index`/`itemIndex` (indexes can therefore be noncontiguous). For bounded
+collections, `itemCount` is the source total and `unavailableItemCount` is `itemCount -
+items.length`, covering unavailable and not-returned entries; single-media payloads use zero when
+that optional field is present.
 
 ## POST /api/v1/jobs/{job_id}/download
 
 Header `X-Job-Token`. Body `{ "formatId": "v240" }`.
 
 Transitions `ready → downloading` and lets the worker claim the job. **202** with the updated job.
+The server looks up the stored option (including its original gallery `itemIndex`); clients cannot
+supply a selector or path. Extraction and download have independent attempt budgets. Transient
+failures persist `nextAttemptAt` with bounded exponential backoff before releasing ownership, and a
+completed file must have `verified: true`, matching envelope/probe/disk sizes, matching container
+and file extension, an allowlisted container/MIME pairing, kind-appropriate MIME and all required
+streams (or image dimensions). Missing FFmpeg/ffprobe or
+verification data fails closed rather than producing an unverified success.
 
 **Errors**: `FORMAT_UNAVAILABLE` (422, unknown/vanished option), `JOB_STATE_CONFLICT` (409, job is
 not `ready` or a download is already running), `JOB_EXPIRED` (410), `JOB_CANCELLED` (409).
@@ -129,6 +145,8 @@ extractor availability per platform, limits (`maxHeight`, `maxDurationSeconds`, 
 `jobTtlSeconds`, `workerConcurrency`), worker mode and a health summary. Never exposes filesystem
 paths. This remains an HTTP 200 diagnostic document so the UI can explain an unavailable engine;
 `ok` is false when the engine or telemetry probe fails, and `telemetryAvailable` reports the latter.
+`engineReady` requires a nonempty engine version and both FFmpeg and ffprobe, not merely the presence
+of Python source files.
 
 ## GET /api/v1/health/platforms
 
@@ -170,8 +188,9 @@ expiry, terminal cleanup with metadata redaction, row/telemetry retention, orpha
 
 `{ "ok": true, "database": true, "engine": true, "worker": true, "storage": { … }, "timestamp": "…" }`.
 For the supported all-in-one service, HTTP 500 is returned when the SQLite query/schema/write probe,
-engine-file check or enabled-worker check fails. The individual fields identify the failed dependency.
-`/api/health/live` is the separate process-only liveness probe.
+real engine-capability check (engine version, FFmpeg and ffprobe) or enabled-worker check fails. The
+individual fields identify the failed dependency; `engineDetails` reports non-sensitive capability
+status. `/api/health/live` is the separate process-only liveness probe.
 
 ---
 
@@ -184,8 +203,11 @@ queued ──► extracting ──► ready ──► downloading ──► proc
                                                   completed ──► expired
 ```
 
-Crash recovery moves an abandoned `extracting`/`downloading`/`processing` job back to `queued` or
-`downloading` while `attempts < MEDIA_MAX_ATTEMPTS`, and to `failed` (`TIMEOUT`) afterwards.
+Crash recovery moves an abandoned `extracting` job back to `queued` while
+`attempts < MEDIA_MAX_ATTEMPTS`, and an abandoned `downloading`/`processing` job back to
+`downloading` while `downloadAttempts < MEDIA_MAX_ATTEMPTS`. Exhausted budgets become `failed`
+(`TIMEOUT` for stale recovery). Graceful shutdown applies the same per-operation ceilings. Retry
+delays are durable (`nextAttemptAt`), so another worker cannot claim the job early.
 
 ## Error codes
 
@@ -208,7 +230,7 @@ Crash recovery moves an abandoned `extracting`/`downloading`/`processing` job ba
 | `UNSUPPORTED_MEDIA_TYPE` | 422 | Text-only, unknown or unsupported media; not proof of deletion |
 | `EXTRACTION_ENGINE_ERROR` | 502 | Unexpected extraction-engine failure |
 | `EXTRACTOR_FAILURE` | 502 | Extractor error (also used when a produced file fails verification) |
-| `EXTRACTOR_UNAVAILABLE` | 503 | Engine not installed on the server |
+| `EXTRACTOR_UNAVAILABLE` | 503 | Engine, FFmpeg/ffprobe or required output verification is unavailable |
 | `SERVICE_UNAVAILABLE` | 503 | SQLite/job service or a required health dependency is unavailable |
 | `RATE_LIMITED` | 429 | Client window / concurrency / hourly limits, or the platform rate-limited us |
 | `QUEUE_OVERLOAD` | 503 | Global concurrency cap reached |

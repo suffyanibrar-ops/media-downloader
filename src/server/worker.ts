@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import fs from "node:fs/promises";
 import path from "node:path";
 
 import { closeDatabase, db, initializeDatabase } from "@/db";
-import { mediaJobs, platformHealthEvents } from "@/db/schema";
+import { clientRequestEvents, mediaJobs, platformHealthEvents } from "@/db/schema";
 
 import { config } from "./config";
-import { downloadMedia, extractMedia, killAllChildren, type ProgressEvent } from "./engine";
+import { downloadMedia, engineCapabilities, extractMedia, killAllChildren, type ProgressEvent } from "./engine";
 import { AppError, ErrorCode } from "./errors";
+import { assertDownloadConsistency } from "./media-validation";
+import { retryDelayMs } from "./retry";
 import {
   getJobRow,
   isJobId,
@@ -19,7 +21,6 @@ import {
   type HealthOperation,
   type FormatOption,
   type JobStatus,
-  type MediaPayload,
   type ProgressSnapshot,
 } from "./jobs";
 
@@ -35,11 +36,13 @@ const WORKER_ID = `local-${process.pid}-${randomUUID().slice(0, 8)}`;
 const inFlight = new Map<string, { controller: AbortController; operation: "extract" | "download" }>();
 let shuttingDown = false;
 
-type ClaimedJob = {
+export type ClaimedJob = {
   id: string;
   status: JobStatus;
   normalizedUrl: string;
   platform: string;
+  operation: "extract" | "download";
+  /** Attempt number within this operation, not a shared cross-phase budget. */
   attempts: number;
   createdAt: Date | string;
   startedAt: Date | string | null;
@@ -49,12 +52,12 @@ type JobPatch = Parameters<typeof updateJob>[1];
 const EXTRACTION_STATES: JobStatus[] = ["extracting"];
 const DOWNLOAD_STATES: JobStatus[] = ["downloading", "processing"];
 
-/** Every attempt gets isolated files, so a fenced worker cannot delete a retry's data. */
-function attemptDir(job: Pick<ClaimedJob, "id" | "attempts">): string {
-  return path.join(jobDir(job.id), `attempt-${Math.max(1, job.attempts)}`);
+/** Every phase/attempt gets isolated files, so fenced cleanup cannot touch another phase. */
+function attemptDir(job: Pick<ClaimedJob, "id" | "attempts" | "operation">): string {
+  return path.join(jobDir(job.id), `${job.operation}-${Math.max(1, job.attempts)}`);
 }
 
-async function removeAttemptFiles(job: Pick<ClaimedJob, "id" | "attempts">): Promise<void> {
+async function removeAttemptFiles(job: Pick<ClaimedJob, "id" | "attempts" | "operation">): Promise<void> {
   await fs.rm(attemptDir(job), { recursive: true, force: true });
 }
 
@@ -120,6 +123,7 @@ export async function claimNextJob(): Promise<ClaimedJob | null> {
           normalizedUrl: mediaJobs.normalizedUrl,
           platform: mediaJobs.platform,
           attempts: mediaJobs.attempts,
+          downloadAttempts: mediaJobs.downloadAttempts,
           createdAt: mediaJobs.createdAt,
           startedAt: mediaJobs.startedAt,
         })
@@ -128,6 +132,8 @@ export async function claimNextJob(): Promise<ClaimedJob | null> {
           and(
             inArray(mediaJobs.status, ["queued", "downloading"]),
             isNull(mediaJobs.workerId),
+            // Durable backoff: delayed rows stay queued but are not runnable.
+            sql`(${mediaJobs.nextAttemptAt} is null or ${mediaJobs.nextAttemptAt} <= ${now.getTime()})`,
             // Expiry guard: expired-but-not-yet-swept rows are never claimed.
             sql`(${mediaJobs.expiresAt} is null or ${mediaJobs.expiresAt} > ${now.getTime()})`,
           ),
@@ -139,14 +145,18 @@ export async function claimNextJob(): Promise<ClaimedJob | null> {
       const candidate = candidates[0];
       if (!candidate) return null;
 
+      const extracting = candidate.status === "queued";
       const updated = tx
         .update(mediaJobs)
         .set({
-          status: candidate.status === "queued" ? "extracting" : "downloading",
-          stage: candidate.status === "queued" ? "Reading page metadata" : "Preparing download",
+          status: extracting ? "extracting" : "downloading",
+          stage: extracting ? "Reading page metadata" : "Preparing download",
           workerId: WORKER_ID,
           startedAt: candidate.startedAt ?? now,
-          attempts: sql`${mediaJobs.attempts} + 1`,
+          ...(extracting
+            ? { attempts: sql`${mediaJobs.attempts} + 1` }
+            : { downloadAttempts: sql`${mediaJobs.downloadAttempts} + 1` }),
+          nextAttemptAt: null,
           updatedAt: now,
         })
         // Re-check all guards so the transition stays atomic even if another
@@ -156,6 +166,7 @@ export async function claimNextJob(): Promise<ClaimedJob | null> {
             eq(mediaJobs.id, candidate.id),
             inArray(mediaJobs.status, ["queued", "downloading"]),
             isNull(mediaJobs.workerId),
+            sql`(${mediaJobs.nextAttemptAt} is null or ${mediaJobs.nextAttemptAt} <= ${now.getTime()})`,
             sql`(${mediaJobs.expiresAt} is null or ${mediaJobs.expiresAt} > ${now.getTime()})`,
           ),
         )
@@ -165,6 +176,7 @@ export async function claimNextJob(): Promise<ClaimedJob | null> {
           normalizedUrl: mediaJobs.normalizedUrl,
           platform: mediaJobs.platform,
           attempts: mediaJobs.attempts,
+          downloadAttempts: mediaJobs.downloadAttempts,
           createdAt: mediaJobs.createdAt,
           startedAt: mediaJobs.startedAt,
         })
@@ -172,7 +184,17 @@ export async function claimNextJob(): Promise<ClaimedJob | null> {
 
       const claimed = updated[0];
       if (!claimed) return null;
-      return { ...claimed, status: claimed.status as JobStatus };
+      const operation: ClaimedJob["operation"] = claimed.status === "extracting" ? "extract" : "download";
+      return {
+        id: claimed.id,
+        status: claimed.status as JobStatus,
+        normalizedUrl: claimed.normalizedUrl,
+        platform: claimed.platform,
+        operation,
+        attempts: operation === "extract" ? claimed.attempts : claimed.downloadAttempts,
+        createdAt: claimed.createdAt,
+        startedAt: claimed.startedAt,
+      };
     },
     { behavior: "immediate" },
   );
@@ -213,12 +235,13 @@ function watchCancellation(jobId: string, controller: AbortController): () => vo
   return () => clearInterval(timer);
 }
 
-async function recordFailure(
+export async function recordFailure(
   job: ClaimedJob,
   error: unknown,
   requeueStatus: JobStatus,
   operation: HealthOperation,
   queueDelayMs: number | null,
+  durationMs: number | null = null,
 ): Promise<void> {
   const appError =
     error instanceof AppError
@@ -231,23 +254,28 @@ async function recordFailure(
     return; // the DELETE route already persisted the cancelled state
   }
 
-  // Only transient failures are retried, and only up to maxAttempts. Permanent
-  // failures (private content, login walls, unsupported media) fail immediately.
+  // Only transient failures are retried, and only up to the phase-local budget.
+  // Persist the delay before releasing ownership; sleeping here would not stop
+  // another process from claiming the row immediately.
   const retry = appError.retryable && job.attempts < config.maxAttempts;
+  const delayMs = retry ? retryDelayMs(appError.code, job.attempts) : 0;
+  const nextAttemptAt = retry ? new Date(Date.now() + delayMs) : null;
+  const retryDetail = `Temporary failure; retry scheduled in ${Math.max(1, Math.ceil(delayMs / 1000))}s`;
   const updated = retry
     ? await updateOwnedJob(
         job.id,
         {
           status: requeueStatus,
-          stage: "Retrying after a temporary failure",
+          stage: "Waiting for the retry delay",
           workerId: null,
+          nextAttemptAt,
           errorCode: null,
           errorMessage: null,
-          errorDetail: null,
+          errorDetail: appError.detail?.slice(0, 4000) ?? null,
           progress: {
             stage: "queued",
             indeterminate: true,
-            detail: "Retrying after a temporary failure",
+            detail: retryDetail,
             updatedAt: new Date().toISOString(),
           },
         },
@@ -259,9 +287,12 @@ async function recordFailure(
           status: "failed",
           stage: null,
           workerId: null,
+          nextAttemptAt: null,
           errorCode: appError.code,
           errorMessage: appError.userMessage,
           errorDetail: appError.detail?.slice(0, 4000) ?? null,
+          durationMs,
+          completedAt: new Date(),
           expiresAt: new Date(Date.now() + 5 * 60 * 1000),
           progress: null,
         },
@@ -278,13 +309,13 @@ async function recordFailure(
     operation,
     outcome: "failure",
     errorCode: appError.code,
+    durationMs,
     queueDelayMs,
   });
-
-  if (retry) await sleep(2000);
 }
 
-async function processExtraction(job: ClaimedJob): Promise<void> {
+/** Exported for deterministic post-commit telemetry regression tests. */
+export async function processExtraction(job: ClaimedJob): Promise<void> {
   const controller = new AbortController();
   inFlight.set(job.id, { controller, operation: "extract" });
   const stopWatch = watchCancellation(job.id, controller);
@@ -306,7 +337,8 @@ async function processExtraction(job: ClaimedJob): Promise<void> {
         status: "ready",
         stage: null,
         workerId: null,
-        media: media as unknown as MediaPayload,
+        nextAttemptAt: null,
+        media,
         progress: {
           stage: "ready",
           percent: 100,
@@ -326,16 +358,23 @@ async function processExtraction(job: ClaimedJob): Promise<void> {
       await removeAttemptFiles(job);
       return;
     }
-    await recordHealthEvent({
-      platform: job.platform,
-      operation: "extract",
-      outcome: "success",
-      durationMs: Date.now() - started,
-      queueDelayMs,
-      extractorVersion: typeof media.extractorVersion === "string" ? media.extractorVersion : null,
-    });
+    // The fenced ready transition has already committed. Diagnostics must not
+    // enter the attempt-failure path or clean up a successfully extracted job.
+    try {
+      const capabilities = await engineCapabilities();
+      await recordHealthEvent({
+        platform: job.platform,
+        operation: "extract",
+        outcome: "success",
+        durationMs: Date.now() - started,
+        queueDelayMs,
+        engineVersion: capabilities?.engineVersion ?? null,
+      });
+    } catch (error) {
+      console.error("[media] could not record extraction telemetry", error);
+    }
   } catch (error) {
-    await recordFailure(job, error, "queued", "extract", queueDelayMs);
+    await recordFailure(job, error, "queued", "extract", queueDelayMs, Date.now() - started);
   } finally {
     inFlight.delete(job.id);
     stopWatch();
@@ -348,7 +387,8 @@ function sanitizeDisplayName(name: string, fallbackExt: string): string {
   return safe.includes(".") ? safe : `${safe}.${fallbackExt}`;
 }
 
-async function processDownload(job: ClaimedJob): Promise<void> {
+/** Exported for deterministic post-commit telemetry regression tests. */
+export async function processDownload(job: ClaimedJob): Promise<void> {
   const controller = new AbortController();
   inFlight.set(job.id, { controller, operation: "download" });
   const stopWatch = watchCancellation(job.id, controller);
@@ -456,16 +496,15 @@ async function processDownload(job: ClaimedJob): Promise<void> {
 
     const rawExt = path.extname(resolvedStored).replace(".", "").toLowerCase() || selected.container || "bin";
     const ext = rawExt.replace(/[^a-z0-9]/g, "").slice(0, 10) || "bin";
-    const mimeType =
-      typeof result.mimeType === "string" && /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i.test(result.mimeType)
-        ? result.mimeType
-        : "application/octet-stream";
+    assertDownloadConsistency(result, { sizeBytes: stats.size, extension: ext }, selected.kind);
+    const mimeType = result.mimeType;
     const updated = await updateOwnedJob(
       job.id,
       {
         status: "completed",
         stage: null,
         workerId: null,
+        nextAttemptAt: null,
         storedPath: resolvedStored,
         fileName: sanitizeDisplayName(typeof result.fileName === "string" ? result.fileName : "", ext),
         fileSize: stats.size,
@@ -491,18 +530,25 @@ async function processDownload(job: ClaimedJob): Promise<void> {
       await removeAttemptFiles(job);
       return;
     }
-    await recordHealthEvent({
-      platform: job.platform,
-      operation: "download",
-      outcome: "success",
-      durationMs: Date.now() - started,
-      queueDelayMs,
-    });
+    // Never delete a committed output because a later diagnostics probe failed.
+    try {
+      const capabilities = await engineCapabilities();
+      await recordHealthEvent({
+        platform: job.platform,
+        operation: "download",
+        outcome: "success",
+        durationMs: Date.now() - started,
+        queueDelayMs,
+        engineVersion: capabilities?.engineVersion ?? null,
+      });
+    } catch (error) {
+      console.error("[media] could not record download telemetry", error);
+    }
   } catch (error) {
     acceptProgress = false;
     pending = null;
     await flushChain;
-    await recordFailure(job, error, "downloading", "download", queueDelayMs);
+    await recordFailure(job, error, "downloading", "download", queueDelayMs, Date.now() - started);
   } finally {
     inFlight.delete(job.id);
     clearInterval(flushTimer);
@@ -589,6 +635,61 @@ class LocalWorker {
 }
 
 /**
+ * Release owned work interrupted by shutdown. Each statement fences both the
+ * owner and active state; the attempt column is selected by operation so an
+ * exhausted extraction budget can never consume a fresh download budget.
+ * Exported for deterministic lifecycle regression tests.
+ */
+export async function releaseInterruptedJobs(
+  jobs: Array<Pick<ClaimedJob, "id" | "operation">>,
+  workerId = WORKER_ID,
+): Promise<{ requeued: number; failed: number }> {
+  let requeued = 0;
+  let failed = 0;
+  for (const job of jobs) {
+    const extracting = job.operation === "extract";
+    const states = extracting ? EXTRACTION_STATES : DOWNLOAD_STATES;
+    const attempts = extracting ? mediaJobs.attempts : mediaJobs.downloadAttempts;
+    const ownership = and(eq(mediaJobs.id, job.id), eq(mediaJobs.workerId, workerId), inArray(mediaJobs.status, states));
+    const recovered = await db
+      .update(mediaJobs)
+      .set({
+        status: extracting ? "queued" : "downloading",
+        stage: "Recovering after a worker stopped",
+        workerId: null,
+        nextAttemptAt: null,
+        progress: null,
+        updatedAt: new Date(),
+      })
+      .where(and(ownership, lt(attempts, config.maxAttempts)))
+      .returning({ id: mediaJobs.id });
+    if (recovered.length > 0) {
+      requeued += recovered.length;
+      continue;
+    }
+
+    const deadLettered = await db
+      .update(mediaJobs)
+      .set({
+        status: "failed",
+        stage: null,
+        workerId: null,
+        nextAttemptAt: null,
+        progress: null,
+        errorCode: ErrorCode.SERVICE_UNAVAILABLE,
+        errorMessage: "The worker stopped before this job completed and no retry attempts remain.",
+        completedAt: new Date(),
+        expiresAt: new Date(Date.now() + 5 * 60 * 1000),
+        updatedAt: new Date(),
+      })
+      .where(and(ownership, gte(attempts, config.maxAttempts)))
+      .returning({ id: mediaJobs.id });
+    failed += deadLettered.length;
+  }
+  return { requeued, failed };
+}
+
+/**
  * Graceful shutdown.
  *
  * Cloud Run, Kubernetes and `docker stop` send SIGTERM and then SIGKILL after a
@@ -615,38 +716,9 @@ async function performShutdown(reason: string): Promise<void> {
   for (const [, entry] of jobs) entry.controller.abort();
   killAllChildren();
 
-  for (const [jobId] of jobs) {
+  for (const [jobId, entry] of jobs) {
     try {
-      // Two typed updates preserve the original CASE expression:
-      // extracting → queued, processing → downloading; downloading stays.
-      await db
-        .update(mediaJobs)
-        .set({
-          status: "queued",
-          stage: "Recovering after a worker stopped",
-          workerId: null,
-          progress: null,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(eq(mediaJobs.id, jobId), eq(mediaJobs.workerId, WORKER_ID), eq(mediaJobs.status, "extracting")),
-        );
-      await db
-        .update(mediaJobs)
-        .set({
-          status: "downloading",
-          stage: "Recovering after a worker stopped",
-          workerId: null,
-          progress: null,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(mediaJobs.id, jobId),
-            eq(mediaJobs.workerId, WORKER_ID),
-            inArray(mediaJobs.status, ["downloading", "processing"]),
-          ),
-        );
+      await releaseInterruptedJobs([{ id: jobId, operation: entry.operation }]);
     } catch (error) {
       // The stale-job recovery sweep is the safety net if this update fails.
       console.error(`[media] shutdown could not requeue job ${jobId}`, error);
@@ -757,6 +829,7 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
       status: "queued",
       stage: "Recovering after a worker stopped",
       workerId: null,
+      nextAttemptAt: null,
       progress: null,
       updatedAt: now,
     })
@@ -769,6 +842,7 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
       status: "downloading",
       stage: "Recovering after a worker stopped",
       workerId: null,
+      nextAttemptAt: null,
       progress: null,
       updatedAt: now,
     })
@@ -776,7 +850,7 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
       and(
         staleGuard,
         inArray(mediaJobs.status, ["downloading", "processing"]),
-        lt(mediaJobs.attempts, config.maxAttempts),
+        lt(mediaJobs.downloadAttempts, config.maxAttempts),
       ),
     )
     .returning({ id: mediaJobs.id });
@@ -790,11 +864,24 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
       errorMessage: "The worker processing this job stopped unexpectedly.",
       stage: null,
       workerId: null,
+      nextAttemptAt: null,
       progress: null,
+      completedAt: now,
       expiresAt: new Date(now.getTime() + 5 * 60 * 1000),
       updatedAt: now,
     })
-    .where(and(staleGuard, gte(mediaJobs.attempts, config.maxAttempts)))
+    .where(
+      and(
+        staleGuard,
+        or(
+          and(eq(mediaJobs.status, "extracting"), gte(mediaJobs.attempts, config.maxAttempts)),
+          and(
+            inArray(mediaJobs.status, ["downloading", "processing"]),
+            gte(mediaJobs.downloadAttempts, config.maxAttempts),
+          ),
+        ),
+      ),
+    )
     .returning({ id: mediaJobs.id });
 
   const expiredRows = await db
@@ -860,6 +947,9 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
   await db
     .delete(platformHealthEvents)
     .where(lt(platformHealthEvents.createdAt, healthRetentionCutoff));
+  await db
+    .delete(clientRequestEvents)
+    .where(lt(clientRequestEvents.createdAt, new Date(now.getTime() - config.rateLimitWindowMs)));
 
   // Orphan directories: no row, or a terminal row that was already cleaned.
   try {

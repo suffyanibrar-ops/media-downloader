@@ -34,6 +34,7 @@ import { apiUrl } from "@/lib/api-base";
 import { formatBytes, formatDuration, formatRemaining } from "@/lib/format";
 import {
   KIND_LABELS,
+  isSelectionLocked,
   resolveSelection,
   type FormatKind,
 } from "@/lib/selection";
@@ -156,8 +157,16 @@ export function ResultPanel({
   const { kinds, activeKind, visible: visibleFormats, selectedId: effectiveSelectedId, selected } =
     resolveSelection(formats, kindChoice, selectedId);
 
+  const busy = phase === "downloading";
+  const completed = phase === "completed";
+  const extracting = phase === "extracting";
+  const selectionLocked = isSelectionLocked(phase, job.status);
+  const progressFormat =
+    (job.status === "downloading" || job.status === "processing" ? job.selectedFormat : null) ??
+    selected;
+
   const moveKind = (delta: number) => {
-    if (kinds.length < 2) return;
+    if (selectionLocked || kinds.length < 2) return;
     const index = kinds.indexOf(activeKind);
     const next = kinds[(index + delta + kinds.length) % kinds.length];
     setKindChoice(next);
@@ -165,14 +174,11 @@ export function ResultPanel({
   };
   const moveGallery = (next: number) => {
     const count = media?.items.length ?? 0;
-    if (count < 2) return;
+    if (selectionLocked || count < 2) return;
     const index = (next + count) % count;
     setActiveItem(index);
     galleryTabRefs.current[index]?.focus();
   };
-  const busy = phase === "downloading";
-  const completed = phase === "completed";
-  const extracting = phase === "extracting";
   const file = job.file;
   const remaining = formatRemaining(job.expiresAt, now);
   const duration = formatDuration(media?.durationSeconds ?? null);
@@ -279,6 +285,11 @@ export function ResultPanel({
             Playlists are listed, not bundled: pick a video and extract it on its own. This keeps
             jobs small and lets you choose its formats.
           </p>
+          {media.unavailableItemCount ? (
+            <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+              {media.unavailableItemCount} more {media.unavailableItemCount === 1 ? "entry is" : "entries are"} outside this bounded result.
+            </p>
+          ) : null}
           <ul className="mt-3 divide-y divide-border overflow-hidden rounded-xl border border-border">
             {media.items.map((item) => (
               <li key={item.index} className="flex items-center gap-3 bg-card px-3 py-2.5">
@@ -307,6 +318,11 @@ export function ResultPanel({
       {galleryItem && media ? (
         <div className="border-t border-border px-4 py-4 sm:px-5">
           <h4 className="type-eyebrow text-muted-foreground">Media in this post</h4>
+          {media.unavailableItemCount ? (
+            <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+              {media.unavailableItemCount} {media.unavailableItemCount === 1 ? "item was" : "items were"} unavailable or outside the extraction limit; only returned media is shown.
+            </p>
+          ) : null}
           <div
             role="tablist"
             aria-label="Media items"
@@ -339,6 +355,7 @@ export function ResultPanel({
                 aria-selected={index === activeItem}
                 aria-controls="gallery-item-panel"
                 tabIndex={index === activeItem ? 0 : -1}
+                disabled={selectionLocked}
                 onClick={() => setActiveItem(index)}
                 className={cn(
                   "focus-ring rounded-xl border px-3 py-2 text-left text-xs transition-colors",
@@ -347,8 +364,8 @@ export function ResultPanel({
                     : "border-border bg-card text-muted-foreground hover:border-primary/40",
                 )}
               >
-                <span className="font-mono">{String(index + 1).padStart(2, "0")}</span>{" "}
-                {item.kind === "image" ? "Image" : "Video"}
+                <span className="font-mono">{String(item.index + 1).padStart(2, "0")}</span>{" "}
+                {KIND_LABELS[item.kind]}
                 <span className="block font-mono text-[0.625rem] text-muted-foreground">
                   {item.durationSeconds ? formatDuration(item.durationSeconds) : `${item.formats.length} formats`}
                 </span>
@@ -421,6 +438,7 @@ export function ResultPanel({
                     aria-selected={isActive}
                     aria-controls="format-panel"
                     tabIndex={isActive ? 0 : -1}
+                    disabled={selectionLocked}
                     onClick={() => setKindChoice(kind)}
                     className={cn(
                       "focus-ring inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[0.8125rem] font-medium transition-colors duration-150",
@@ -451,7 +469,7 @@ export function ResultPanel({
                   option={option}
                   selected={option.id === effectiveSelectedId}
                   onSelect={() => setSelectedId(option.id)}
-                  disabled={busy || completed}
+                  disabled={selectionLocked}
                 />
               ))}
             </AnimatePresence>
@@ -477,7 +495,7 @@ export function ResultPanel({
                   Cancel job
                 </Button>
                 <p className="font-mono text-[0.6875rem] text-muted-foreground">
-                  {selected?.label ?? "Selected format"} · temporary file, deleted on expiry
+                  {progressFormat?.label ?? "Selected format"} · temporary file, deleted on expiry
                 </p>
               </div>
             </motion.div>
@@ -500,9 +518,11 @@ export function ResultPanel({
                   </p>
                   {file.info && typeof file.info === "object" ? (
                     <p className="mt-1 font-mono text-[0.6875rem] text-muted-foreground">
-                      {"verified" in file.info && file.info.verified === false
-                        ? "Unverified (ffprobe unavailable)"
-                        : "Verified with ffprobe"}
+                      {file.info.verified === true
+                        ? "Verified with ffprobe"
+                        : file.info.verified === false
+                          ? "Unverified output"
+                          : "Verification status unavailable"}
                     </p>
                   ) : null}
                 </div>
@@ -520,7 +540,9 @@ export function ResultPanel({
                     <DialogHeader>
                       <DialogTitle>Produced file</DialogTitle>
                       <DialogDescription>
-                        Measured by ffprobe on the file that was actually written to temporary storage.
+                        {file.info?.verified === true
+                          ? "Measured by ffprobe on the file that was actually written to temporary storage."
+                          : "The engine did not confirm ffprobe verification for this file."}
                       </DialogDescription>
                     </DialogHeader>
                     <dl className="grid gap-2 font-mono text-xs">
@@ -571,7 +593,7 @@ export function ResultPanel({
                 <motion.div whileHover={{ y: -1 }} whileTap={{ scale: 0.985 }}>
                   <Button
                     size="lg"
-                    disabled={!selected || busy}
+                    disabled={!selected || selectionLocked}
                     onClick={() => selected && onDownload(selected.id)}
                     className="w-full sm:w-auto"
                   >

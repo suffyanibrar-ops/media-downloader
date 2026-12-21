@@ -52,6 +52,11 @@ export const config = {
   /** Job lifecycle */
   jobTtlMs: intEnv("MEDIA_JOB_TTL_SECONDS", 900, 1, 604_800) * 1000,
   maxAttempts: intEnv("MEDIA_MAX_ATTEMPTS", 2, 1, 10),
+  /** Durable per-attempt backoff; rate limits use a separate, longer policy. */
+  retryBaseMs: intEnv("MEDIA_RETRY_BASE_MS", 2_000, 100, 3_600_000),
+  retryMaxMs: intEnv("MEDIA_RETRY_MAX_MS", 60_000, 1_000, 3_600_000),
+  rateLimitRetryBaseMs: intEnv("MEDIA_RATE_LIMIT_RETRY_BASE_MS", 60_000, 1_000, 3_600_000),
+  rateLimitRetryMaxMs: intEnv("MEDIA_RATE_LIMIT_RETRY_MAX_MS", 300_000, 1_000, 3_600_000),
   // Crash-only safety net: graceful shutdown requeues immediately, so this only
   // covers a killed process (OOM, SIGKILL).
   staleJobMs: intEnv("MEDIA_STALE_JOB_SECONDS", 300, 1, 86_400) * 1000,

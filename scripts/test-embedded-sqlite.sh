@@ -216,7 +216,44 @@ invalid_range_code=$(curl -sS -D "$WORK/invalid-range-headers.txt" -o /dev/null 
 expect_eq "unsatisfiable Range -> 416" "$invalid_range_code" "416"
 expect_eq "416 reports the complete file size" "$(header "$WORK/invalid-range-headers.txt" Content-Range)" "bytes */69632"
 
-echo "-- 4. cancel + authz paths --"
+echo "-- 4. noncontiguous gallery: stored format -> request -> worker -> engine --"
+gallery_create_code=$(curl -sS -o "$WORK/gallery-create.json" -w "%{http_code}" -X POST "$BASE/api/v1/extract" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/watch/stub-gallery"}' || echo fail)
+expect_eq "gallery extraction accepted" "$gallery_create_code" "202"
+gallery_id=$(json "['job']['id']" < "$WORK/gallery-create.json" || echo "")
+gallery_token=$(json "['jobToken']" < "$WORK/gallery-create.json" || echo "")
+gallery_ready="unknown"
+for _ in $(seq 1 30); do
+  curl -fsS "$BASE/api/v1/jobs/$gallery_id" -H "X-Job-Token: $gallery_token" -o "$WORK/gallery-job.json" 2>/dev/null || true
+  gallery_ready=$(json "['job']['status']" < "$WORK/gallery-job.json" 2>/dev/null || echo unknown)
+  [ "$gallery_ready" = "ready" ] && break
+  sleep 1
+done
+expect_eq "gallery reaches ready" "$gallery_ready" "ready"
+expect_eq "gallery preserves first returned source index" "$(json "['job']['media']['items'][0]['index']" < "$WORK/gallery-job.json" || echo missing)" "1"
+expect_eq "gallery preserves second returned source index" "$(json "['job']['media']['items'][1]['index']" < "$WORK/gallery-job.json" || echo missing)" "2"
+expect_eq "gallery reports its unavailable source item" "$(json "['job']['media']['unavailableItemCount']" < "$WORK/gallery-job.json" || echo missing)" "1"
+
+gallery_dl_code=$(curl -sS -o "$WORK/gallery-dl.json" -w "%{http_code}" -X POST "$BASE/api/v1/jobs/$gallery_id/download" \
+  -H "Content-Type: application/json" -H "X-Job-Token: $gallery_token" \
+  -d '{"formatId":"e1-a128"}' || echo fail)
+expect_eq "gallery audio format request accepted" "$gallery_dl_code" "202"
+gallery_completed="unknown"
+for _ in $(seq 1 40); do
+  curl -fsS "$BASE/api/v1/jobs/$gallery_id" -H "X-Job-Token: $gallery_token" -o "$WORK/gallery-job.json" 2>/dev/null || true
+  gallery_completed=$(json "['job']['status']" < "$WORK/gallery-job.json" 2>/dev/null || echo unknown)
+  [ "$gallery_completed" = "completed" ] && break
+  sleep 1
+done
+expect_eq "gallery audio download completes with original engine index" "$gallery_completed" "completed"
+expect_eq "worker stores the selected original item index" "$(json "['job']['selectedFormat']['itemIndex']" < "$WORK/gallery-job.json" || echo missing)" "1"
+expect_eq "audio-only output keeps its audio MIME type" "$(json "['job']['file']['mimeType']" < "$WORK/gallery-job.json" || echo missing)" "audio/mp4"
+gallery_file_code=$(curl -sS -o "$WORK/gallery-audio.m4a" -w "%{http_code}" "$BASE/api/v1/jobs/$gallery_id/file?token=$gallery_token" || echo fail)
+expect_eq "gallery audio file is downloadable" "$gallery_file_code" "200"
+expect_eq "gallery audio bytes match the deterministic fixture" "$(wc -c < "$WORK/gallery-audio.m4a" 2>/dev/null | tr -d ' ' || echo 0)" "69632"
+
+echo "-- 5. cancel + authz paths --"
 create2=$(curl -fsS -X POST "$BASE/api/v1/extract" -H "Content-Type: application/json" \
   -d '{"url":"https://example.com/watch/cancel-me"}' || echo "{}")
 job2=$(echo "$create2" | json "['job']['id']" || echo "")
@@ -227,7 +264,7 @@ expect_eq "DELETE job -> 200" "$del_code" "200"
 unauth=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/api/v1/jobs/$job_id" -H "X-Job-Token: wrong-token" || echo fail)
 expect_eq "wrong token rejected (403)" "$unauth" "403"
 
-echo "-- 5. restart: jobs must survive (persistence on persistent path) --"
+echo "-- 6. restart: jobs must survive (persistence on persistent path) --"
 stop_server
 start_server
 wait_for_health; check "server healthy after restart" $?

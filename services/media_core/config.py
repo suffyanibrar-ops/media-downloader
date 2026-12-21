@@ -69,6 +69,10 @@ class Settings:
     download_timeout_seconds: int
     merge_timeout_seconds: int
     job_ttl_seconds: int
+    socket_timeout_seconds: int
+    retries: int
+    extractor_retries: int
+    fragment_retries: int
     extra_hosts: tuple[str, ...]
 
     @property
@@ -102,6 +106,10 @@ class Settings:
             download_timeout_seconds=_env_int("MEDIA_DOWNLOAD_TIMEOUT_SECONDS", 900, 1, 86_400),
             merge_timeout_seconds=_env_int("MEDIA_MERGE_TIMEOUT_SECONDS", 300, 1, 86_400),
             job_ttl_seconds=_env_int("MEDIA_JOB_TTL_SECONDS", 900, 1, 604_800),
+            socket_timeout_seconds=_env_int("MEDIA_SOCKET_TIMEOUT_SECONDS", 20, 1, 120),
+            retries=_env_int("MEDIA_YTDLP_RETRIES", 2, 0, 10),
+            extractor_retries=_env_int("MEDIA_YTDLP_EXTRACTOR_RETRIES", 1, 0, 5),
+            fragment_retries=_env_int("MEDIA_YTDLP_FRAGMENT_RETRIES", 3, 0, 10),
             extra_hosts=extra_hosts,
         )
 

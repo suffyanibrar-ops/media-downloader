@@ -6,17 +6,25 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { closeDatabase, db } from "@/db";
-import { mediaJobs, type MediaJobRow, type NewMediaJobRow } from "@/db/schema";
+import {
+  clientRequestEvents,
+  mediaJobs,
+  platformHealthEvents,
+  type MediaJobRow,
+  type NewMediaJobRow,
+} from "@/db/schema";
 import { sha256 } from "@/server/http";
 import {
   cancelJob,
   createJob,
   getAuthorizedJob,
   getJobRow,
+  removeJobFiles,
   requestDownload,
   type FormatOption,
 } from "@/server/jobs";
-import { claimNextJob } from "@/server/worker";
+import { AppError, ErrorCode } from "@/server/errors";
+import { claimNextJob, recordFailure, releaseInterruptedJobs, runCleanup } from "@/server/worker";
 
 const TOKEN = "correct-test-token";
 const FORMAT: FormatOption = {
@@ -161,9 +169,61 @@ describe("atomic extraction admission", () => {
       status: "rejected",
       reason: expect.objectContaining({
         code: "RATE_LIMITED",
-        detail: expect.stringContaining("in-memory window: 20/20"),
+        detail: expect.stringContaining("durable window: 20/20"),
       }),
     });
+  });
+});
+
+describe("durable admission regressions", () => {
+  function admission(clientHash: string, normalizedUrl: string) {
+    return createJob({
+      sourceUrl: normalizedUrl,
+      normalizedUrl,
+      platform: "generic",
+      clientHash,
+      tokenHash: randomUUID(),
+    });
+  }
+
+  it("treats a ready job as a duplicate and records the rejected attempt", async () => {
+    const clientHash = randomUUID();
+    const url = "https://example.com/watch/ready-duplicate";
+    await insertJob({ status: "ready", clientHash, normalizedUrl: url, sourceUrl: url });
+
+    await expect(admission(clientHash, url)).rejects.toMatchObject({ code: "RATE_LIMITED" });
+    expect(await db.select().from(mediaJobs)).toHaveLength(1);
+    expect(await db.select().from(clientRequestEvents)).toHaveLength(1);
+  });
+
+  it("counts ready jobs toward the per-client active ceiling", async () => {
+    const clientHash = randomUUID();
+    for (let index = 0; index < 3; index += 1) {
+      await insertJob({
+        status: "ready",
+        clientHash,
+        normalizedUrl: `https://example.com/watch/ready-${index}`,
+      });
+    }
+    await expect(admission(clientHash, "https://example.com/watch/over-ready-limit")).rejects.toMatchObject({
+      code: "RATE_LIMITED",
+      detail: "active jobs for client: 3",
+    });
+  });
+
+  it("preserves rejected request-window events across a database reopen", async () => {
+    const clientHash = randomUUID();
+    for (let index = 0; index < 21; index += 1) {
+      await admission(clientHash, `https://example.com/watch/durable-${index}`).catch(() => undefined);
+    }
+    expect(await db.select().from(clientRequestEvents)).toHaveLength(21);
+
+    await closeDatabase();
+    await expect(admission(clientHash, "https://example.com/watch/after-reopen")).rejects.toMatchObject({
+      code: "RATE_LIMITED",
+      detail: "durable window: 21/20",
+    });
+    expect(await db.select().from(clientRequestEvents)).toHaveLength(22);
   });
 });
 
@@ -188,7 +248,205 @@ describe("atomic worker claims", () => {
   it("claims a requested download without changing its operation", async () => {
     const row = await insertJob({ status: "downloading", selectedFormat: FORMAT });
     const claim = await claimNextJob();
-    expect(claim).toMatchObject({ id: row.id, status: "downloading", attempts: 1 });
+    expect(claim).toMatchObject({ id: row.id, status: "downloading", operation: "download", attempts: 1 });
     expect(await claimNextJob()).toBeNull();
+  });
+
+  it("does not claim a job before its durable retry gate", async () => {
+    const row = await insertJob({
+      status: "queued",
+      nextAttemptAt: new Date(Date.now() + 60_000),
+    });
+    expect(await claimNextJob()).toBeNull();
+
+    await db.update(mediaJobs).set({ nextAttemptAt: new Date(Date.now() - 1) }).where(eq(mediaJobs.id, row.id));
+    expect(await claimNextJob()).toMatchObject({ id: row.id, operation: "extract", attempts: 1 });
+  });
+
+  it("gives downloads an independent attempt budget and identity", async () => {
+    const row = await insertJob({
+      status: "ready",
+      attempts: 2,
+      downloadAttempts: 0,
+      media: { formats: [FORMAT], items: [] },
+    });
+    const requested = await requestDownload(row, FORMAT);
+    expect(requested.downloadAttempts).toBe(0);
+
+    const claim = await claimNextJob();
+    expect(claim).toMatchObject({ id: row.id, operation: "download", attempts: 1 });
+    const fresh = await getJobRow(row.id);
+    expect(fresh?.attempts).toBe(2);
+    expect(fresh?.downloadAttempts).toBe(1);
+  });
+
+  it("recovers only stale owned work and respects each phase's attempt ceiling", async () => {
+    const staleDate = new Date(Date.now() - 60 * 60 * 1000);
+    const staleExtract = await insertJob({
+      status: "extracting",
+      workerId: "crashed-worker",
+      attempts: 1,
+      updatedAt: staleDate,
+    });
+    const staleDownload = await insertJob({
+      status: "processing",
+      workerId: "crashed-worker",
+      downloadAttempts: 1,
+      updatedAt: staleDate,
+    });
+    const exhaustedExtract = await insertJob({
+      status: "extracting",
+      workerId: "crashed-worker",
+      attempts: 2,
+      updatedAt: staleDate,
+    });
+    const exhaustedDownload = await insertJob({
+      status: "downloading",
+      workerId: "crashed-worker",
+      downloadAttempts: 2,
+      updatedAt: staleDate,
+    });
+    const fresh = await insertJob({ status: "extracting", workerId: "live-worker", attempts: 1 });
+
+    await expect(runCleanup()).resolves.toMatchObject({ requeued: 2, failed: 2 });
+    expect(await getJobRow(staleExtract.id)).toMatchObject({
+      status: "queued",
+      workerId: null,
+      attempts: 1,
+      nextAttemptAt: null,
+    });
+    expect(await getJobRow(staleDownload.id)).toMatchObject({
+      status: "downloading",
+      workerId: null,
+      downloadAttempts: 1,
+      nextAttemptAt: null,
+    });
+    expect(await getJobRow(exhaustedExtract.id)).toMatchObject({
+      status: "failed",
+      workerId: null,
+      errorCode: "TIMEOUT",
+    });
+    expect(await getJobRow(exhaustedDownload.id)).toMatchObject({
+      status: "failed",
+      workerId: null,
+      errorCode: "TIMEOUT",
+    });
+    expect(await getJobRow(fresh.id)).toMatchObject({ status: "extracting", workerId: "live-worker" });
+  });
+
+  it("requeues interrupted extraction immediately without exceeding its budget", async () => {
+    const inserted = await insertJob({ status: "queued" });
+    const claimed = await claimNextJob();
+    expect(claimed).toMatchObject({ operation: "extract", attempts: 1 });
+
+    await expect(releaseInterruptedJobs([{ id: inserted.id, operation: "extract" }])).resolves.toEqual({
+      requeued: 1,
+      failed: 0,
+    });
+    expect(await getJobRow(inserted.id)).toMatchObject({ status: "queued", workerId: null, attempts: 1 });
+    expect(await claimNextJob()).toMatchObject({ id: inserted.id, operation: "extract", attempts: 2 });
+
+    await expect(releaseInterruptedJobs([{ id: inserted.id, operation: "extract" }])).resolves.toEqual({
+      requeued: 0,
+      failed: 1,
+    });
+    expect(await getJobRow(inserted.id)).toMatchObject({
+      status: "failed",
+      workerId: null,
+      errorCode: ErrorCode.SERVICE_UNAVAILABLE,
+      attempts: 2,
+    });
+  });
+
+  it("uses the independent download budget during shutdown recovery", async () => {
+    const inserted = await insertJob({
+      status: "ready",
+      attempts: 2,
+      downloadAttempts: 0,
+      media: { formats: [FORMAT], items: [] },
+    });
+    await requestDownload(inserted, FORMAT);
+    expect(await claimNextJob()).toMatchObject({ operation: "download", attempts: 1 });
+    await db.update(mediaJobs).set({ status: "processing" }).where(eq(mediaJobs.id, inserted.id));
+
+    await expect(releaseInterruptedJobs([{ id: inserted.id, operation: "download" }])).resolves.toEqual({
+      requeued: 1,
+      failed: 0,
+    });
+    expect(await getJobRow(inserted.id)).toMatchObject({
+      status: "downloading",
+      workerId: null,
+      attempts: 2,
+      downloadAttempts: 1,
+    });
+  });
+
+  it("does not let shutdown recovery overwrite cancellation or a new owner", async () => {
+    const cancelled = await insertJob({ status: "queued" });
+    expect(await claimNextJob()).toMatchObject({ id: cancelled.id, operation: "extract" });
+    await cancelJob((await getJobRow(cancelled.id))!);
+    await expect(releaseInterruptedJobs([{ id: cancelled.id, operation: "extract" }])).resolves.toEqual({
+      requeued: 0,
+      failed: 0,
+    });
+    expect(await getJobRow(cancelled.id)).toMatchObject({ status: "cancelled", workerId: null });
+
+    const recovered = await insertJob({ status: "queued" });
+    expect(await claimNextJob()).toMatchObject({ id: recovered.id, operation: "extract" });
+    await db
+      .update(mediaJobs)
+      .set({ workerId: "replacement-worker", status: "extracting" })
+      .where(eq(mediaJobs.id, recovered.id));
+    await expect(releaseInterruptedJobs([{ id: recovered.id, operation: "extract" }])).resolves.toEqual({
+      requeued: 0,
+      failed: 0,
+    });
+    expect(await getJobRow(recovered.id)).toMatchObject({
+      status: "extracting",
+      workerId: "replacement-worker",
+    });
+  });
+
+  it("persists backoff, records duration, and dead-letters the final failure", async () => {
+    const inserted = await insertJob({ status: "queued" });
+    const first = await claimNextJob();
+    expect(first).not.toBeNull();
+    await recordFailure(
+      first!,
+      new AppError(ErrorCode.TIMEOUT, { retryable: true }),
+      "queued",
+      "extract",
+      null,
+      123,
+    );
+
+    const retrying = await getJobRow(inserted.id);
+    expect(retrying).toMatchObject({ status: "queued", workerId: null, attempts: 1 });
+    expect(retrying?.nextAttemptAt?.getTime()).toBeGreaterThan(Date.now() + 1_000);
+    expect(await claimNextJob()).toBeNull();
+    const events = await db.select().from(platformHealthEvents);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ outcome: "failure", durationMs: 123, errorCode: "TIMEOUT" });
+
+    await db.update(mediaJobs).set({ nextAttemptAt: new Date(Date.now() - 1) }).where(eq(mediaJobs.id, inserted.id));
+    const second = await claimNextJob();
+    expect(second).toMatchObject({ operation: "extract", attempts: 2 });
+    await recordFailure(
+      second!,
+      new AppError(ErrorCode.TIMEOUT, { retryable: true }),
+      "queued",
+      "extract",
+      null,
+      456,
+    );
+    expect(await getJobRow(inserted.id)).toMatchObject({
+      status: "failed",
+      workerId: null,
+      nextAttemptAt: null,
+      errorCode: "TIMEOUT",
+      durationMs: 456,
+    });
+    expect(await db.select().from(platformHealthEvents)).toHaveLength(2);
+    await removeJobFiles(inserted.id);
   });
 });

@@ -1,6 +1,7 @@
 import { config } from "@/server/config";
 import { engineCapabilities } from "@/server/engine";
 import { jsonResponse } from "@/server/http";
+import { hasReadyEngine } from "@/server/media-validation";
 import { platformHealthSummary } from "@/server/jobs";
 
 export const dynamic = "force-dynamic";
@@ -37,8 +38,9 @@ export async function GET() {
   const engine = engineResult.status === "fulfilled" ? engineResult.value : null;
   const health = healthResult.status === "fulfilled" ? healthResult.value : [];
   const telemetryAvailable = healthResult.status === "fulfilled";
+  const engineReady = hasReadyEngine(engine);
   return jsonResponse({
-    ok: Boolean(engine) && telemetryAvailable,
+    ok: engineReady && telemetryAvailable,
     platforms: [
       { key: "youtube", label: "YouTube", urlHosts: ["youtube.com", "youtu.be"] },
       { key: "instagram", label: "Instagram", urlHosts: ["instagram.com"] },
@@ -47,7 +49,7 @@ export async function GET() {
       { key: "linkedin", label: "LinkedIn", urlHosts: ["linkedin.com"] },
     ],
     engine,
-    engineReady: Boolean(engine),
+    engineReady,
     telemetryAvailable,
     limits: {
       maxHeight: engine?.maxHeight ?? null,
@@ -74,6 +76,8 @@ export async function GET() {
       total: row.total,
       successRate: row.successRate,
       avgDurationMs: row.avgDurationMs,
+      lastSuccessAt: row.lastSuccessAt,
+      lastFailureAt: row.lastFailureAt,
     })),
   });
 }

@@ -10,7 +10,8 @@ health events. Private per-job media directories and the database share one pers
                          persistent volume
                  ┌─────────────────────────────────┐
  HTTPS → Next.js │ medialift.sqlite (+ WAL/SHM)    │
-                 │ jobs/<uuid>/attempt-<n>/...     │
+                 │ jobs/<uuid>/extract-<n>/...     │
+                 │ jobs/<uuid>/download-<n>/...    │
                  └─────────────────────────────────┘
 ```
 
@@ -24,8 +25,9 @@ would present a second, drifted security/queue implementation.
 
 Run exactly **one application replica**. The worker claims jobs with SQLite `BEGIN IMMEDIATE`
 transactions and conditional updates, which protects competing claims on one database. It does not
-turn independent local disks into a shared queue. Multiple application replicas would also duplicate
-in-memory rate limits and could write media to different filesystems.
+turn independent local disks into a shared queue. Even though admission events and retry gates are
+durable in SQLite, multiple application replicas could still write media to different filesystems
+and are therefore unsupported.
 
 A single replica does not mean a single request at a time: Next.js can serve concurrent HTTP requests
 while the worker runs a bounded number of engine subprocesses (`MEDIA_WORKER_CONCURRENCY`, 1–4).
@@ -55,15 +57,18 @@ The database is created and migrated automatically; do not run PostgreSQL schema
 ## Request and job flow
 
 1. The API validates the URL and reads a bounded JSON body.
-2. One immediate SQLite transaction checks the duplicate guard and durable rate limits, then inserts
-   the queued job. The process-local fixed-window counter counts every admission attempt before the
-   durable checks (fail closed); those checks and the insert cannot be interleaved with another writer.
-3. The worker claims the oldest eligible row atomically and records a unique owner and attempt.
+2. One immediate SQLite transaction records the admission attempt, checks the durable request window,
+   duplicate guard and active/hourly/global limits, then inserts the queued job. Rejected attempts are
+   recorded too; those checks and the insert cannot be interleaved with another writer.
+3. The worker claims the oldest eligible row atomically and records a unique owner and operation-local
+   attempt. Delayed retries remain invisible to claims until their persisted `nextAttemptAt` gate.
 4. Python runs in an isolated process group with fixed argument arrays and bounded output/time.
-5. Every attempt uses its own directory. Database writes require both the current owner and expected
-   state, so late subprocesses cannot overwrite cancellation, completion or a newer attempt.
-6. Output is confined to the attempt directory, checked as a non-empty regular file and described by
-   ffprobe where available. The file route repeats containment and symlink checks at delivery time.
+5. Every operation/attempt uses its own `extract-<n>` or `download-<n>` directory. Database writes
+   require both the current owner and expected state, so late subprocesses cannot overwrite
+   cancellation, completion or a newer attempt.
+6. Output is confined to the attempt directory, checked as a non-empty regular file and verified with
+   ffprobe. Envelope/probe/disk sizes, container, MIME and required streams must agree; missing
+   verification fails closed. The file route repeats containment and symlink checks at delivery time.
 7. Expiry/cleanup redacts metadata and removes files. Retention bounds terminal rows and telemetry.
 
 ## Health semantics
@@ -71,7 +76,7 @@ The database is created and migrated automatically; do not run PostgreSQL schema
 | Endpoint | Purpose | Failure behavior |
 | --- | --- | --- |
 | `/api/health/live` | Process liveness | No database/engine access; suitable for liveness probes |
-| `/api/health` | Readiness | Opens/migrates SQLite, checks schema and performs a write; non-200 on failure |
+| `/api/health` | Readiness | Opens/migrates SQLite, checks schema/write access and probes real engine/FFmpeg/ffprobe capabilities; non-200 on failure |
 | `/api/capabilities` | UI/operator diagnostics | HTTP 200 diagnostic document with `ok:false` when engine or telemetry is unavailable |
 | `/api/v1/health/platforms` | Outcome monitoring | Returns a structured error when engine or telemetry probes fail |
 
@@ -110,6 +115,7 @@ Run/serverless deployment.
 
 Set memory/CPU and disk alerts alongside the application limits. `MEDIA_MAX_FILESIZE_BYTES`,
 `MEDIA_MAX_DURATION_SECONDS`, playlist limits, subprocess timeouts, active-job ceilings and retention
-are complementary controls; none alone guarantees capacity. Leave enough free disk for concurrent
-attempts, FFmpeg temporary files, SQLite WAL and a safety margin. A full/readonly volume must make
+are complementary controls; none alone guarantees capacity. Streaming hooks cap each response, the
+combined stream size is checked before merging, and final output is checked again. Leave enough free
+disk for concurrent attempts, FFmpeg temporary files, SQLite WAL and a safety margin. A full/readonly volume must make
 readiness fail rather than silently losing jobs.

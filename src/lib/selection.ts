@@ -1,4 +1,4 @@
-import type { FormatOption } from "@/lib/api-client";
+import type { FormatOption, JobDto } from "@/lib/api-client";
 
 export const KIND_ORDER = ["video", "audio", "image"] as const;
 export type FormatKind = FormatOption["kind"];
@@ -8,6 +8,19 @@ export const KIND_LABELS: Record<FormatKind, string> = {
   audio: "Audio",
   image: "Image",
 };
+
+export function isSelectionLocked(
+  phase: "extracting" | "ready" | "downloading" | "completed" | "error",
+  status: JobDto["status"],
+): boolean {
+  return (
+    phase === "downloading" ||
+    phase === "completed" ||
+    status === "downloading" ||
+    status === "processing" ||
+    status === "completed"
+  );
+}
 
 export type SelectionState = {
   kinds: FormatKind[];

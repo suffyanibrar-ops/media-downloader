@@ -304,4 +304,54 @@ def test_direct_download_reports_refused_status(monkeypatch, settings, tmp_path)
         download_direct(
             "https://media.licdn.com/image.jpg", tmp_path, stem="og-deny", expected_ext="jpg", settings=settings, progress=lambda _e: None
         )
+    assert excinfo.value.code == ErrorCode.CONTENT_UNAVAILABLE
+    assert excinfo.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "retryable"),
+    [
+        (401, ErrorCode.LOGIN_REQUIRED, False),
+        (404, ErrorCode.CONTENT_UNAVAILABLE, False),
+        (429, ErrorCode.RATE_LIMITED, True),
+        (503, ErrorCode.SERVICE_UNAVAILABLE, True),
+    ],
+)
+def test_direct_download_preserves_http_error_semantics(monkeypatch, settings, tmp_path, status, code, retryable):
+    _stub_open(monkeypatch, [(status, b"", {"content-type": "text/html"})])
+    with pytest.raises(MediaError) as excinfo:
+        download_direct(
+            "https://media.licdn.com/image.jpg",
+            tmp_path,
+            stem="og-status",
+            expected_ext="jpg",
+            settings=settings,
+            progress=lambda _event: None,
+        )
+    assert excinfo.value.code == code
+    assert excinfo.value.retryable is retryable
+    assert "https://" not in (excinfo.value.detail or "")
+
+
+def test_direct_download_rejects_html_content_type_even_with_media_prefix(monkeypatch, settings, tmp_path):
+    _stub_open(
+        monkeypatch,
+        [(200, b"\xff\xd8\xff\xe0" + b"payload", {"content-type": "text/html; charset=utf-8"})],
+    )
+    with pytest.raises(MediaError) as excinfo:
+        download_direct(
+            "https://media.licdn.com/image.jpg",
+            tmp_path,
+            stem="og-mime",
+            expected_ext="jpg",
+            settings=settings,
+            progress=lambda _event: None,
+        )
     assert excinfo.value.code == ErrorCode.EXTRACTOR_FAILURE
+    assert not list(tmp_path.glob("og-mime*"))
+
+
+def test_public_page_over_size_is_rejected_not_silently_truncated(monkeypatch):
+    _stub_open(monkeypatch, [(200, b"x" * 33, {"content-type": "text/html"})])
+    with pytest.raises(PageFetchError, match="exceeded 32 bytes"):
+        fetch_public_page("https://www.linkedin.com/foo", max_bytes=32)

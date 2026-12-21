@@ -24,7 +24,7 @@ export function jsonResponse<T>(data: T, init?: { status?: number; headers?: Hea
 
 export function errorResponse(error: AppError, correlation: string): Response {
   const headers: Record<string, string> = {};
-  if (error.code === ErrorCode.RATE_LIMITED || error.code === ErrorCode.QUEUE_OVERLOAD) {
+  if (error.httpStatus === 429 || error.code === ErrorCode.QUEUE_OVERLOAD) {
     headers["Retry-After"] = String(config.rateLimitRetryAfterSeconds);
   }
   return jsonResponse(

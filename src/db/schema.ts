@@ -89,9 +89,13 @@ export const mediaJobs = sqliteTable(
     /** ffprobe-verified description of the produced file. */
     outputInfo: jsonObject<unknown>()("output_info"),
 
+    /** Extraction attempts and download attempts have independent budgets. */
     attempts: integer("attempts").notNull().default(0),
+    downloadAttempts: integer("download_attempts").notNull().default(0),
     workerId: text("worker_id"),
     durationMs: integer("duration_ms"),
+    /** Durable retry gate; NULL means immediately runnable. */
+    nextAttemptAt: integer("next_attempt_at", { mode: "timestamp_ms" }),
 
     createdAt: integer("created_at", { mode: "timestamp_ms" })
       .notNull()
@@ -110,6 +114,29 @@ export const mediaJobs = sqliteTable(
     index("media_jobs_client_created_idx").on(table.clientHash, table.createdAt),
     index("media_jobs_expires_idx").on(table.expiresAt),
     index("media_jobs_created_idx").on(table.createdAt),
+    index("media_jobs_claim_idx").on(table.status, table.nextAttemptAt, table.createdAt),
+  ],
+);
+
+/**
+ * Durable admission attempts, including rejected requests. Unlike an in-memory
+ * counter this survives restarts and is shared by every process using the DB.
+ * Rows outside the configured rate window are pruned during admission.
+ */
+export const clientRequestEvents = sqliteTable(
+  "client_request_events",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => randomUUID()),
+    clientHash: text("client_hash").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => [
+    index("client_request_events_client_created_idx").on(table.clientHash, table.createdAt),
+    index("client_request_events_created_idx").on(table.createdAt),
   ],
 );
 
@@ -132,7 +159,9 @@ export const platformHealthEvents = sqliteTable(
     errorCode: text("error_code"),
     durationMs: integer("duration_ms"),
     queueDelayMs: integer("queue_delay_ms"),
+    /** Legacy extractor-name values; new events use engineVersion instead. */
     extractorVersion: text("extractor_version"),
+    engineVersion: text("engine_version"),
     createdAt: integer("created_at", { mode: "timestamp_ms" })
       .notNull()
       .$defaultFn(() => new Date()),
