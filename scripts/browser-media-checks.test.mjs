@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { contentDispositionFilename, magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
 import {
-  classifyCaughtError, classifyFailedChecks, classifyTerminalCode, itemErrorCode,
+  classifyCaughtError, classifyFailedChecks, classifyTerminalCode, displayedErrorCode, itemErrorCode,
 } from "./browser-case-classification.mjs";
 
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
@@ -79,6 +79,24 @@ test("structured terminal errors distinguish content, transient, and application
   });
   assert.equal(classifyTerminalCode(null), null);
   assert.equal(itemErrorCode({ failureCategory: "extraction:CONTENT_UNAVAILABLE" }), "CONTENT_UNAVAILABLE");
+});
+
+test("displayed terminal codes recover rate limits without guessing their origin", () => {
+  const text = "We could not process that link\n\nToo many requests. Please wait a moment.\n\nRATE_LIMITED\n\nRetry";
+  assert.equal(displayedErrorCode(text), "RATE_LIMITED");
+  assert.deepEqual(classifyTerminalCode(displayedErrorCode(text)), {
+    code: "RATE_LIMITED",
+    result: "not_deliverable",
+    classification: "rate_limited_origin_unresolved",
+  });
+  assert.deepEqual(classifyTerminalCode("FACEBOOK_RATE_LIMITED"), {
+    code: "FACEBOOK_RATE_LIMITED",
+    result: "not_deliverable",
+    classification: "content_or_provider_unavailable",
+  });
+  assert.equal(displayedErrorCode("Sign-in required\n\nFACEBOOK_LOGIN_REQUIRED"), "FACEBOOK_LOGIN_REQUIRED");
+  assert.equal(displayedErrorCode("no structured error code is visible"), null);
+  assert.equal(displayedErrorCode("SOME_UNRECOGNIZED_CODE"), null);
 });
 
 test("failed evidence checks and caught errors retain their failure owner", () => {

@@ -202,6 +202,21 @@ describe("engine result validation", () => {
     expect(JSON.stringify(result.outputInfo)).not.toContain("do-not-retain");
   });
 
+  it("rejects negative probe bitrates without rejecting an unknown zero bitrate", () => {
+    expect(() =>
+      parseDownloadResult({
+        ...download(),
+        outputInfo: { ...download().outputInfo, bitrate: -1 },
+      }),
+    ).toThrow("invalid result");
+    expect(() =>
+      parseDownloadResult({
+        ...download(),
+        outputInfo: { ...download().outputInfo, bitrate: 0 },
+      }),
+    ).not.toThrow();
+  });
+
   it("requires envelope, probe and real file sizes to agree", () => {
     const result = parseDownloadResult(download());
     expect(() =>

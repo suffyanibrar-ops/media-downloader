@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +21,7 @@ import {
   getJobRow,
   removeJobFiles,
   requestDownload,
+  toJobDto,
   type FormatOption,
 } from "@/server/jobs";
 import { AppError, ErrorCode } from "@/server/errors";
@@ -67,6 +68,29 @@ async function insertJob(overrides: Partial<NewMediaJobRow> = {}): Promise<Media
   if (!row) throw new Error("test insert returned no row");
   return row;
 }
+
+describe("job DTO serialization", () => {
+  it("reads outputInfo from a legacy raw JSON-text SQLite row", async () => {
+    const row = await insertJob({
+      status: "completed",
+      storedPath: "/tmp/legacy-media.mp4",
+      fileName: "legacy-media.mp4",
+      fileSize: 1024,
+      mimeType: "video/mp4",
+    });
+    const legacyInfo = { verified: true, sizeBytes: 1024, bitrate: 0 };
+    await db.run(sql`UPDATE media_jobs SET output_info = ${JSON.stringify(legacyInfo)} WHERE id = ${row.id}`);
+
+    const fresh = await getJobRow(row.id);
+    expect(fresh?.outputInfo).toEqual(legacyInfo);
+    expect(toJobDto(fresh!).file).toMatchObject({
+      name: "legacy-media.mp4",
+      sizeBytes: 1024,
+      mimeType: "video/mp4",
+      info: legacyInfo,
+    });
+  });
+});
 
 describe("job authorization and state transitions", () => {
   it("requires the per-job token and rejects malformed ids", async () => {
