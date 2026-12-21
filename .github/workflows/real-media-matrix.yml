@@ -1,6 +1,26 @@
 name: Real public media matrix (manual only)
 
 on:
+  workflow_call:
+    inputs:
+      confirm_public:
+        description: "Confirm signed-out testing of public URLs only"
+        type: boolean
+        required: true
+      confirm_download:
+        description: "Authorize real downloads of the public media selected by the server"
+        type: boolean
+        required: true
+      cases_json:
+        description: "Optional JSON case array; empty uses the maintained matrix"
+        type: string
+        default: ""
+        required: false
+      require_success:
+        description: "Fail when any case is not a fully verified extraction and download"
+        type: boolean
+        default: false
+        required: true
   workflow_dispatch:
     inputs:
       confirm_public:
