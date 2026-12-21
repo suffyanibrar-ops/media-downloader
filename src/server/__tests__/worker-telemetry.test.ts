@@ -21,13 +21,19 @@ describe("post-commit telemetry failures", () => {
   it("preserves ready and completed jobs when health-event inserts fail", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "medialift-telemetry-test-"));
     const previousEnv = new Map(ENV_KEYS.map((key) => [key, process.env[key]]));
+    const localPython = path.resolve(".venv/bin/python");
+    // Web CI installs Node only. Respect a configured interpreter, use a
+    // developer virtualenv when present, and otherwise use the system Python.
+    const pythonBin =
+      process.env.MEDIA_PYTHON_BIN?.trim() ||
+      (fs.existsSync(localPython) ? localPython : process.platform === "win32" ? "python" : "python3");
     const values: Record<(typeof ENV_KEYS)[number], string> = {
       SQLITE_DATABASE_PATH: path.join(tempDir, "medialift.sqlite"),
       MEDIA_STORAGE_DIR: path.join(tempDir, "jobs"),
       MEDIA_RUNTIME_DIR: path.join(tempDir, "runtime"),
       MEDIA_SERVICES_DIR: path.resolve("tests/fixtures/e2e-stub"),
       MEDIA_PYDEPS_DIR: path.resolve("tests/fixtures/e2e-stub"),
-      MEDIA_PYTHON_BIN: path.resolve(".venv/bin/python"),
+      MEDIA_PYTHON_BIN: pythonBin,
       MEDIA_WORKER_DISABLED: "1",
       CLIENT_HASH_SALT: "telemetry-test-salt",
     };
