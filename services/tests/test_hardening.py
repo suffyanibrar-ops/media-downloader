@@ -539,6 +539,57 @@ def test_native_download_uses_refreshed_entry_without_extracting_page_twice(monk
     assert entry["title"] == "Refreshed entry"
 
 
+def test_direct_image_delivery_uses_inspected_format_not_url_extension(monkeypatch, settings, tmp_path):
+    payload = b"\x89PNG\r\n\x1a\n" + b"deterministic_png" * 8
+
+    def fake_download(url, job_dir, *, stem, expected_ext, settings, progress):
+        path = job_dir / f"{stem}.{expected_ext}"
+        path.write_bytes(payload)
+        return path
+
+    monkeypatch.setattr(extractors, "download_direct", fake_download)
+    monkeypatch.setattr(
+        extractors,
+        "probe_image",
+        lambda path, settings: {
+            "verified": True,
+            "container": "png_pipe",
+            "videoCodec": "png",
+            "width": 1400,
+            "height": 800,
+            "sizeBytes": path.stat().st_size,
+            "hasVideo": True,
+            "hasAudio": False,
+        },
+    )
+    settings = dataclasses.replace(settings, ffmpeg="/test/ffmpeg", ffprobe="/test/ffprobe")
+    entry = {
+        "title": "Document post",
+        "formats": [
+            {
+                "format_id": "og-0",
+                "url": "https://media.example/document-without-extension",
+                "ext": "jpg",
+                "width": 1400,
+                "height": 800,
+            }
+        ],
+    }
+    option = {"selector": "og-0", "kind": "image"}
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+
+    outcome = YouTubeAdapter()._execute_direct_download(
+        option, entry, job_dir, settings, lambda event: None
+    )
+
+    assert outcome.stored_path.read_bytes() == payload
+    assert outcome.stored_path.suffix == ".png"
+    assert outcome.display_name.endswith(".png")
+    assert outcome.mime_type == "image/png"
+    assert outcome.container == "png"
+
+
 def test_fetch_preserves_streaming_size_error_through_ytdlp_wrapping(monkeypatch, settings, validated, tmp_path):
     class FakeErrors(Exception):
         pass

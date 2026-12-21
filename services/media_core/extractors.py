@@ -618,6 +618,19 @@ class YtDlpAdapter:
         progress({"stage": "processing", "indeterminate": True, "detail": "Verifying the output file"})
         if kind == "image":
             output_info = probe_image(final_path, settings) if settings.has_ffmpeg else _image_fallback(final_path)
+            detected_ext = _detected_image_ext(final_path, output_info)
+            if detected_ext is None:
+                final_path.unlink(missing_ok=True)
+                raise MediaError(
+                    ErrorCode.FFMPEG_FAILURE,
+                    message="The downloaded image format could not be verified.",
+                    detail=f"unrecognized image codec {output_info.get('videoCodec')!r}",
+                )
+            if detected_ext != ext:
+                corrected_path = final_path.with_suffix(f".{detected_ext}")
+                final_path.replace(corrected_path)
+                final_path = corrected_path
+                ext = detected_ext
         elif settings.has_ffmpeg:
             output_info = describe(final_path, settings)
         else:
@@ -1417,6 +1430,43 @@ def _pick_produced_file(dest: Path) -> Path | None:
     if not candidates:
         return None
     return max(candidates, key=lambda p: p.stat().st_size)
+
+
+def _detected_image_ext(path: Path, output_info: dict[str, Any]) -> str | None:
+    """Return the real still-image extension, never the URL's guessed suffix."""
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(64)
+    except OSError:
+        return None
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "webp"
+    if head.startswith(b"BM"):
+        return "bmp"
+    if head.startswith((b"II*\x00", b"MM\x00*")):
+        return "tiff"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brands = {head[8:12], *(head[offset:offset + 4] for offset in range(16, len(head) - 3, 4))}
+        if brands & {b"avif", b"avis"}:
+            return "avif"
+        if brands & {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs"}:
+            return "heic"
+        return None
+    codec = str(output_info.get("videoCodec") or "").lower()
+    return {
+        "png": "png",
+        "mjpeg": "jpg",
+        "gif": "gif",
+        "webp": "webp",
+        "bmp": "bmp",
+        "tiff": "tiff",
+    }.get(codec)
 
 
 def _mime_for(ext: str, kind: str) -> str:

@@ -225,11 +225,12 @@ def _probe_ok(_ffprobe: str, path: Path):
 
 
 class _FakeClient:
-    def __init__(self, payload: bytes):
+    def __init__(self, payload: bytes, content_type: str = "image/png"):
         self.payload = payload
+        self.content_type = content_type
 
     def call(self, *_args, **_kwargs):
-        return 200, {"content-type": "image/png", "content-disposition": "attachment; filename=\"x.png\""}, self.payload
+        return 200, {"content-type": self.content_type, "content-disposition": "attachment; filename=\"x.png\""}, self.payload
 
 
 def test_verify_download_requires_matching_stored_and_endpoint_bytes(tmp_path, monkeypatch):
@@ -253,6 +254,26 @@ def test_verify_download_requires_matching_stored_and_endpoint_bytes(tmp_path, m
     assert changed["result"] == "failed_verification"
     assert changed["checks"]["endpointMatchesStored"] is False
     assert changed["checks"]["apiReportedSizeMatches"] is False
+
+
+def test_verify_download_rejects_png_bytes_mislabeled_as_jpeg(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "probe_file", _probe_ok)
+    job_id = "12345678-1234-4234-8234-123456789abc"
+    root = tmp_path / "jobs"
+    stored = root / job_id / "download-1" / "image.png"
+    stored.parent.mkdir(parents=True)
+    payload = b"\x89PNG\r\n\x1a\n" + b"synthetic-harness-test"
+    stored.write_bytes(payload)
+    database = tmp_path / "jobs.sqlite"
+    _verification_db(database, stored, len(payload))
+    full = {"job": {"file": {"sizeBytes": len(payload), "info": {"verified": True}}}}
+
+    mislabeled = live.verify_download(
+        _FakeClient(payload, "image/jpeg"), job_id, "token", full, database, root, "ffprobe"
+    )
+
+    assert mislabeled["result"] == "failed_verification"
+    assert mislabeled["checks"]["mimeMatchesInspectedMedia"] is False
 
 
 def test_extraction_wait_timeout_is_harness_error_and_cancels_active_job(tmp_path, monkeypatch):

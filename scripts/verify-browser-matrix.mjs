@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { chromium } from "@playwright/test";
+import { magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
 
 const reportPath = process.env.REAL_MEDIA_MATRIX_REPORT;
 const baseUrl = process.env.E2E_BASE_URL ?? "http://127.0.0.1:3100";
@@ -265,18 +266,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     "-show_entries", "format=format_name,size,duration:stream=codec_type,codec_name,width,height",
     "-of", "json", filePath,
   ], { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
-  return { kind: "media", ...JSON.parse(output) };
-}
-
-function mimeMatchesInspected(mimeType, inspected, mediaType) {
-  const mime = String(mimeType ?? "").split(";", 1)[0].toLowerCase();
-  if (inspected.kind === "zip") return mime === "application/zip" || mime === "application/octet-stream";
-  if (inspected.kind === "pdf") return mime === "application/pdf";
-  const types = new Set((inspected.streams ?? []).map((stream) => stream.codec_type));
-  if (mediaType === "image") return mime.startsWith("image/") && types.has("video") && !types.has("audio");
-  if (mediaType === "video") return mime.startsWith("video/") && types.has("video");
-  if (mediaType === "audio") return mime.startsWith("audio/") && types.has("audio") && !types.has("video");
-  return false;
+  return { kind: "media", magicType: magicType(bytes), ...JSON.parse(output) };
 }
 
 function downloadLengthsConsistent(responses, byteSize) {
