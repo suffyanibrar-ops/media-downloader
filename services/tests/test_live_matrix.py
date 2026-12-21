@@ -1,0 +1,172 @@
+"""Unit tests for the manual live-matrix reporter, not provider evidence.
+
+Real provider acceptance is established only by scripts/verify-live-matrix.py
+against a running deployment. These tests use synthetic bytes solely to check
+report bookkeeping, redaction, format selection and byte-comparison logic.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sqlite3
+from pathlib import Path
+from urllib.parse import unquote
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("verify_live_matrix", ROOT / "scripts" / "verify-live-matrix.py")
+assert SPEC and SPEC.loader
+live = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(live)
+
+
+def test_safe_url_removes_tracking_and_signed_parameters():
+    assert live.safe_url("https://www.youtube.com/watch?v=jNQXAC9IVRw&utm_source=x") == (
+        "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    )
+    assert live.safe_url("https://cdn.example/video.mp4?sig=secret&exp=999") == "https://cdn.example/video.mp4"
+    assert live.safe_url("file:///etc/passwd") == "<invalid-url>"
+
+
+def test_safe_detail_redacts_urls_and_long_tokens():
+    detail = live.safe_detail("GET https://cdn.example/x?sig=abcdef failed token " + "A" * 60)
+    assert "https://" not in detail
+    assert "A" * 60 not in detail
+    assert "<redacted-url>" in detail
+    assert "<redacted-token>" in detail
+
+
+def test_magic_and_html_detection_do_not_use_filename():
+    assert live.magic_type(b"\x89PNG\r\n\x1a\n" + b"x" * 20) == "png"
+    assert live.magic_type(b"\xff\xd8\xff\xe0" + b"x" * 20) == "jpeg"
+    assert live.magic_type(b"RIFF\x00\x00\x00\x00WEBP" + b"x" * 20) == "webp"
+    assert live.looks_like_html(b"  <!DOCTYPE html><title>error</title>")
+    assert not live.looks_like_html(b"\x89PNG\r\n\x1a\n" + b"x" * 20)
+
+
+def test_choose_format_uses_only_server_options_and_prefers_best():
+    media = {
+        "formats": [{"id": "p18", "kind": "video"}, {"id": "best", "kind": "video"}],
+        "items": [],
+    }
+    assert live.choose_format(media)["id"] == "best"
+    gallery = {
+        "formats": [{"id": "wrong-top-level", "kind": "image"}],
+        "items": [
+            {"index": 4, "formats": [{"id": "image-4", "kind": "image", "itemIndex": 4}]},
+            {"index": 8, "formats": [{"id": "image-8", "kind": "image", "itemIndex": 8}]},
+        ],
+    }
+    assert live.choose_format(gallery)["id"] == "image-4"
+    assert live.choose_format({"formats": [], "items": []}) is None
+
+
+def test_format_rows_keep_original_gallery_index():
+    media = {"formats": [], "items": [{"index": 7, "formats": [{"id": "image", "label": "Original"}]}]}
+    assert live.format_rows(media)[0]["itemIndex"] == 7
+
+
+def test_summary_separates_metadata_extraction_from_verified_download():
+    cases = [
+        {"caseId": "ok", "extractionResult": "success", "downloadResult": "success"},
+        {"caseId": "metadata", "extractionResult": "success", "downloadResult": "failed", "failureCategory": "download:TIMEOUT"},
+        {
+            "caseId": "unsupported",
+            "extractionResult": "rejected",
+            "downloadResult": "not_attempted",
+            "failureCategory": "extraction:UNSUPPORTED_PLATFORM",
+            "extractionError": {"code": "UNSUPPORTED_PLATFORM"},
+        },
+        {
+            "caseId": "restricted",
+            "extractionResult": "failed",
+            "downloadResult": "not_attempted",
+            "failureCategory": "extraction:FACEBOOK_MEDIA_NOT_FOUND",
+            "extractionError": {"code": "FACEBOOK_MEDIA_NOT_FOUND"},
+        },
+    ]
+    totals = live.summarize(cases)
+    assert totals["cases"] == 4
+    assert totals["successfulExtractions"] == 2
+    assert totals["successfulDownloads"] == 1
+    assert totals["failedExtractions"] == 2
+    assert totals["failedDownloadsAmongSuccessfulExtractions"] == 1
+    assert totals["unsupportedMediaTypes"] == 1
+    assert totals["failureCategories"]["download"] == {"TIMEOUT": 1}
+    assert [row["caseId"] for row in totals["knownRestrictions"]] == ["restricted"]
+
+
+def test_annotation_escapes_workflow_command_data():
+    encoded = live.annotation("error", "case", {"detail": "100%\n::error::forged"})
+    assert encoded.count("\n") == 0
+    assert "%25" in encoded
+    assert "\\n" in encoded
+    assert json.loads(unquote(encoded.split("::", 2)[2]))["detail"] == "100%\n::error::forged"
+
+
+def _verification_db(path: Path, stored: Path, size: int) -> None:
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "CREATE TABLE media_jobs (id TEXT, status TEXT, media TEXT, error_code TEXT, error_message TEXT, "
+            "error_detail TEXT, stored_path TEXT, file_size INTEGER, mime_type TEXT, output_info TEXT, "
+            "attempts INTEGER, download_attempts INTEGER)"
+        )
+        connection.execute(
+            "INSERT INTO media_jobs (id, status, stored_path, file_size, mime_type, attempts, download_attempts) "
+            "VALUES (?, 'completed', ?, ?, 'image/png', 1, 1)",
+            (stored.parent.parent.name, str(stored), size),
+        )
+
+
+def _probe_ok(_ffprobe: str, path: Path):
+    return {
+        "ok": True,
+        "container": "png_pipe",
+        "durationSeconds": None,
+        "sizeBytes": path.stat().st_size,
+        "streamTypes": ["video"],
+        "codecs": ["png"],
+        "width": 1,
+        "height": 1,
+        "error": None,
+    }
+
+
+class _FakeClient:
+    def __init__(self, payload: bytes):
+        self.payload = payload
+
+    def call(self, *_args, **_kwargs):
+        return 200, {"content-type": "image/png", "content-disposition": "attachment; filename=\"x.png\""}, self.payload
+
+
+def test_verify_download_requires_matching_stored_and_endpoint_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "probe_file", _probe_ok)
+    job_id = "12345678-1234-4234-8234-123456789abc"
+    root = tmp_path / "jobs"
+    stored = root / job_id / "download-1" / "image.png"
+    stored.parent.mkdir(parents=True)
+    payload = b"\x89PNG\r\n\x1a\n" + b"synthetic-harness-test"
+    stored.write_bytes(payload)
+    database = tmp_path / "jobs.sqlite"
+    _verification_db(database, stored, len(payload))
+    full = {"job": {"file": {"sizeBytes": len(payload), "info": {"verified": True}}}}
+
+    matched = live.verify_download(_FakeClient(payload), job_id, "token", full, database, root, "ffprobe")
+    assert matched["result"] == "success", matched
+    assert all(matched["checks"].values())
+    assert matched["stored"]["sha256"] == matched["endpoint"]["sha256"]
+
+    changed = live.verify_download(_FakeClient(payload + b"changed"), job_id, "token", full, database, root, "ffprobe")
+    assert changed["result"] == "failed_verification"
+    assert changed["checks"]["endpointMatchesStored"] is False
+    assert changed["checks"]["apiReportedSizeMatches"] is False
+
+
+def test_default_matrix_covers_required_and_currently_supported_platforms():
+    ids = {case["id"] for case in live.DEFAULT_CASES}
+    assert {
+        "facebook_photo", "facebook_multi_photo", "facebook_video", "facebook_reel", "facebook_required_share",
+        "instagram_post", "instagram_reel", "tiktok_video", "youtube_video", "pinterest_pin", "linkedin_post",
+    } <= ids
+    share = next(case for case in live.DEFAULT_CASES if case["id"] == "facebook_required_share")
+    assert share["url"] == "https://www.facebook.com/share/p/1Mgke8vaG8/"
