@@ -94,10 +94,20 @@ jobs:
       - name: Install browser
         run: npx playwright install --with-deps chromium
       - name: Deployment self-check and Playwright
-        run: E2E_SKIP_BUILD=1 E2E_PORT=3000 E2E_VERIFY_DEPLOYMENT=1 npm run test:browser
-      - name: Server log (on failure)
-        if: failure()
-        run: tail -100 /tmp/e2e-medialift-browser/server.log
+        run: |
+          mkdir -p .runtime
+          status=0
+          E2E_SKIP_BUILD=1 E2E_PORT=3000 E2E_VERIFY_DEPLOYMENT=1 npm run test:browser > .runtime/browser.log 2>&1 || status=$?
+          cat .runtime/browser.log
+          if [ "$status" -ne 0 ]; then
+            node scripts/emit-log-annotations.mjs .runtime/browser.log "Browser E2E diagnostics"
+            if [ -f /tmp/e2e-medialift-browser/server.log ]; then
+              tail -100 /tmp/e2e-medialift-browser/server.log > .runtime/browser-server.log
+              cat .runtime/browser-server.log
+              node scripts/emit-log-annotations.mjs .runtime/browser-server.log "Browser server diagnostics"
+            fi
+          fi
+          exit "$status"
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
