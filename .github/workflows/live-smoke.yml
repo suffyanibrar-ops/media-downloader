@@ -2,8 +2,8 @@ name: Live platform smoke (manual / weekly)
 
 # These checks contact external platforms. They are deliberately NOT part of CI
 # on every commit: they are slow, rate-limit sensitive, and upstream platforms
-# change without notice. The Pinterest short-link job is manual-only and tests
-# metadata extraction, not file downloading.
+# change without notice. The Pinterest short-link job is manual-only, defaults to
+# metadata extraction, and requires separate confirmation for one file download.
 on:
   workflow_dispatch:
     inputs:
@@ -22,6 +22,11 @@ on:
         required: true
       confirm_public:
         description: "Confirm the Pinterest URL is public/owner-authorized; no login or bypass is used"
+        type: boolean
+        default: false
+        required: true
+      confirm_download:
+        description: "Additionally authorize one selected-format download; media is verified, hashed and deleted"
         type: boolean
         default: false
         required: true
@@ -88,7 +93,7 @@ jobs:
           fi
 
   pinterest-live:
-    name: Pinterest short-link metadata (manual only)
+    name: Pinterest short-link live check (manual only)
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.pinterest_only == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -111,15 +116,20 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Install pinned engine dependencies
         run: pip install -r services/requirements-runtime.txt
-      - name: Resolve and extract one public Pin
+      - name: Resolve, extract and optionally download one public Pin
         env:
           CONFIRM_PUBLIC: ${{ inputs.confirm_public }}
+          CONFIRM_DOWNLOAD: ${{ inputs.confirm_download }}
           PINTEREST_SHORT_URL: ${{ inputs.pinterest_short_url }}
           PYTHONPATH: ${{ github.workspace }}/services
           MEDIA_STORAGE_DIR: ${{ github.workspace }}/.runtime/tmp/pinterest-live
         run: |
           status=0
-          python3 scripts/test-pinterest-live.py --json-out pinterest-live.json || status=$?
+          args=(--json-out pinterest-live.json)
+          if [ "$CONFIRM_DOWNLOAD" = "true" ]; then
+            args+=(--download)
+          fi
+          python3 scripts/test-pinterest-live.py "${args[@]}" || status=$?
           if [ -f pinterest-live.json ]; then
             {
               echo "### Pinterest live metadata"
