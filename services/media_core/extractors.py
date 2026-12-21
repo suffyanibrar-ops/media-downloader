@@ -153,7 +153,9 @@ def ytdlp_base_options(
         "consoletitle": False,
         "restrictfilenames": True,
         "windowsfilenames": False,
-        "trim_file_name": 60,
+        # Output names are service-generated; yt-dlp's trim_file_name limits the
+        # entire absolute path and can truncate deep job directories.
+        "trim_file_name": False,
         "nopart": False,
         "overwrites": True,
         "concurrent_fragment_downloads": 1,
@@ -904,10 +906,16 @@ class YtDlpAdapter:
                     # the freshly resolved entry from download() above.
                     ydl.download([validated.url])
                 else:
-                    # process_ie_result selects the requested format from these
-                    # fresh URLs. A deep copy keeps pair downloads independent
-                    # and prevents yt-dlp's in-place processing mutating metadata.
-                    ydl.process_ie_result(copy.deepcopy(entry), download=True)
+                    # extract_info(download=False) may already have selected a
+                    # default pair. Reusing its requested_formats while selecting
+                    # one explicit stream makes yt-dlp concatenate both URLs.
+                    # Re-select from the preserved formats with fresh state; keep
+                    # every format URL, header, cookie and fragment intact.
+                    download_entry = copy.deepcopy(entry)
+                    if download_entry.get("formats") is not None:
+                        download_entry.pop("requested_formats", None)
+                        download_entry.pop("requested_downloads", None)
+                    ydl.process_ie_result(download_entry, download=True)
         except errors as exc:
             if size_error is not None:
                 raise size_error from exc

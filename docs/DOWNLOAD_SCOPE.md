@@ -5,7 +5,7 @@ Last reviewed: 2026-12-18.
 ## Short answer
 
 The current application is a hardened downloader for **individual public or owner-authorized URLs**
-on an explicit five-platform allowlist. It is **not** a universal downloader for every image, post,
+on an explicit six-platform allowlist. It is **not** a universal downloader for every image, post,
 video, profile or platform, and it does not bypass access controls or platform restrictions.
 
 There is **no production URL** in this workspace. Committing code to GitHub does not deploy it, and a

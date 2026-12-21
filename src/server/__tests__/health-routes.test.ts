@@ -11,6 +11,7 @@ vi.mock("@/server/jobs", () => ({ platformHealthSummary: mocks.health }));
 import { GET as capabilities } from "@/app/api/capabilities/route";
 import { GET as platformHealth } from "@/app/api/v1/health/platforms/route";
 import type { EngineCapabilities } from "@/server/engine";
+import { PLATFORM_LIST } from "@/lib/platforms";
 
 const ENGINE: EngineCapabilities = {
   engine: "yt-dlp",
@@ -39,6 +40,36 @@ afterEach(() => {
 });
 
 describe("health failure reporting", () => {
+  it("advertises the same six platforms as the UI registry", async () => {
+    mocks.engine.mockResolvedValue(ENGINE);
+    mocks.health.mockResolvedValue([]);
+
+    const response = await capabilities();
+    const body = await response.json();
+
+    expect(PLATFORM_LIST.map((platform) => platform.key)).toEqual([
+      "youtube",
+      "instagram",
+      "facebook",
+      "linkedin",
+      "tiktok",
+      "pinterest",
+    ]);
+    expect(body.platforms).toEqual(
+      PLATFORM_LIST.map((platform) => ({
+        key: platform.key,
+        label: platform.name,
+        urlHosts: platform.urlHosts,
+      })),
+    );
+    expect(body.platforms).toHaveLength(6);
+    expect(body.platforms.find((platform: { key: string }) => platform.key === "tiktok")).toMatchObject({
+      label: "TikTok",
+      urlHosts: ["tiktok.com"],
+    });
+    expect(body.platforms.find((platform: { key: string }) => platform.key === "linkedin")?.urlHosts).toContain("lnkd.in");
+  });
+
   it("returns platform aggregates when both dependencies work", async () => {
     mocks.engine.mockResolvedValue(ENGINE);
     mocks.health.mockResolvedValue([]);

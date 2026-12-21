@@ -6,6 +6,7 @@ export type PlatformMeta = {
   name: string;
   href: string;
   host: string;
+  urlHosts: string[];
   tagline: string;
   blurb: string;
   supports: string[];
@@ -20,6 +21,7 @@ export const PLATFORM_LIST: PlatformMeta[] = [
     name: "YouTube",
     href: "/youtube",
     host: "youtube.com · youtu.be",
+    urlHosts: ["youtube.com", "youtu.be", "youtube-nocookie.com"],
     tagline: "Videos, Shorts and playlists",
     blurb:
       "Public videos and Shorts, at the resolutions YouTube actually publishes. Separate video and audio streams are merged with FFmpeg using stream copy, so nothing is re-encoded unless you ask for it.",
@@ -43,6 +45,7 @@ export const PLATFORM_LIST: PlatformMeta[] = [
     name: "Instagram",
     href: "/instagram",
     host: "instagram.com",
+    urlHosts: ["instagram.com"],
     tagline: "Public Reels, videos and carousels",
     blurb:
       "Public Reels, video posts, image posts and carousels when Instagram serves them to a signed-out request. Every item of a carousel keeps its own format list and its own download action.",
@@ -65,6 +68,7 @@ export const PLATFORM_LIST: PlatformMeta[] = [
     name: "Facebook",
     href: "/facebook",
     host: "facebook.com · fb.watch",
+    urlHosts: ["facebook.com", "fb.watch", "fb.com", "fb.me"],
     tagline: "Videos, Reels, photos and public posts",
     blurb:
       "Public videos and Reels are read by yt-dlp's maintained Facebook extractors. Public photo and text+media posts can use the link-preview metadata the page itself publishes. Anything behind a sign-in wall is reported, never worked around.",
@@ -90,6 +94,7 @@ export const PLATFORM_LIST: PlatformMeta[] = [
     name: "LinkedIn",
     href: "/linkedin",
     host: "linkedin.com · lnkd.in/p",
+    urlHosts: ["linkedin.com", "lnkd.in"],
     tagline: "Public posts and native video",
     blurb:
       "Public LinkedIn posts are handled as a signed-out visitor would see them: native video through the LinkedIn extractor, and image or article posts through the page's link-preview metadata. Posts LinkedIn hides behind its sign-in wall are refused honestly.",
@@ -113,6 +118,7 @@ export const PLATFORM_LIST: PlatformMeta[] = [
     name: "TikTok",
     href: "/tiktok",
     host: "tiktok.com",
+    urlHosts: ["tiktok.com"],
     tagline: "Public single-video permalinks",
     blurb:
       "Canonical public TikTok video links are handled by the maintained yt-dlp extractor when TikTok serves them to a signed-out request. Profiles, photos, LIVE and unresolved short links are refused rather than guessed.",
@@ -134,6 +140,7 @@ export const PLATFORM_LIST: PlatformMeta[] = [
     name: "Pinterest",
     href: "/pinterest",
     host: "pinterest.com · pin.it",
+    urlHosts: ["pinterest.com", "pin.it"],
     tagline: "Image Pins and video Pins",
     blurb:
       "Image Pins, video Pins and Pins with multiple media items. The Pin is resolved first: if it only links somewhere else, we say so instead of inventing a file.",
