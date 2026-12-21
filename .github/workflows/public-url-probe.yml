@@ -1,0 +1,74 @@
+name: Anonymous public URL browser probe (manual only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      public_url:
+        description: "Supported public/owner-authorized provider URL; no login or bypass is used"
+        type: string
+        required: true
+      confirm_public:
+        description: "Confirm anonymous public/owner-authorized diagnostic access"
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Real Chromium public-page access evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Require public-content confirmation
+        env:
+          CONFIRM_PUBLIC: ${{ inputs.confirm_public }}
+        run: |
+          if [ "$CONFIRM_PUBLIC" != "true" ]; then
+            echo "Refusing provider access without explicit public/owner-authorized confirmation."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install application dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Install real Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Capture anonymous provider access
+        env:
+          CONFIRM_PUBLIC: ${{ inputs.confirm_public }}
+          PUBLIC_URL: ${{ inputs.public_url }}
+          PROBE_OUTPUT_DIR: ${{ github.workspace }}/.runtime/public-url-probe
+        run: node scripts/probe-public-page.mjs
+      - name: Emit compact evidence annotation
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path('.runtime/public-url-probe/evidence.json')
+          if not path.exists():
+              raise SystemExit(0)
+          report = json.loads(path.read_text(encoding='utf-8'))
+          compact = {key: report.get(key) for key in (
+              'submittedUrl', 'browserVersion', 'navigation', 'finalUrl', 'title',
+              'chain', 'accessMarkers', 'requestFailures', 'harnessError'
+          ) if report.get(key) is not None}
+          compact['bodyExcerpt'] = (report.get('bodyText') or '')[:500]
+          encoded = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
+          encoded = encoded.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print(f'::notice title=Anonymous Chromium URL probe::{encoded}')
+          PY
+      - name: Upload screenshots, log, and trace
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: anonymous-url-probe
+          path: .runtime/public-url-probe
+          retention-days: 14
+          if-no-files-found: ignore
