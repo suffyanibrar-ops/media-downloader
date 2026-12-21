@@ -21,6 +21,12 @@ from media_core.platforms import Platform, normalize_url
         ("https://www.instagram.com/p/AbCdEf12345/", "https://www.instagram.com/p/AbCdEf12345/", "post"),
         ("https://www.pinterest.com/pin/123456789012345678/", "https://www.pinterest.com/pin/123456789012345678/", "pin"),
         ("https://de.pinterest.com/pin/1234567890/", "https://www.pinterest.com/pin/1234567890/", "pin"),
+        ("https://pinterest.co.uk/pin/1234567890/", "https://www.pinterest.com/pin/1234567890/", "pin"),
+        (
+            "https://www.pinterest.com/pin/blue-lagoon--2885187256207927/",
+            "https://www.pinterest.com/pin/2885187256207927/",
+            "pin",
+        ),
         # --- Facebook ---
         ("https://www.facebook.com/watch/?v=10153231379946729", "https://www.facebook.com/watch/?v=10153231379946729", "video"),
         ("https://www.facebook.com/watch?v=10153231379946729&ref=sharing", "https://www.facebook.com/watch/?v=10153231379946729", "video"),
@@ -28,6 +34,7 @@ from media_core.platforms import Platform, normalize_url
         ("https://m.facebook.com/reel/1943984979901727/?ref=1", "https://www.facebook.com/reel/1943984979901727/", "video"),
         ("https://fb.watch/abc123XYZ/", "https://fb.watch/abc123XYZ/", "video"),
         ("https://www.facebook.com/share/r/AbCd1234/", "https://www.facebook.com/share/r/AbCd1234/", "video"),
+        ("https://www.facebook.com/share/p/1Mgke8vaG8/", "https://www.facebook.com/share/p/1Mgke8vaG8/", "post"),
         ("https://www.facebook.com/nasa/videos/10153231379946729/", "https://www.facebook.com/nasa/videos/10153231379946729/", "video"),
         (
             "https://www.facebook.com/lidlbulgaria/posts/pfbid0MW5S6ETQoHH2i63SNLUwdG7SoeKyrQvvHz1zh4MyGKxzgR3RwHepLS43wVPeS49Rl?rdid=1",
@@ -129,6 +136,46 @@ def test_pin_it_short_links_are_resolved_and_revalidated(settings, monkeypatch):
     result = normalize_url("https://pin.it/AbCdEf123", settings)
     assert result.platform is Platform.PINTEREST
     assert result.url == "https://www.pinterest.com/pin/987654321098765432/"
+
+
+@pytest.mark.parametrize("code", ["AbCdEf123", "L5_GtHW", "abc-def12"])
+def test_pin_it_short_link_code_shapes(settings, monkeypatch, code):
+    from media_core import platforms
+
+    monkeypatch.setattr(
+        platforms,
+        "resolve_redirects",
+        lambda url, is_allowed_host, max_hops=5: "https://www.pinterest.com/pin/987654321098765432/",
+    )
+    result = normalize_url(f"https://pin.it/{code}", settings)
+    assert result.url == "https://www.pinterest.com/pin/987654321098765432/"
+
+
+@pytest.mark.parametrize("code", ["abc", "abc!", "AbCdEf123/extra"])
+def test_invalid_pin_it_codes_are_rejected_before_network(settings, monkeypatch, code):
+    from media_core import platforms
+
+    def unexpected_network(*args, **kwargs):
+        raise AssertionError("invalid short codes must not reach the network")
+
+    monkeypatch.setattr(platforms, "resolve_redirects", unexpected_network)
+    with pytest.raises(MediaError) as excinfo:
+        normalize_url(f"https://pin.it/{code}", settings)
+    assert excinfo.value.code == ErrorCode.INVALID_URL
+
+
+def test_unresolved_pin_it_link_has_an_actionable_error(settings, monkeypatch):
+    from media_core import platforms
+
+    monkeypatch.setattr(
+        platforms,
+        "resolve_redirects",
+        lambda url, is_allowed_host, max_hops=5: url,
+    )
+    with pytest.raises(MediaError) as excinfo:
+        normalize_url("https://pin.it/AbCdEf123", settings)
+    assert excinfo.value.code == ErrorCode.CONTENT_UNAVAILABLE
+    assert "full pinterest.com/pin" in excinfo.value.to_public_dict()["message"]
 
 
 def test_extra_allowlisted_hosts_use_the_generic_adapter(settings):

@@ -165,44 +165,126 @@ def check_url(raw: str, *, resolve_dns: bool = True) -> CheckedUrl:
 
 
 def _request_redirect(url: str, timeout: float = 8.0) -> str | None:
-    """Single hop redirect probe. Returns the Location header, if any."""
+    """Probe one hop with HEAD, then GET, using a fresh connection for each.
+
+    A HEAD response without ``Location`` is not proof that GET will not redirect.
+    Network and HTTP failures remain structured errors instead of being collapsed
+    into a misleading "invalid URL" result.
+    """
     parts = urlsplit(url)
     host = normalize_host(parts.hostname or "")
     connection_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    connection = connection_cls(host, parts.port, timeout=timeout)
     target = parts.path or "/"
     if parts.query:
         target = f"{target}?{parts.query}"
     headers = {"User-Agent": "Mozilla/5.0 (compatible; MediaLiftLinkResolver/1.0)", "Accept": "*/*"}
-    try:
-        for method, extra in (("HEAD", {}), ("GET", {"Range": "bytes=0-0"})):
-            try:
-                connection.request(method, target, headers={**headers, **extra})
-                response = connection.getresponse()
-                location = response.getheader("location")
-                response.read(0)
-                if response.status in (301, 302, 303, 307, 308) and location:
-                    return location
-                return None
-            except (http.client.HTTPException, OSError):
-                continue
-        return None
-    finally:
-        connection.close()
+    last_status: int | None = None
+    last_failure: tuple[str, str] | None = None
+
+    for method, extra in (("HEAD", {}), ("GET", {"Range": "bytes=0-0"})):
+        connection = connection_cls(host, parts.port, timeout=timeout)
+        response = None
+        try:
+            connection.request(method, target, headers={**headers, **extra})
+            response = connection.getresponse()
+            last_status = response.status
+            last_failure = None
+            location = response.getheader("location")
+            if response.status in (301, 302, 303, 307, 308) and location:
+                return location
+            # Do not amplify definitive refusals or server/rate-limit failures.
+            # HEAD 403/405 can still receive the normal public GET fallback.
+            if response.status in (401, 404, 410, 429) or response.status >= 500:
+                break
+        except socket.timeout as exc:
+            last_status = None
+            last_failure = ("timeout", f"{method}: {type(exc).__name__}: {exc}")
+        except (http.client.HTTPException, OSError) as exc:
+            last_status = None
+            last_failure = ("network", f"{method}: {type(exc).__name__}: {exc}")
+        finally:
+            if response is not None:
+                response.close()
+            connection.close()
+
+    if last_failure is not None:
+        kind, detail = last_failure
+        if kind == "timeout":
+            raise MediaError(
+                ErrorCode.TIMEOUT,
+                message="The short-link request took too long. Try again.",
+                detail=detail[:1200],
+                retryable=True,
+            )
+        raise MediaError(
+            ErrorCode.SERVICE_UNAVAILABLE,
+            message="We could not reach the short-link service. Try again shortly.",
+            detail=detail[:1200],
+            retryable=True,
+        )
+
+    status = last_status
+    if status == 401:
+        raise MediaError(
+            ErrorCode.LOGIN_REQUIRED,
+            message="This short link requires a signed-in session, which we do not collect or reuse.",
+            detail="short-link HTTP 401",
+        )
+    if status == 403:
+        raise MediaError(
+            ErrorCode.CONTENT_UNAVAILABLE,
+            message=(
+                "The platform refused to resolve this short link from this server. "
+                "Open it in your browser and use the full canonical URL instead."
+            ),
+            detail="short-link HTTP 403; no access-control bypass attempted",
+        )
+    if status in (404, 410):
+        raise MediaError(
+            ErrorCode.CONTENT_UNAVAILABLE,
+            message="That short link is expired or no longer available.",
+            detail=f"short-link HTTP {status}",
+        )
+    if status == 429:
+        raise MediaError(ErrorCode.RATE_LIMITED, detail="short-link HTTP 429", retryable=True)
+    if status is not None and status >= 400:
+        raise MediaError(
+            ErrorCode.SERVICE_UNAVAILABLE,
+            message=f"The short-link service returned HTTP {status}. Try again shortly.",
+            detail=f"short-link HTTP {status}",
+            retryable=True,
+        )
+    return None
 
 
-def resolve_redirects(url: str, *, is_allowed_host, max_hops: int = MAX_REDIRECT_HOPS) -> str:
-    """Follow redirects manually, revalidating host/scheme/DNS on every hop."""
-    current = check_url(url).url
+def resolve_redirects(
+    url: str,
+    *,
+    is_allowed_host,
+    max_hops: int = MAX_REDIRECT_HOPS,
+    stop_when=None,
+) -> str:
+    """Follow redirects manually, revalidating host/scheme/DNS on every hop.
+
+    The host allowlist is checked before every DNS lookup, including the initial
+    URL and each redirect target. An optional ``stop_when`` predicate can return
+    a validated redirect target without probing that target; it never bypasses
+    the host allowlist or public-DNS check.
+    """
+    current = check_url(url, resolve_dns=False).url
     for _ in range(max_hops):
         if not is_allowed_host(urlsplit(current).hostname or ""):
             raise MediaError(ErrorCode.BLOCKED_HOST, detail=f"redirect host not allowlisted: {current}")
+        current = check_url(current).url
         location = _request_redirect(current)
         if not location:
             return current
-        next_url = urljoin(current, location)
-        checked = check_url(next_url)
+        checked = check_url(urljoin(current, location), resolve_dns=False)
         if not is_allowed_host(checked.host):
             raise MediaError(ErrorCode.BLOCKED_HOST, detail=f"redirect target not allowlisted: {checked.host}")
         current = checked.url
+        if stop_when is not None and stop_when(current):
+            # The target has passed structural and host-allowlist checks. Resolve
+            # its DNS now, but do not send it another HTTP request unnecessarily.
+            return check_url(current).url
     raise MediaError(ErrorCode.INVALID_URL, message="That short link redirects too many times.", detail="redirect loop")
