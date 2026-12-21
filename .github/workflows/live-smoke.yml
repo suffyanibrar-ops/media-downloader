@@ -118,6 +118,52 @@ jobs:
           PUBLIC_URL: ${{ inputs.browser_probe_url }}
           PROBE_OUTPUT_DIR: ${{ github.workspace }}/.runtime/public-url-probe
         run: node scripts/probe-public-page.mjs
+      - name: Measure signed-out Python HTML
+        if: ${{ inputs.confirm_public == true }}
+        env:
+          PUBLIC_URL: ${{ inputs.browser_probe_url }}
+        run: |
+          PYTHONPATH=services python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          from urllib.parse import urlsplit, urlunsplit
+          from media_core.config import get_settings
+          from media_core.opengraph import fetch_public_page, parse_page_metadata
+          from media_core.platforms import detect_platform, normalize_url
+
+          def safe_url(value):
+              parts = urlsplit(value)
+              return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+          report = {"ok": False}
+          try:
+              settings = get_settings()
+              validated = normalize_url(os.environ["PUBLIC_URL"], settings)
+              final_url, html = fetch_public_page(
+                  validated.url,
+                  timeout=20.0,
+                  max_bytes=16 * 1024 * 1024,
+                  is_allowed_host=lambda host: detect_platform(host, settings) is validated.platform,
+              )
+              metadata = parse_page_metadata(html, final_url)
+              report = {
+                  "ok": True,
+                  "platform": validated.platform.value,
+                  "finalUrl": safe_url(final_url),
+                  "htmlCharacters": len(html),
+                  "htmlUtf8Bytes": len(html.encode("utf-8")),
+                  "metadataImages": len(metadata.images),
+                  "metadataVideos": len(metadata.videos),
+                  "measurementCapBytes": 16 * 1024 * 1024,
+              }
+          except Exception as exc:
+              report["error"] = re.sub(r"https?://[^\s\"'<>]+", "<redacted-url>", str(exc))[:800]
+              report["errorType"] = type(exc).__name__
+          path = Path(".runtime/public-url-probe/python-fetch.json")
+          path.parent.mkdir(parents=True, exist_ok=True)
+          path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(report, indent=2))
+          PY
       - name: Emit compact evidence annotation
         if: always()
         run: |
@@ -133,6 +179,9 @@ jobs:
               'chain', 'accessMarkers', 'linkedInUrns', 'publicMetadata', 'requestFailures', 'harnessError'
           ) if report.get(key) is not None}
           compact['bodyExcerpt'] = (report.get('bodyText') or '')[:500]
+          python_path = Path('.runtime/public-url-probe/python-fetch.json')
+          if python_path.exists():
+              compact['pythonFetch'] = json.loads(python_path.read_text(encoding='utf-8'))
           encoded = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
           encoded = encoded.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
           print(f'::notice title=Anonymous Chromium URL probe::{encoded}')
