@@ -986,7 +986,15 @@ def _install_instagram_extractor(ydl: Any) -> None:
                 }
             )
             if not info.get("formats") and _instagram_entry_is_image(info):
-                formats = _instagram_image_formats(info.get("thumbnails"))
+                versions = product_media.get("image_versions2")
+                candidates = versions.get("candidates") if isinstance(versions, dict) else None
+                # Keep Instagram's original candidate order and raw dimensions.
+                # yt-dlp reverses its thumbnail list; when current responses omit
+                # dimensions, reusing that reversed list can select the smallest
+                # image first. The original array is the source preference order.
+                formats = _instagram_image_formats(
+                    candidates if isinstance(candidates, list) else info.get("thumbnails")
+                )
                 if formats:
                     info["formats"] = formats
                     info["_source"] = "extractor-image"

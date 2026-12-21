@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 
 import pytest
+from yt_dlp import YoutubeDL
 
 from media_core import extractors
 from media_core.errors import ErrorCode, MediaError
@@ -141,6 +142,57 @@ def test_instagram_photo_candidate_becomes_a_real_image_format():
             "protocol": "https",
         }
     ]
+
+
+def test_instagram_photo_preserves_source_order_when_dimensions_are_missing():
+    product = {
+        "pk": "123",
+        "media_type": 1,
+        "image_versions2": {
+            "candidates": [
+                {"url": "https://scontent.cdninstagram.com/full.jpg"},
+                {"url": "https://scontent.cdninstagram.com/medium.jpg"},
+                {"url": "https://scontent.cdninstagram.com/small.jpg"},
+            ]
+        },
+    }
+    with YoutubeDL({"quiet": True}) as ydl:
+        _install_instagram_extractor(ydl)
+        info = ydl.get_info_extractor("Instagram")._extract_product_media(product)
+
+    assert info["formats"] == [
+        {
+            "format_id": "image-0",
+            "url": "https://scontent.cdninstagram.com/full.jpg",
+            "ext": "jpg",
+            "width": None,
+            "height": None,
+            "vcodec": None,
+            "acodec": None,
+            "protocol": "https",
+        },
+        {
+            "format_id": "image-1",
+            "url": "https://scontent.cdninstagram.com/medium.jpg",
+            "ext": "jpg",
+            "width": None,
+            "height": None,
+            "vcodec": None,
+            "acodec": None,
+            "protocol": "https",
+        },
+        {
+            "format_id": "image-2",
+            "url": "https://scontent.cdninstagram.com/small.jpg",
+            "ext": "jpg",
+            "width": None,
+            "height": None,
+            "vcodec": None,
+            "acodec": None,
+            "protocol": "https",
+        },
+    ]
+    assert info["thumbnails"][0]["url"].endswith("small.jpg")
 
 
 def test_instagram_video_thumbnail_is_never_promoted_to_an_image_format():
