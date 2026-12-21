@@ -132,7 +132,7 @@ jobs:
           from pathlib import Path
           from urllib.parse import urlsplit, urlunsplit
           from media_core.config import get_settings
-          from media_core.opengraph import fetch_public_page, parse_page_metadata
+          from media_core.opengraph import build_info, fetch_public_page, parse_page_metadata
           from media_core.platforms import detect_platform, normalize_url
           from scripts.probe_public_image import inspect_public_image
 
@@ -151,6 +151,10 @@ jobs:
                   is_allowed_host=lambda host: detect_platform(host, settings) is validated.platform,
               )
               metadata = parse_page_metadata(html, final_url)
+              usable_info = build_info(
+                  html, final_url, platform=validated.platform.value, source_url=validated.url
+              )
+              usable_formats = usable_info.get("formats") or []
               report = {
                   "ok": True,
                   "platform": validated.platform.value,
@@ -159,6 +163,11 @@ jobs:
                   "htmlUtf8Bytes": len(html.encode("utf-8")),
                   "metadataImages": len(metadata.images),
                   "metadataVideos": len(metadata.videos),
+                  "usableMetadataImages": sum(
+                      1 for fmt in usable_formats
+                      if fmt.get("vcodec") is None and fmt.get("acodec") is None
+                  ),
+                  "usableMetadataVideos": sum(1 for fmt in usable_formats if fmt.get("vcodec") is not None),
                   "measurementCapBytes": 16 * 1024 * 1024,
               }
               if os.environ.get("CONFIRM_DOWNLOAD") == "true" and metadata.images:
@@ -196,9 +205,21 @@ jobs:
           python_path = Path('.runtime/public-url-probe/python-fetch.json')
           if python_path.exists():
               compact['pythonFetch'] = json.loads(python_path.read_text(encoding='utf-8'))
-          encoded = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
-          encoded = encoded.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-          print(f'::notice title=Anonymous Chromium URL probe::{encoded}')
+          raw = json.dumps(compact, ensure_ascii=True, separators=(',', ':'))
+          chunks = []
+          current = ''
+          for character in raw:
+              escaped = character.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              if current and len(current) + len(escaped) > 3000:
+                  chunks.append(current)
+                  current = ''
+              current += escaped
+          if current:
+              chunks.append(current)
+          if len(chunks) > 10:
+              raise RuntimeError('compact probe evidence exceeds GitHub annotation quota')
+          for index, chunk in enumerate(chunks, 1):
+              print(f'::notice title=Anonymous Chromium URL probe [{index}/{len(chunks)}]::{chunk}')
           PY
       - name: Upload screenshots, log, and trace
         if: always()

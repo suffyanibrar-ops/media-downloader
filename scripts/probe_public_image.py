@@ -85,6 +85,7 @@ def inspect_public_image(image: dict[str, Any], settings: Settings) -> dict[str,
         probe = probe_image(path, settings)
         report = {
             "ok": True,
+            "scope": "raw public metadata diagnostic; not application acceptance",
             "source": {
                 "url": _safe_url(str(image["url"])),
                 "declaredExt": image.get("ext"),
