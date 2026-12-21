@@ -148,6 +148,28 @@ def test_build_info_without_media_is_not_usable():
     assert info["formats"] == []
 
 
+def test_linkedin_static_preview_asset_is_not_accepted_as_post_media():
+    placeholder = "https://static.licdn.com/aero-v1/sc/h/c45fy346jw096z9pbphyyhdz7"
+    real = "https://media.licdn.com/dms/image/v2/post-image.jpg"
+    html = f"""<html><head>
+        <meta property="og:title" content="Public post">
+        <meta property="og:image" content="{placeholder}">
+        <meta property="og:image" content="{real}">
+    </head></html>"""
+    info = build_info(html, "https://www.linkedin.com/posts/x", platform="linkedin", source_url="x")
+    assert [fmt["url"] for fmt in info["formats"]] == [real]
+    assert info["thumbnail"] == real
+
+    placeholder_only = build_info(
+        f'<meta property="og:image" content="{placeholder}">',
+        "https://www.linkedin.com/posts/x",
+        platform="linkedin",
+        source_url="x",
+    )
+    assert placeholder_only["formats"] == []
+    assert placeholder_only["thumbnail"] is None
+
+
 # --------------------------------------------------------------------------- login walls
 
 

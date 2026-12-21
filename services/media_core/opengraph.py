@@ -388,11 +388,21 @@ def looks_like_login_wall(html: str, final_url: str, platform: str) -> bool:
 # --------------------------------------------------------------------------- info dict
 
 
+def _is_linkedin_static_preview_asset(url: str) -> bool:
+    """Generic LinkedIn UI assets are not media published by the post author."""
+    parts = urlsplit(url)
+    return parts.hostname == "static.licdn.com" and parts.path.startswith("/aero-v1/sc/h/")
+
+
 def build_info(html: str, final_url: str, *, platform: str, source_url: str) -> dict[str, Any]:
     """Convert page metadata into the yt-dlp-shaped info dict used downstream."""
     metadata = parse_page_metadata(html, final_url)
+    images = [
+        image for image in metadata.images
+        if platform != "linkedin" or not _is_linkedin_static_preview_asset(image["url"])
+    ]
     formats: list[dict[str, Any]] = []
-    for index, image in enumerate(metadata.images):
+    for index, image in enumerate(images):
         formats.append(
             {
                 "format_id": f"og-{index}",
@@ -435,7 +445,7 @@ def build_info(html: str, final_url: str, *, platform: str, source_url: str) -> 
         "description": metadata.description,
         "uploader": metadata.site_name,
         "webpage_url": metadata.canonical or final_url,
-        "thumbnail": metadata.images[0]["url"] if metadata.images else None,
+        "thumbnail": images[0]["url"] if images else None,
         "formats": formats,
         "extractor_key": "OpenGraph",
         "extractor": platform,
