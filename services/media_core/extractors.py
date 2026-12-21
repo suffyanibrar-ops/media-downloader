@@ -38,7 +38,7 @@ from .ffmpeg import (
     remux_to_mp4,
 )
 from .formats import IMAGE_EXTS, build_formats, find_option
-from .normalize import normalize_media, safe_text
+from .normalize import normalize_media, safe_https_url, safe_text
 from .opengraph import (
     PageFetchError,
     build_info as build_open_graph_info,
@@ -358,6 +358,9 @@ class YtDlpAdapter:
             policy=self.network_policy,
         )
 
+    def _configure_ytdlp(self, ydl: Any) -> None:
+        """Install adapter-specific extractor behavior before probing/downloading."""
+
     # --- extraction -------------------------------------------------------
     def _probe_raw(self, validated: ValidatedUrl, settings: Settings, *, extra: dict[str, Any] | None) -> dict[str, Any]:
         YoutubeDL, errors = _ytdlp()
@@ -370,6 +373,7 @@ class YtDlpAdapter:
             options.update(extra)
         try:
             with YoutubeDL(options) as ydl:
+                self._configure_ytdlp(ydl)
                 info = ydl.extract_info(validated.url, download=False)
         except errors as exc:
             raise self._map_error(str(exc), logger) from exc
@@ -539,7 +543,7 @@ class YtDlpAdapter:
                 detail=f"option {option_id} not in regenerated options: {[o['id'] for o in options]}",
             )
 
-        if str(entry.get("_source") or "") == "opengraph":
+        if str(entry.get("_source") or "") in ("opengraph", "extractor-image"):
             return self._execute_direct_download(option, entry, job_dir, settings, progress)
         return self._execute_download(validated, option, entry, item_index, job_dir, settings, progress)
 
@@ -855,6 +859,7 @@ class YtDlpAdapter:
         started = time.time()
         try:
             with YoutubeDL(options) as ydl:
+                self._configure_ytdlp(ydl)
                 ydl.download([validated.url])
         except errors as exc:
             if size_error is not None:
@@ -894,6 +899,102 @@ class YouTubeAdapter(YtDlpAdapter):
     }
 
 
+def _instagram_image_formats(thumbnails: Any) -> list[dict[str, Any]]:
+    """Turn explicitly identified Instagram photo candidates into direct formats."""
+    if not isinstance(thumbnails, list):
+        return []
+    formats: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, thumbnail in enumerate(thumbnails):
+        if not isinstance(thumbnail, dict):
+            continue
+        url = safe_https_url(thumbnail.get("url"))
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        suffix = Path(urlsplit(url).path).suffix.lower().lstrip(".")
+        ext = "jpg" if suffix == "jpeg" else suffix
+        if ext not in IMAGE_EXTS:
+            # Instagram candidate URLs commonly have no filename extension. The
+            # downloaded bytes are still independently decoded before delivery.
+            ext = "jpg"
+        formats.append(
+            {
+                "format_id": f"image-{index}",
+                "url": url,
+                "ext": ext,
+                "width": thumbnail.get("width"),
+                "height": thumbnail.get("height"),
+                "vcodec": None,
+                "acodec": None,
+                "protocol": "https",
+            }
+        )
+    return formats
+
+
+def _instagram_entry_is_image(entry: dict[str, Any]) -> bool:
+    """Require positive photo evidence; never reinterpret a video thumbnail."""
+    media_type = entry.get("sourceMediaType")
+    if isinstance(media_type, int) and not isinstance(media_type, bool):
+        return media_type == 1
+    if str(media_type or "").lower() in ("1", "image", "photo"):
+        return True
+    if str(media_type or "").lower() in ("2", "video"):
+        return False
+    typename = str(entry.get("sourceTypename") or "").lower()
+    if "image" in typename or "photo" in typename:
+        return True
+    if "video" in typename or "clip" in typename:
+        return False
+    product_type = str(entry.get("sourceProductType") or "").lower()
+    return product_type in ("image", "photo", "graphimage")
+
+
+def _instagram_has_formats(info: dict[str, Any]) -> bool:
+    if info.get("formats") or info.get("url"):
+        return True
+    entries = info.get("entries")
+    return isinstance(entries, list) and any(
+        isinstance(entry, dict) and bool(entry.get("formats") or entry.get("url"))
+        for entry in entries
+    )
+
+
+def _install_instagram_extractor(ydl: Any) -> None:
+    """Preserve Instagram's raw media type and expose actual photo candidates.
+
+    yt-dlp intentionally raises ``There is no video in this post`` for photos.
+    Its parsed response nevertheless contains the original image candidates.
+    We retain the raw type fields so only positive photo evidence can use them;
+    a video thumbnail is never promoted to a downloadable image.
+    """
+    from yt_dlp.extractor.instagram import InstagramIE
+
+    class MediaLiftInstagramIE(InstagramIE):
+        @classmethod
+        def ie_key(cls) -> str:
+            return "Instagram"
+
+        def _extract_product_media(self, product_media: dict[str, Any]) -> dict[str, Any]:
+            info = super()._extract_product_media(product_media)
+            info.update(
+                {
+                    "sourceMediaType": product_media.get("media_type"),
+                    "sourceProductType": product_media.get("product_type"),
+                    "sourceTypename": product_media.get("__typename"),
+                }
+            )
+            if not info.get("formats") and _instagram_entry_is_image(info):
+                formats = _instagram_image_formats(info.get("thumbnails"))
+                if formats:
+                    info["formats"] = formats
+                    info["_source"] = "extractor-image"
+            return info
+
+    ydl.add_info_extractor(MediaLiftInstagramIE(ydl))
+
+
 class InstagramAdapter(YtDlpAdapter):
     platform = Platform.INSTAGRAM
     display_name = "Instagram"
@@ -912,6 +1013,23 @@ class InstagramAdapter(YtDlpAdapter):
         "extractor_retries": 0,
         "fragment_retries": 1,
     }
+
+    def _configure_ytdlp(self, ydl: Any) -> None:
+        _install_instagram_extractor(ydl)
+
+    def probe_info(self, validated: ValidatedUrl, settings: Settings, *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        options = dict(extra or {})
+        # Let the adapter inspect photo metadata instead of losing it to
+        # yt-dlp's intentional no-video exception. Other errors still raise.
+        options["ignore_no_formats_error"] = True
+        info = super().probe_info(validated, settings, extra=options)
+        if not _instagram_has_formats(info):
+            raise MediaError(
+                ErrorCode.UNSUPPORTED_CONTENT,
+                message="Instagram did not return accessible media for this link. It may be private, deleted, or require a signed-in session.",
+                detail="yt-dlp returned no video formats or explicitly typed Instagram photo candidates",
+            )
+        return info
 
     def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
         mapped = super()._map_error(raw, logger)
