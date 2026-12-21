@@ -5,9 +5,9 @@
     python3 scripts/verify-deployment.py --base-url https://medialift.fly.dev \
         --maintenance-token "$MEDIA_MAINTENANCE_TOKEN" --ffprobe /usr/bin/ffprobe
 
-Contacts YouTube once for a real public reference video (opt-in by nature: the
-product cannot be verified without real media). Use --skip-real-media on
-hosts that must not reach external platforms.
+Contacts YouTube for a real public reference video by default. Use
+--skip-real-media on hosts that must not reach external platforms; that mode
+checks only health, validation and CORS, not provider availability or downloads.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -164,7 +165,8 @@ def main() -> int:
            f"file={file_info.get('name')} size={file_info.get('sizeBytes')} mime={file_info.get('mimeType')} "
            f"streams=video:{info.get('hasVideo')},audio:{info.get('hasAudio')} duration={info.get('durationSeconds')}")
     record("output verified with both streams",
-           info.get("hasVideo") is True and info.get("hasAudio") is True and info.get("durationSeconds"))
+           info.get("verified") is True and info.get("hasVideo") is True
+           and info.get("hasAudio") is True and info.get("durationSeconds"))
 
     # ---- G. file delivery
     status, (head, blob) = client.call("GET", f"/api/v1/jobs/{job_id}/file?token={token}", raw=True)
@@ -172,22 +174,28 @@ def main() -> int:
            f"HTTP {status} {head.get('content-type')} {len(blob)} bytes disposition={head.get('content-disposition')}")
     looks_like_html = blob[:64].lstrip().lower().startswith((b"<!doctype html", b"<html"))
     record("file is not an HTML error page", not looks_like_html, f"first bytes={blob[:12]!r}")
-    if args.ffprobe and blob:
-        tmp_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "medialift-verify.bin")
-        with open(tmp_path, "wb") as handle:
-            handle.write(blob)
-        probe = subprocess.run([args.ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", tmp_path],
-                               capture_output=True, text=True)
-        os.unlink(tmp_path)
-        if probe.returncode == 0:
-            parsed = json.loads(probe.stdout or "{}")
-            fmt = parsed.get("format") or {}
-            kinds = {s.get("codec_type") for s in parsed.get("streams", [])}
-            record("ffprobe validates the delivered file",
-                   int(fmt.get("size", 0)) == len(blob) and {"video", "audio"} <= kinds,
-                   f"container={fmt.get('format_name')} duration={fmt.get('duration')} streams={sorted(kinds)}")
+    if blob:
+        if not args.ffprobe:
+            record("ffprobe validates the delivered file", False,
+                   "ffprobe is required for independent output verification; pass --ffprobe PATH")
         else:
-            record("ffprobe validates the delivered file", False, probe.stderr[:120])
+            with tempfile.NamedTemporaryFile(prefix="medialift-verify-", suffix=".bin", delete=False) as handle:
+                tmp_path = handle.name
+                handle.write(blob)
+            try:
+                probe = subprocess.run([args.ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", tmp_path],
+                                       capture_output=True, text=True)
+            finally:
+                os.unlink(tmp_path)
+            if probe.returncode == 0:
+                parsed = json.loads(probe.stdout or "{}")
+                fmt = parsed.get("format") or {}
+                kinds = {s.get("codec_type") for s in parsed.get("streams", [])}
+                record("ffprobe validates the delivered file",
+                       int(fmt.get("size", 0)) == len(blob) and {"video", "audio"} <= kinds,
+                       f"container={fmt.get('format_name')} duration={fmt.get('duration')} streams={sorted(kinds)}")
+            else:
+                record("ffprobe validates the delivered file", False, probe.stderr[:120])
 
     status, (head, chunk) = client.call("GET", f"/api/v1/jobs/{job_id}/file?token={token}",
                                         headers={"Range": "bytes=0-99"}, raw=True)

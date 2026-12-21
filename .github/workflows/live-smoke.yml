@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       require:
-        description: "Fail the matrix run when a required platform cannot be extracted"
+        description: "Fail when a required smoke platform or confirmed real-matrix case cannot be verified"
         type: boolean
         default: true
       pinterest_only:
@@ -21,12 +21,12 @@ on:
         default: "https://pin.it/bnyLJjG"
         required: true
       confirm_public:
-        description: "Confirm the Pinterest URL is public/owner-authorized; no login or bypass is used"
+        description: "Confirm public/owner-authorized URLs; with download confirmation, run the full real-media matrix"
         type: boolean
         default: false
         required: true
       confirm_download:
-        description: "Additionally authorize one selected-format download; media is verified, hashed and deleted"
+        description: "Authorize real selected-format downloads; with public confirmation, run the full real-media matrix"
         type: boolean
         default: false
         required: true
@@ -39,7 +39,7 @@ permissions:
 jobs:
   smoke:
     name: Real extraction smoke test
-    if: ${{ inputs.pinterest_only != true }}
+    if: ${{ inputs.pinterest_only != true && !(inputs.confirm_public == true && inputs.confirm_download == true) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -91,6 +91,17 @@ jobs:
               print(f"| {row['platform']} | {'yes' if row['required'] else 'no'} | {'PASS' if row['ok'] else 'FAIL'} | {detail} |")
           PY
           fi
+
+  real-matrix:
+    name: Real public media extraction and download matrix
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.pinterest_only != true && inputs.confirm_public == true && inputs.confirm_download == true }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/real-media-matrix.yml
+    with:
+      confirm_public: ${{ inputs.confirm_public }}
+      confirm_download: ${{ inputs.confirm_download }}
+      require_success: ${{ inputs.require }}
 
   pinterest-live:
     name: Pinterest short-link live check (manual only)

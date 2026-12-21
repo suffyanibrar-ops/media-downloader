@@ -148,6 +148,7 @@ def describe(path: Path, settings: Settings) -> dict[str, Any]:
     except (TypeError, ValueError):
         duration_seconds = None
     return {
+        "verified": True,
         "container": fmt.get("format_name"),
         "durationSeconds": duration_seconds,
         "sizeBytes": int(fmt.get("size") or path.stat().st_size),
@@ -186,6 +187,7 @@ def probe_image(path: Path, settings: Settings) -> dict[str, Any]:
     if video is None:
         raise MediaError(ErrorCode.FFMPEG_FAILURE, message="The downloaded image could not be decoded.", detail="no image stream")
     return {
+        "verified": True,
         "container": (info.get("format") or {}).get("format_name"),
         "width": video.get("width"),
         "height": video.get("height"),
@@ -217,8 +219,12 @@ def duration_is_plausible(
     extractor did not report a duration. A file that is materially shorter than
     the source is treated as a failed download, never as a success.
     """
-    if not actual or not expected or expected < min_expected:
+    if not expected or expected < min_expected:
         return True
+    # For longer media with a known source duration, missing probe duration is
+    # not evidence of completeness; fail closed instead of accepting truncation.
+    if actual is None or actual <= 0:
+        return False
     return actual >= expected * (1.0 - tolerance)
 
 

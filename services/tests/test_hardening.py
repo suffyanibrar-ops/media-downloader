@@ -21,13 +21,16 @@ from media_core.extractors import (
     YouTubeAdapter,
     _expected_streams,
     _impersonate_target,
+    _enforce_transfer_size,
+    _mime_for,
     _require_disk_space,
     _verify_output,
     get_adapter,
     supported_platforms,
     ytdlp_base_options,
 )
-from media_core.pipeline import capabilities, platform_extractor_health
+from media_core.pipeline import capabilities, download_media, platform_extractor_health
+from media_core.formats import build_formats
 from media_core.platforms import Platform
 
 
@@ -114,7 +117,7 @@ def test_disk_guard_allows_when_space_is_available(monkeypatch, settings, tmp_pa
 
 
 def test_verify_output_rejects_truncated_media():
-    info = {"hasVideo": True, "hasAudio": True, "durationSeconds": 3.0}
+    info = {"verified": True, "hasVideo": True, "hasAudio": True, "durationSeconds": 3.0}
     with pytest.raises(MediaError) as excinfo:
         _verify_output(info, kind="video", expects_video=True, expects_audio=True, expected_duration=600)
     assert excinfo.value.code == ErrorCode.EXTRACTOR_FAILURE
@@ -123,25 +126,25 @@ def test_verify_output_rejects_truncated_media():
 
 
 def test_verify_output_ignores_short_items_and_unknown_durations():
-    short = {"hasVideo": True, "hasAudio": False, "durationSeconds": 2.0}
+    short = {"verified": True, "hasVideo": True, "hasAudio": False, "durationSeconds": 2.0}
     _verify_output(short, kind="video", expects_video=True, expects_audio=False, expected_duration=2.0)
-    unknown = {"hasVideo": True, "hasAudio": False, "durationSeconds": 10.0}
+    unknown = {"verified": True, "hasVideo": True, "hasAudio": False, "durationSeconds": 10.0}
     _verify_output(unknown, kind="video", expects_video=True, expects_audio=False, expected_duration=None)
-    close = {"hasVideo": True, "hasAudio": False, "durationSeconds": 61.0}
+    close = {"verified": True, "hasVideo": True, "hasAudio": False, "durationSeconds": 61.0}
     _verify_output(close, kind="video", expects_video=True, expects_audio=False, expected_duration=62.0)
 
 
 def test_verify_output_requires_expected_streams():
     with pytest.raises(MediaError) as video_error:
         _verify_output(
-            {"hasVideo": False, "hasAudio": True, "durationSeconds": 30.0},
+            {"verified": True, "hasVideo": False, "hasAudio": True, "durationSeconds": 30.0},
             kind="video", expects_video=True, expects_audio=False, expected_duration=30.0,
         )
     assert video_error.value.code == ErrorCode.FFMPEG_FAILURE
 
     with pytest.raises(MediaError) as audio_error:
         _verify_output(
-            {"hasVideo": True, "hasAudio": False, "durationSeconds": 30.0},
+            {"verified": True, "hasVideo": True, "hasAudio": False, "durationSeconds": 30.0},
             kind="audio", expects_video=False, expects_audio=True, expected_duration=30.0,
         )
     assert audio_error.value.code == ErrorCode.FFMPEG_FAILURE
@@ -149,15 +152,18 @@ def test_verify_output_requires_expected_streams():
 
 def test_verify_output_requires_image_dimensions():
     with pytest.raises(MediaError) as excinfo:
-        _verify_output({"width": None, "height": None}, kind="image", expects_video=False, expects_audio=False, expected_duration=None)
+        _verify_output({"verified": True, "width": None, "height": None}, kind="image", expects_video=False, expects_audio=False, expected_duration=None)
     assert excinfo.value.code == ErrorCode.FFMPEG_FAILURE
 
 
-def test_verify_output_skips_when_ffprobe_is_unavailable():
-    _verify_output(
-        {"verified": False, "sizeBytes": 10},
-        kind="video", expects_video=True, expects_audio=True, expected_duration=600.0,
-    )
+def test_verify_output_rejects_when_ffprobe_is_unavailable():
+    for output_info in ({"verified": False, "sizeBytes": 10}, {"sizeBytes": 10}):
+        with pytest.raises(MediaError) as excinfo:
+            _verify_output(
+                output_info,
+                kind="video", expects_video=True, expects_audio=True, expected_duration=600.0,
+            )
+        assert excinfo.value.code == ErrorCode.EXTRACTOR_UNAVAILABLE
 
 
 def test_expected_streams_for_merged_audio_and_video_options():
@@ -170,6 +176,84 @@ def test_expected_streams_for_merged_audio_and_video_options():
 
 
 # --------------------------------------------------------------------------- download execution
+
+
+def test_gallery_download_uses_original_index_after_unavailable_entry(monkeypatch, settings, validated, tmp_path):
+    settings = dataclasses.replace(settings, ffmpeg="/test/ffmpeg", ffprobe="/test/ffprobe")
+    info = {
+        "title": "Gallery with an unavailable first item",
+        "entries": [
+            None,
+            {
+                "title": "Selected item",
+                "duration": 2,
+                "formats": [
+                    {"format_id": "v", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "width": 1280}
+                ],
+            },
+        ],
+    }
+    adapter = YouTubeAdapter()
+    monkeypatch.setattr(adapter, "probe_info", lambda *args, **kwargs: info)
+    option = next(
+        option
+        for option in build_formats(info["entries"][1], settings, item_index=1)
+        if option["id"] == "e1-pv"
+    )
+    seen_indexes: list[int | None] = []
+
+    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None):
+        seen_indexes.append(item_index)
+        target = Path(str(dest).replace("%(ext)s", "mp4"))
+        target.write_bytes(b"deterministic-gallery-media")
+        return target
+
+    monkeypatch.setattr(YouTubeAdapter, "_fetch", fake_fetch)
+    monkeypatch.setattr(
+        extractors,
+        "describe",
+        lambda path, settings: {
+            "verified": True,
+            "sizeBytes": path.stat().st_size,
+            "durationSeconds": 2,
+            "hasVideo": True,
+            "hasAudio": True,
+        },
+    )
+    job_dir = tmp_path / "gallery-job"
+    job_dir.mkdir()
+    outcome = adapter.download(validated, option["id"], 1, job_dir, settings, lambda event: None)
+    assert seen_indexes == [1]
+    assert option["itemIndex"] == 1
+    assert outcome.stored_path.read_bytes() == b"deterministic-gallery-media"
+
+
+def test_combined_streams_are_capped_before_merge(monkeypatch, settings, validated, tmp_path):
+    settings = dataclasses.replace(settings, max_filesize_bytes=100)
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+
+    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None):
+        target = Path(str(dest).replace("%(ext)s", "mp4" if str(fmt) != "140" else "m4a"))
+        target.write_bytes(b"x" * 60)
+        return target
+
+    merge_called = False
+
+    def fail_merge(*args, **kwargs):
+        nonlocal merge_called
+        merge_called = True
+        raise AssertionError("merge must not start over the byte ceiling")
+
+    monkeypatch.setattr(YouTubeAdapter, "_fetch", fake_fetch)
+    monkeypatch.setattr(extractors, "merge_streams", fail_merge)
+    with pytest.raises(MediaError) as excinfo:
+        YouTubeAdapter()._execute_download(
+            validated, _merged_option(), _merged_entry(), None, job_dir, settings, lambda event: None
+        )
+    assert excinfo.value.code == ErrorCode.FILE_TOO_LARGE
+    assert merge_called is False
+    assert not any((job_dir / "src").iterdir())
 
 
 def test_merge_falls_back_to_matroska(monkeypatch, settings, validated, synthetic_av, tmp_path):
@@ -356,3 +440,136 @@ def test_capabilities_expose_engine_and_extractor_state():
     assert isinstance(caps["impersonation"], bool)
     assert caps["platformExtractors"]["youtube"]["available"] is True
     assert caps["maxHeight"] > 0 and caps["maxDurationSeconds"] > 0
+
+
+# --------------------------------------------------------------------------- overhaul regressions
+
+
+def test_transfer_size_rejects_announced_and_streamed_overflow(settings):
+    small = dataclasses.replace(settings, max_filesize_bytes=100)
+    for downloaded, total in ((101, None), (0, 101), (1_000, 1_000)):
+        with pytest.raises(MediaError) as excinfo:
+            _enforce_transfer_size(downloaded, total, small)
+        assert excinfo.value.code == ErrorCode.FILE_TOO_LARGE
+    _enforce_transfer_size(100, 100, small)
+
+
+def test_fetch_preserves_streaming_size_error_through_ytdlp_wrapping(monkeypatch, settings, validated, tmp_path):
+    class FakeErrors(Exception):
+        pass
+
+    class FakeYtdlp:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def download(self, urls):
+            try:
+                self.options["progress_hooks"][0](
+                    {"status": "downloading", "downloaded_bytes": 101, "total_bytes": None}
+                )
+            except MediaError as exc:
+                raise FakeErrors("wrapped hook failure") from exc
+
+    monkeypatch.setattr(extractors, "_ytdlp", lambda: (FakeYtdlp, FakeErrors))
+    small = dataclasses.replace(settings, max_filesize_bytes=100)
+    with pytest.raises(MediaError) as excinfo:
+        YouTubeAdapter()._fetch(
+            validated,
+            small,
+            fmt="18",
+            dest=tmp_path / "raw.%(ext)s",
+            item_index=None,
+            progress=lambda event: None,
+            label="media",
+            weight=(0.0, 1.0),
+        )
+    assert excinfo.value.code == ErrorCode.FILE_TOO_LARGE
+
+
+def test_missing_probe_duration_is_not_accepted_for_long_media():
+    assert ffmpeg.duration_is_plausible(None, 600) is False
+    assert ffmpeg.duration_is_plausible(None, None) is True
+    assert ffmpeg.duration_is_plausible(2.0, 2.0) is True
+
+
+def test_pipeline_refuses_unverifiable_download_before_network(settings_no_ffmpeg, tmp_path):
+    with pytest.raises(MediaError) as excinfo:
+        download_media(
+            "https://www.youtube.com/watch?v=abcdefghijk",
+            "best",
+            tmp_path,
+            settings=settings_no_ffmpeg,
+        )
+    assert excinfo.value.code == ErrorCode.EXTRACTOR_UNAVAILABLE
+
+
+def test_provider_network_policies_are_bounded_and_isolated(settings):
+    logger = extractors._CaptureLogger()
+    youtube = YouTubeAdapter()._network_options(settings, logger)
+    instagram = InstagramAdapter()._network_options(settings, logger)
+    pinterest = PinterestAdapter()._network_options(settings, logger)
+    assert youtube["socket_timeout"] == 30 and youtube["fragment_retries"] == 3
+    assert instagram["retries"] == 1 and instagram["extractor_retries"] == 0
+    assert pinterest["retries"] == 1 and pinterest["fragment_retries"] == 1
+
+    filtered = ytdlp_base_options(
+        settings,
+        logger,
+        policy={"retries": 0, "format": "user-controlled", "cookiefile": "secret"},
+    )
+    assert filtered["retries"] == 0
+    assert "format" not in filtered and "cookiefile" not in filtered
+
+    bounded = ytdlp_base_options(
+        settings,
+        logger,
+        policy={"socket_timeout": 0, "retries": 999, "extractor_retries": -2, "fragment_retries": True},
+    )
+    assert bounded["socket_timeout"] == 1
+    assert bounded["retries"] == 10
+    assert bounded["extractor_retries"] == 0
+    assert bounded["fragment_retries"] == settings.fragment_retries
+
+
+def test_audio_mime_uses_media_kind_not_only_container_extension():
+    assert _mime_for("webm", "audio") == "audio/webm"
+    assert _mime_for("webm", "video") == "video/webm"
+    assert _mime_for("mp4", "audio") == "audio/mp4"
+    assert _mime_for("mp4", "video") == "video/mp4"
+    assert _mime_for("mkv", "audio") == "audio/x-matroska"
+    assert _mime_for("aac", "audio") == "audio/aac"
+    assert _mime_for("flv", "video") == "video/x-flv"
+    assert _mime_for("3gp", "video") == "video/3gpp"
+    assert _mime_for("ts", "video") == "video/mp2t"
+    assert _mime_for("avi", "video") == "video/x-msvideo"
+    assert _mime_for("heic", "image") == "image/heic"
+    assert _mime_for("bmp", "image") == "image/bmp"
+    assert _mime_for("tiff", "image") == "image/tiff"
+    assert _mime_for("ogg", "video") == "video/ogg"
+
+
+def test_format_options_omit_unknown_containers_and_keep_actual_audio_container(settings):
+    settings = dataclasses.replace(settings, ffmpeg=None, ffprobe=None)
+    unknown = {
+        "formats": [
+            {"format_id": "x", "ext": "xyz", "vcodec": "avc1", "acodec": "mp4a", "height": 720}
+        ]
+    }
+    assert build_formats(unknown, settings) == []
+
+    audio = {
+        "formats": [
+            {"format_id": "ogg-a", "ext": "ogg", "vcodec": "none", "acodec": "opus", "abr": 128},
+            {"format_id": "mov-a", "ext": "mov", "vcodec": "none", "acodec": "mp4a", "abr": 128},
+        ]
+    }
+    options = build_formats(audio, settings)
+    assert [(option["id"], option["container"]) for option in options] == [("a-opus", "ogg")]
+    assert "OGG" in options[0]["label"]
+    assert "WebM" not in options[0]["label"]

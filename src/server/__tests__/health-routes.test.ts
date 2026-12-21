@@ -66,6 +66,16 @@ describe("health failure reporting", () => {
     expect(await response.json()).toMatchObject({ ok: false, error: { code: "SERVICE_UNAVAILABLE" } });
   });
 
+  it("marks incomplete processing capabilities not ready", async () => {
+    mocks.engine.mockResolvedValue({ ...ENGINE, ffprobe: false });
+    mocks.health.mockResolvedValue([]);
+    const response = await capabilities();
+    expect(await response.json()).toMatchObject({ ok: false, engineReady: false });
+
+    const healthResponse = await platformHealth();
+    expect(healthResponse.status).toBe(503);
+  });
+
   it("keeps capabilities diagnostic but marks a missing engine not ok", async () => {
     mocks.engine.mockResolvedValue(null);
     mocks.health.mockResolvedValue([]);

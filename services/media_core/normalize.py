@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from .config import Settings
 from .errors import ErrorCode, MediaError
 from .formats import build_formats
-from .platforms import PLATFORM_LABELS, Platform, ValidatedUrl
+from .platforms import PLATFORM_LABELS, Platform, ValidatedUrl, detect_platform
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _TAG_RE = re.compile(r"<[^>]{0,300}>")
@@ -88,15 +88,37 @@ def _creator(info: dict[str, Any]) -> str | None:
     return None
 
 
-def _entries(info: dict[str, Any]) -> list[dict[str, Any]]:
+def _entries(info: dict[str, Any]) -> list[Any]:
+    """Return raw entries without compacting unavailable source positions.
+
+    yt-dlp can represent an unavailable playlist/gallery item as ``None``. Its
+    position is part of the download protocol (`playlist_items` is one-based),
+    so filtering it here would shift every later item index.
+    """
     entries = info.get("entries")
-    if entries is None:
-        return []
-    result: list[dict[str, Any]] = []
-    for entry in entries:
-        if isinstance(entry, dict):
-            result.append(entry)
-    return result
+    return entries if isinstance(entries, list) else []
+
+
+def _playlist_entry_url(entry: dict[str, Any], platform: Platform, settings: Settings) -> str | None:
+    """Return an actionable public page URL for a flat playlist entry.
+
+    A direct CDN object is not a page a user can re-submit to the downloader.
+    Built-in platforms therefore require their own public page host; generic
+    opt-in adapters retain the existing safe-HTTP(S) behavior.
+    """
+    for key in ("webpage_url", "url"):
+        candidate = entry.get(key)
+        if platform is Platform.YOUTUBE and isinstance(candidate, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate):
+            return f"https://www.youtube.com/watch?v={candidate}"
+        entry_url = safe_https_url(candidate)
+        if not entry_url:
+            continue
+        if platform is not Platform.GENERIC:
+            host = urlsplit(entry_url).hostname
+            if not host or detect_platform(host, settings) is not platform:
+                continue
+        return entry_url
+    return None
 
 
 def normalize_media(
@@ -138,33 +160,31 @@ def normalize_media(
         "thumbnailUrl": _thumbnail(info),
         "formats": [],
         "items": [],
-        "extractorVersion": safe_text(info.get("extractor") or "", 60),
     }
 
     entries = _entries(info)
-    # A list of entries that carry their own formats is a multi-item post
-    # (Instagram carousel, multi-image Pin), not a playlist.
-    has_entry_media = False
-    for entry in entries[:3]:
-        if build_formats(entry, settings, item_index=0):
-            has_entry_media = True
-            break
-    is_playlist = bool(entries) and not has_entry_media
+    bounded_entries = entries[: settings.max_playlist_items]
+    # Build each bounded entry once. Flat playlist entries have no media formats;
+    # gallery entries do. Looking beyond the first three avoids misclassifying a
+    # gallery whose initial entries are unavailable.
+    entry_formats = [
+        build_formats(entry, settings, item_index=index) if isinstance(entry, dict) else []
+        for index, entry in enumerate(bounded_entries)
+    ]
+    has_entry_media = any(entry_formats)
+    playlist_links = [
+        _playlist_entry_url(entry, platform, settings) if isinstance(entry, dict) else None
+        for entry in bounded_entries
+    ]
+    is_playlist = bool(entries) and not has_entry_media and any(playlist_links)
 
     if is_playlist:
         # Playlist: bounded entry list, each entry links back to its own page so the
         # user can extract a single item (no multi-gigabyte archive downloads).
         items = []
-        for index, entry in enumerate(entries[: settings.max_playlist_items]):
-            entry_url = None
-            for key in ("webpage_url", "url"):
-                candidate = entry.get(key)
-                if platform is Platform.YOUTUBE and isinstance(candidate, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate):
-                    entry_url = f"https://www.youtube.com/watch?v={candidate}"
-                    break
-                entry_url = safe_https_url(candidate)
-                if entry_url:
-                    break
+        for index, (entry, entry_url) in enumerate(zip(bounded_entries, playlist_links)):
+            if not isinstance(entry, dict) or not entry_url:
+                continue
             items.append(
                 {
                     "index": index,
@@ -177,10 +197,12 @@ def normalize_media(
                     "formats": [],
                 }
             )
+        item_count = _int(info.get("playlist_count")) or len(entries)
         base.update(
             {
                 "isPlaylist": True,
-                "itemCount": _int(info.get("playlist_count")) or len(items),
+                "itemCount": item_count,
+                "unavailableItemCount": max(0, item_count - len(items)),
                 "items": items,
                 "title": safe_text(info.get("title"), 300) or "Playlist",
             }
@@ -188,16 +210,19 @@ def normalize_media(
         return base
 
     if entries:
-        # Multi-item post (e.g. Instagram carousel, multi-image Pin).
+        # Multi-item post. Preserve original indexes for download selection, but
+        # never label an entry with no usable formats as a downloadable video.
         items = []
-        for index, entry in enumerate(entries[: settings.max_playlist_items]):
-            item_formats = build_formats(entry, settings, item_index=index)
-            item_kind = "image" if item_formats and all(opt["kind"] == "image" for opt in item_formats) else "video"
+        for index, (entry, item_formats) in enumerate(zip(bounded_entries, entry_formats)):
+            if not isinstance(entry, dict) or not item_formats:
+                continue
+            kinds = {opt["kind"] for opt in item_formats}
+            item_kind = "image" if kinds == {"image"} else "audio" if kinds == {"audio"} else "video"
             items.append(
                 {
                     "index": index,
                     "kind": item_kind,
-                    "title": safe_text(entry.get("title"), 200) or ("Image" if item_kind == "image" else "Video") + f" {index + 1}",
+                    "title": safe_text(entry.get("title"), 200) or f"{item_kind.title()} {index + 1}",
                     "creator": _creator(entry) or base["creator"],
                     "durationSeconds": _int(entry.get("duration")),
                     "thumbnailUrl": _thumbnail(entry),
@@ -205,7 +230,22 @@ def normalize_media(
                     "formats": item_formats,
                 }
             )
-        base.update({"kind": "gallery", "itemCount": len(items), "items": items, "formats": []})
+        if not items:
+            raise MediaError(
+                ErrorCode.UNSUPPORTED_CONTENT,
+                message="This post did not contain any downloadable media we can access.",
+                detail="all gallery entries lacked usable formats",
+            )
+        item_count = max(_int(info.get("playlist_count")) or len(entries), len(items))
+        base.update(
+            {
+                "kind": "gallery",
+                "itemCount": item_count,
+                "unavailableItemCount": max(0, item_count - len(items)),
+                "items": items,
+                "formats": [],
+            }
+        )
         return base
 
     formats = build_formats(info, settings)

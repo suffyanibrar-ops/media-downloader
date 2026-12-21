@@ -37,11 +37,12 @@ SQLite coordination or a shared local filesystem.
 ## Reliability and security highlights
 
 - Lazy, automatically migrated SQLite with WAL, busy timeouts and readiness write probes.
-- Atomic job admission: duplicate, per-client, hourly and global checks share the insert transaction.
-- Atomic worker claims, per-attempt directories, ownership/state-fenced writes and crash recovery.
-- Graceful SIGTERM handling stops claims, terminates engine process groups and requeues owned work.
+- Atomic job admission: durable request-window, duplicate, per-client, hourly and global checks share the insert transaction.
+- Atomic worker claims, independent extraction/download attempt budgets, durable backoff, per-attempt directories, ownership/state-fenced writes and crash recovery.
+- Graceful SIGTERM handling stops claims, terminates engine process groups and requeues owned work without exceeding either attempt budget.
 - Strict URL/host validation, DNS/private-range SSRF defenses and redirect revalidation.
-- bounded request bodies, subprocess output, progress reads, timeouts, file sizes and retention.
+- Bounded request bodies, subprocess output, progress reads, timeouts, per-stream/combined byte ceilings and retention.
+- Fail-closed engine validation: downloads require real FFmpeg/ffprobe verification, matching envelope/probe/disk sizes, expected streams, container/extension agreement and an allowlisted container/MIME pairing.
 - Per-job random bearer tokens stored only as SHA-256 hashes; constant-time comparisons.
 - Server-selected formats only—clients cannot supply yt-dlp selectors, paths or output templates.
 - Path-containment checks, symlink-safe file opening, sanitized download names and byte ranges.
@@ -102,11 +103,15 @@ Common variables (the complete annotated list is in `.env.example`):
 | `CLIENT_HASH_SALT` | development fallback | Secret salt for irreversible client rate-limit hashes; set a long random value in production |
 | `MEDIA_WORKER_CONCURRENCY` | `2` | Maximum local engine subprocesses (1–4) |
 | `MEDIA_JOB_TTL_SECONDS` | `900` | Resting-job/file lifetime; active jobs heartbeat |
-| `MEDIA_MAX_ATTEMPTS` | `2` | Maximum attempts for retryable failures |
-| `MEDIA_MAX_FILESIZE_BYTES` | `1572864000` | Download/output size ceiling |
+| `MEDIA_MAX_ATTEMPTS` | `2` | Maximum attempts per operation; extraction and download budgets are independent |
+| `MEDIA_RETRY_BASE_MS` / `MEDIA_RETRY_MAX_MS` | `2000` / `60000` | Durable exponential-backoff bounds for transient failures |
+| `MEDIA_RATE_LIMIT_RETRY_BASE_MS` / `MEDIA_RATE_LIMIT_RETRY_MAX_MS` | `60000` / `300000` | Longer durable backoff bounds for provider rate limits |
+| `MEDIA_MAX_FILESIZE_BYTES` | `1572864000` | Per-stream, combined pre-merge and final-output size ceiling |
 | `MEDIA_MAX_DURATION_SECONDS` | `3600` | Media duration ceiling |
 | `MEDIA_MAX_HEIGHT` | `2160` | Maximum offered video height |
-| `MEDIA_RATE_LIMIT_MAX` | `20` | Process-local extraction requests per window |
+| `MEDIA_SOCKET_TIMEOUT_SECONDS` | `20` | Base yt-dlp socket timeout; named provider policies supply their own bounded overrides |
+| `MEDIA_YTDLP_RETRIES` / `MEDIA_YTDLP_EXTRACTOR_RETRIES` / `MEDIA_YTDLP_FRAGMENT_RETRIES` | `2` / `1` / `3` | Base bounded yt-dlp retry policy; named provider policies supply their own overrides |
+| `MEDIA_RATE_LIMIT_MAX` | `20` | Durable per-client admission attempts per window, including rejected attempts |
 | `MEDIA_MAX_ACTIVE_JOBS_PER_CLIENT` | `3` | Durable per-client active-job ceiling |
 | `MEDIA_MAX_JOBS_PER_HOUR_PER_CLIENT` | `40` | Durable per-client hourly ceiling |
 | `MEDIA_MAX_ACTIVE_JOBS` | `40` | Durable global active-job ceiling |
@@ -188,8 +193,8 @@ can serve only the separate UI described above.
 ## Health and operations
 
 - `GET /api/health/live`: process liveness only; never opens SQLite.
-- `GET /api/health`: readiness, including schema and a real SQLite write probe.
-- `GET /api/capabilities`: diagnostic engine/limits document; `ok:false` identifies failed probes.
+- `GET /api/health`: readiness, including schema, a real SQLite write probe and actual engine/FFmpeg/ffprobe capabilities.
+- `GET /api/capabilities`: diagnostic engine/limits document; `ok:false` identifies failed probes, and `engineReady` requires a real engine version plus FFmpeg and ffprobe.
 - `GET /api/v1/health/platforms`: real outcome aggregates; dependency failures return an error,
   not an empty healthy report.
 - `POST /api/internal/maintenance`: disabled unless `MEDIA_MAINTENANCE_TOKEN` is configured;
@@ -197,7 +202,10 @@ can serve only the separate UI described above.
 
 Terminal files and metadata are redacted/cleaned after expiry. Terminal rows and telemetry are
 pruned after their configured retention periods. Active work is heartbeated; abandoned work is
-recovered after `MEDIA_STALE_JOB_SECONDS`.
+recovered after `MEDIA_STALE_JOB_SECONDS`. Retry delays are persisted before ownership is released;
+extraction and download attempts have separate budgets and attempt directories. Unverified output,
+missing probe sizes, size/container/MIME mismatches and missing required streams are never reported
+as successful downloads.
 
 ## Validation
 
@@ -219,7 +227,8 @@ python3 -m venv .venv
 `test:sqlite` and the default `test:browser` use `tests/fixtures/e2e-stub`: a deterministic engine
 protocol fixture that performs no network access and needs no FFmpeg. These tests verify the real
 Next.js routes, production build, SQLite transactions, worker, authorization, cancellation, file
-bytes, GET/HEAD ranges and restart persistence. They **do not prove live platform availability**.
+bytes, GET/HEAD ranges, noncontiguous gallery selection, audio-only output and restart persistence.
+They **do not prove live platform availability**.
 
 The Python suite skips FFmpeg/ffprobe integration cases when those executables are unavailable.
 CI installs real FFmpeg and runs the complete suite. To opt into external-platform browser tests on

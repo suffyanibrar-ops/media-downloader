@@ -130,15 +130,17 @@ export function sqliteClient(): SQLiteClient | null {
 export function schemaTablesPresent(client: SQLiteClient): {
   mediaJobs: boolean;
   platformHealthEvents: boolean;
+  clientRequestEvents: boolean;
   healthProbe: boolean;
 } {
   const rows = client
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?)")
-    .all("media_jobs", "platform_health_events", "health_probe") as { name: string }[];
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?, ?)")
+    .all("media_jobs", "platform_health_events", "client_request_events", "health_probe") as { name: string }[];
   const names = new Set(rows.map((row) => row.name));
   return {
     mediaJobs: names.has("media_jobs"),
     platformHealthEvents: names.has("platform_health_events"),
+    clientRequestEvents: names.has("client_request_events"),
     healthProbe: names.has("health_probe"),
   };
 }

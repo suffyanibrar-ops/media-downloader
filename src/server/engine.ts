@@ -6,6 +6,17 @@ import path from "node:path";
 
 import { config } from "./config";
 import { AppError, ErrorCode, isErrorCode } from "./errors";
+import {
+  parseDownloadResult,
+  parseEngineCapabilities,
+  parseMediaPayload,
+  type DownloadResult,
+  type EngineCapabilities,
+} from "./media-validation";
+import type { MediaPayload } from "./jobs";
+
+export type { DownloadResult, EngineCapabilities } from "./media-validation";
+export { hasReadyEngine } from "./media-validation";
 
 export type ProgressEvent = {
   stage?: string;
@@ -76,6 +87,10 @@ function engineEnv(): Record<string, string> {
     MEDIA_MAX_DURATION_SECONDS: process.env.MEDIA_MAX_DURATION_SECONDS ?? "3600",
     MEDIA_MAX_FILESIZE_BYTES: process.env.MEDIA_MAX_FILESIZE_BYTES ?? String(1024 * 1024 * 1500),
     MEDIA_MAX_PLAYLIST_ITEMS: process.env.MEDIA_MAX_PLAYLIST_ITEMS ?? "12",
+    MEDIA_SOCKET_TIMEOUT_SECONDS: process.env.MEDIA_SOCKET_TIMEOUT_SECONDS ?? "20",
+    MEDIA_YTDLP_RETRIES: process.env.MEDIA_YTDLP_RETRIES ?? "2",
+    MEDIA_YTDLP_EXTRACTOR_RETRIES: process.env.MEDIA_YTDLP_EXTRACTOR_RETRIES ?? "1",
+    MEDIA_YTDLP_FRAGMENT_RETRIES: process.env.MEDIA_YTDLP_FRAGMENT_RETRIES ?? "3",
     MEDIA_EXTRA_HOSTS: process.env.MEDIA_EXTRA_HOSTS ?? "",
   };
   const ffmpeg = path.join(config.runtimeBinDir, "ffmpeg");
@@ -303,7 +318,7 @@ function envelopeData(envelope: CliEnvelope, exitCode: number | null): Record<st
   return envelope.data;
 }
 
-export type ExtractedMedia = Record<string, unknown>;
+export type ExtractedMedia = MediaPayload;
 
 export async function extractMedia(
   url: string,
@@ -316,17 +331,8 @@ export async function extractMedia(
     signal: options.signal,
   });
   const envelope = await readEnvelope(options.resultFile, `${output.stdout}\n${output.stderr}`);
-  return envelopeData(envelope, output.exitCode) as ExtractedMedia;
+  return parseMediaPayload(envelopeData(envelope, output.exitCode));
 }
-
-export type DownloadResult = {
-  storedPath: string;
-  fileName: string;
-  mimeType: string;
-  sizeBytes: number;
-  outputInfo: Record<string, unknown>;
-  container: string;
-};
 
 export async function downloadMedia(options: {
   url: string;
@@ -366,32 +372,8 @@ export async function downloadMedia(options: {
   });
   const envelope = await readEnvelope(options.resultFile, `${output.stdout}\n${output.stderr}`);
   const data = envelopeData(envelope, output.exitCode);
-  if (typeof data.storedPath !== "string" || !data.storedPath.trim()) {
-    throw new AppError(ErrorCode.EXTRACTOR_FAILURE, {
-      detail: "engine result is missing storedPath",
-      retryable: true,
-    });
-  }
-  return data as unknown as DownloadResult;
+  return parseDownloadResult(data);
 }
-
-export type EngineCapabilities = {
-  engine: string;
-  engineVersion: string | null;
-  ejsVersion: string | null;
-  ffmpeg: boolean;
-  ffprobe: boolean;
-  jsRuntime: string | null;
-  maxHeight: number;
-  maxDurationSeconds: number;
-  maxFilesizeBytes: number;
-  maxPlaylistItems: number;
-  extraHostsEnabled: number;
-  /** True when curl_cffi is installed (enables extractor impersonation). */
-  impersonation: boolean;
-  /** Maintained yt-dlp extractor availability per platform. */
-  platformExtractors: Record<string, { extractorKeys: string[]; available: boolean | null; resolvedKeys: string[] }> | null;
-};
 
 let capabilityCache: { value: EngineCapabilities; expiresAt: number } | null = null;
 let capabilityRequest: Promise<EngineCapabilities | null> | null = null;
@@ -407,7 +389,7 @@ async function loadCapabilities(): Promise<EngineCapabilities | null> {
     });
     const envelope = await readEnvelope(tempFile, output.stdout);
     const data = envelopeData(envelope, output.exitCode);
-    const value = data as unknown as EngineCapabilities;
+    const value = parseEngineCapabilities(data);
     capabilityCache = { value, expiresAt: Date.now() + 60_000 };
     return value;
   } catch {

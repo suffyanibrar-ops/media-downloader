@@ -42,6 +42,30 @@ def test_facebook_error_classification(raw, url, kind, expected, retryable):
     assert "detail" not in mapped.to_public_dict()
 
 
+def test_extractor_login_redirect_is_not_misclassified_as_photo_failure():
+    raw = (
+        "ERROR: [facebook] No video formats found!\n"
+        "--- extractor log ---\n"
+        "[debug] GET https://www.facebook.com/login/?next=%2Fphoto.php%3Ffbid%3D1587644152730955"
+    )
+    mapped = FacebookAdapter()._classify_error(
+        MediaError(ErrorCode.EXTRACTOR_FAILURE, detail=raw),
+        validated(PHOTO_URL, "post"),
+    )
+    assert mapped.code == ErrorCode.FACEBOOK_LOGIN_REQUIRED
+    assert mapped.retryable is False
+    assert "detail" not in mapped.to_public_dict()
+
+
+def test_login_url_in_photo_query_is_not_a_redirect_wall():
+    raw = "No video formats found; source=https://www.facebook.com/photo/?next=https://www.facebook.com/login/"
+    mapped = FacebookAdapter()._classify_error(
+        MediaError(ErrorCode.EXTRACTOR_FAILURE, detail=raw),
+        validated(PHOTO_URL, "post"),
+    )
+    assert mapped.code == ErrorCode.FACEBOOK_PHOTO_EXTRACTION_FAILED
+
+
 def test_numeric_id_containing_404_is_not_http_evidence():
     error = MediaError(ErrorCode.EXTRACTOR_FAILURE, detail="GET /nasa/posts/pfbid404AbCdEf failed unexpectedly")
     mapped = FacebookAdapter()._classify_error(error, validated())

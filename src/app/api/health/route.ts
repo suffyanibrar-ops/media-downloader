@@ -1,10 +1,9 @@
-import { existsSync } from "node:fs";
-import path from "node:path";
-
 import { db, databaseInitializationError, isDatabaseConfigured, schemaTablesPresent, sqliteClient } from "@/db";
 import { eq, sql } from "drizzle-orm";
 
 import { config } from "@/server/config";
+import { engineCapabilities } from "@/server/engine";
+import { hasReadyEngine } from "@/server/media-validation";
 import { getWorker } from "@/server/worker";
 import { healthProbe } from "@/db/schema";
 
@@ -50,7 +49,8 @@ export async function GET() {
       const client = sqliteClient();
       if (client && database) {
         const tables = schemaTablesPresent(client);
-        schemaOk = tables.mediaJobs && tables.platformHealthEvents && tables.healthProbe;
+        schemaOk =
+          tables.mediaJobs && tables.platformHealthEvents && tables.clientRequestEvents && tables.healthProbe;
         journalMode = String(client.pragma("journal_mode", { simple: true }) ?? "");
 
         // Write probe: upsert the single health_probe row inside a synchronous
@@ -76,9 +76,8 @@ export async function GET() {
     }
   }
 
-  const enginePresent =
-    existsSync(path.join(config.servicesDir, "media_core", "cli.py")) &&
-    existsSync(path.join(config.pythonDepsDir, "yt_dlp"));
+  const capabilities = await engineCapabilities();
+  const engineReady = hasReadyEngine(capabilities);
   const serverless =
     process.env.VERCEL === "1" ||
     process.env.NETLIFY === "true" ||
@@ -93,7 +92,7 @@ export async function GET() {
     database &&
     schemaOk &&
     writable &&
-    enginePresent &&
+    engineReady &&
     (worker || !config.workerEnabled);
 
   return Response.json(
@@ -108,7 +107,15 @@ export async function GET() {
         writable,
         journalMode,
       },
-      engine: enginePresent,
+      engine: engineReady,
+      engineDetails: capabilities
+        ? {
+            version: capabilities.engineVersion,
+            ffmpeg: capabilities.ffmpeg,
+            ffprobe: capabilities.ffprobe,
+            jsRuntime: capabilities.jsRuntime,
+          }
+        : null,
       worker,
       serverless,
       latencyMs,

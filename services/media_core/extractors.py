@@ -126,8 +126,18 @@ def _impersonate_target(name: str | None):
     return target
 
 
-def ytdlp_base_options(settings: Settings, logger: _CaptureLogger, *, impersonate: str | None = None) -> dict[str, Any]:
-    """Allowlisted yt-dlp settings shared by extraction and downloading."""
+def ytdlp_base_options(
+    settings: Settings,
+    logger: _CaptureLogger,
+    *,
+    impersonate: str | None = None,
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Allowlisted yt-dlp settings shared by extraction and downloading.
+
+    Adapter policies may override only bounded network retry/timeout keys; no
+    provider metadata or user input is accepted here.
+    """
     options: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -135,10 +145,10 @@ def ytdlp_base_options(settings: Settings, logger: _CaptureLogger, *, impersonat
         "color": "never",
         "logger": logger,
         "cachedir": False,
-        "socket_timeout": 20,
-        "retries": 2,
-        "extractor_retries": 1,
-        "fragment_retries": 3,
+        "socket_timeout": settings.socket_timeout_seconds,
+        "retries": settings.retries,
+        "extractor_retries": settings.extractor_retries,
+        "fragment_retries": settings.fragment_retries,
         "consoletitle": False,
         "restrictfilenames": True,
         "windowsfilenames": False,
@@ -150,6 +160,18 @@ def ytdlp_base_options(settings: Settings, logger: _CaptureLogger, *, impersonat
         "geo_bypass": False,
         "allow_unplayable_formats": False,
     }
+    if policy:
+        bounds = {
+            "socket_timeout": (1, 120),
+            "retries": (0, 10),
+            "extractor_retries": (0, 5),
+            "fragment_retries": (0, 10),
+        }
+        for key, (minimum, maximum) in bounds.items():
+            value = policy.get(key)
+            # Bool is an int subclass in Python; never accept it as a number.
+            if isinstance(value, int) and not isinstance(value, bool):
+                options[key] = min(max(value, minimum), maximum)
     if settings.has_js_runtime and settings.js_runtime:
         options["js_runtimes"] = {settings.js_runtime: {"path": settings.js_runtime_path}}
     if settings.ffmpeg:
@@ -210,6 +232,21 @@ def _require_disk_space(job_dir: Path, settings: Settings) -> None:
         )
 
 
+def _enforce_transfer_size(
+    downloaded: Any,
+    total: Any,
+    settings: Settings,
+) -> None:
+    """Hard byte ceiling for both announced and actually streamed payloads."""
+    limit = settings.max_filesize_bytes
+    for label, value in (("announced", total), ("downloaded", downloaded)):
+        if isinstance(value, (int, float)) and value > limit:
+            raise MediaError(
+                ErrorCode.FILE_TOO_LARGE,
+                detail=f"{label} size {int(value)} exceeds limit {limit}",
+            )
+
+
 def _verify_output(
     output_info: dict[str, Any],
     *,
@@ -219,8 +256,12 @@ def _verify_output(
     expected_duration: float | None,
 ) -> None:
     """Never report a file as ready when it is truncated or missing streams."""
-    if output_info.get("verified") is False:
-        return  # ffprobe unavailable on this server; nothing to assert
+    if output_info.get("verified") is not True:
+        raise MediaError(
+            ErrorCode.EXTRACTOR_UNAVAILABLE,
+            message="Media verification is unavailable or did not succeed.",
+            detail="refusing to report an unverified download as successful",
+        )
 
     if kind == "image":
         if not output_info.get("width") or not output_info.get("height"):
@@ -306,12 +347,22 @@ class YtDlpAdapter:
     open_graph_fallback: bool = False
     #: Platform-specific message when a sign-in wall is encountered.
     login_wall_message: str | None = None
+    #: Bounded provider network policy. Social adapters avoid amplifying rate limits.
+    network_policy: dict[str, Any] = {}
+
+    def _network_options(self, settings: Settings, logger: _CaptureLogger) -> dict[str, Any]:
+        return ytdlp_base_options(
+            settings,
+            logger,
+            impersonate=self.impersonate,
+            policy=self.network_policy,
+        )
 
     # --- extraction -------------------------------------------------------
     def _probe_raw(self, validated: ValidatedUrl, settings: Settings, *, extra: dict[str, Any] | None) -> dict[str, Any]:
         YoutubeDL, errors = _ytdlp()
         logger = _CaptureLogger()
-        options = ytdlp_base_options(settings, logger, impersonate=self.impersonate)
+        options = self._network_options(settings, logger)
         options.update(_playlist_options(validated, settings))
         options["skip_download"] = True
         options["extract_flat"] = options.get("extract_flat", False)
@@ -469,10 +520,15 @@ class YtDlpAdapter:
 
         entry = info
         if item_index is not None:
-            entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
-            if item_index < 0 or item_index >= len(entries):
+            entries = info.get("entries") or []
+            if not isinstance(entries, list) or item_index < 0 or item_index >= len(entries):
                 raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail=f"gallery item {item_index} not present")
             entry = entries[item_index]
+            if not isinstance(entry, dict):
+                raise MediaError(
+                    ErrorCode.FORMAT_UNAVAILABLE,
+                    detail=f"gallery item {item_index} is unavailable",
+                )
 
         options = build_formats(entry, settings, item_index=item_index)
         option = find_option(options, option_id)
@@ -599,6 +655,19 @@ class YtDlpAdapter:
             video_id, audio_id = pair
             video_path = self._fetch(validated, settings, fmt=video_id, dest=src_dir / f"v-{token}.%(ext)s", item_index=item_index, progress=progress, label="video stream", weight=(0.0, 0.85))
             audio_path = self._fetch(validated, settings, fmt=audio_id, dest=src_dir / f"a-{token}.%(ext)s", item_index=item_index, progress=progress, label="audio stream", weight=(0.85, 0.97))
+            # Each response has its own streaming ceiling; also cap their sum
+            # before FFmpeg can create a merged file larger than the job limit.
+            try:
+                _enforce_transfer_size(
+                    video_path.stat().st_size + (audio_path.stat().st_size if audio_path else 0),
+                    None,
+                    settings,
+                )
+            except MediaError:
+                for leftover in (video_path, audio_path):
+                    if leftover is not None:
+                        leftover.unlink(missing_ok=True)
+                raise
             progress({"stage": "processing", "indeterminate": True, "detail": "Merging video and audio streams with FFmpeg"})
             final_path = job_dir / f"media-{token}.{container}"
             try:
@@ -735,7 +804,7 @@ class YtDlpAdapter:
         """Run one real yt-dlp download into `dest`, reporting real progress."""
         YoutubeDL, errors = _ytdlp()
         logger = _CaptureLogger()
-        options = ytdlp_base_options(settings, logger, impersonate=self.impersonate)
+        options = self._network_options(settings, logger)
         options.update(_playlist_options(validated, settings))
         options.update(
             {
@@ -754,12 +823,19 @@ class YtDlpAdapter:
 
         low, high = weight
         span = max(high - low, 0.01)
+        size_error: MediaError | None = None
 
         def hook(status: dict[str, Any]) -> None:
-            if status.get("status") != "downloading":
-                return
+            nonlocal size_error
             downloaded = status.get("downloaded_bytes") or 0
             total = status.get("total_bytes") or status.get("total_bytes_estimate")
+            try:
+                _enforce_transfer_size(downloaded, total, settings)
+            except MediaError as exc:
+                size_error = exc
+                raise
+            if status.get("status") != "downloading":
+                return
             percent = None
             if total:
                 percent = round((downloaded / total) * 100, 1)
@@ -781,10 +857,14 @@ class YtDlpAdapter:
             with YoutubeDL(options) as ydl:
                 ydl.download([validated.url])
         except errors as exc:
+            if size_error is not None:
+                raise size_error from exc
             raise self._map_error(str(exc), logger) from exc
         except MediaError:
             raise
         except Exception as exc:  # noqa: BLE001
+            if size_error is not None:
+                raise size_error from exc
             raise MediaError(ErrorCode.EXTRACTOR_FAILURE, detail=f"{type(exc).__name__}: {exc}") from exc
         log.info("download finished in %.1fs (fmt=%s)", time.time() - started, fmt)
 
@@ -795,12 +875,23 @@ class YtDlpAdapter:
                 message="The download finished but no file was produced.",
                 detail="\n".join(logger.messages[-8:]) or "no output file",
             )
+        try:
+            _enforce_transfer_size(produced.stat().st_size, None, settings)
+        except MediaError:
+            produced.unlink(missing_ok=True)
+            raise
         return produced
 
 
 class YouTubeAdapter(YtDlpAdapter):
     platform = Platform.YOUTUBE
     display_name = "YouTube"
+    network_policy = {
+        "socket_timeout": 30,
+        "retries": 2,
+        "extractor_retries": 1,
+        "fragment_retries": 3,
+    }
 
 
 class InstagramAdapter(YtDlpAdapter):
@@ -808,11 +899,33 @@ class InstagramAdapter(YtDlpAdapter):
     display_name = "Instagram"
     # Public posts/reels: browser-fingerprint parity for signed-out requests.
     impersonate = "chrome"
+    # Image posts and carousels can expose their original media only in the
+    # public link-preview metadata when yt-dlp reports that there is no video.
+    open_graph_fallback = True
+    login_wall_message = (
+        "Instagram did not serve this post to a signed-out request. Only public posts are "
+        "accessible — we never use accounts, cookies or access-control bypasses."
+    )
+    network_policy = {
+        "socket_timeout": 25,
+        "retries": 1,
+        "extractor_retries": 0,
+        "fragment_retries": 1,
+    }
 
     def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
         mapped = super()._map_error(raw, logger)
         lowered = raw.lower()
-        if any(token in lowered for token in ("empty media response", "no media found", "unable to extract", "shareddata")):
+        if any(
+            token in lowered
+            for token in (
+                "empty media response",
+                "no media found",
+                "no video in this post",
+                "unable to extract",
+                "shareddata",
+            )
+        ):
             return MediaError(
                 ErrorCode.UNSUPPORTED_CONTENT,
                 message="Instagram did not return accessible media for this link. It may be private, deleted, or require a signed-in session.",
@@ -824,6 +937,12 @@ class InstagramAdapter(YtDlpAdapter):
 class PinterestAdapter(YtDlpAdapter):
     platform = Platform.PINTEREST
     display_name = "Pinterest"
+    network_policy = {
+        "socket_timeout": 20,
+        "retries": 1,
+        "extractor_retries": 0,
+        "fragment_retries": 1,
+    }
     # yt-dlp's Pinterest extractor currently returns video formats only. Image
     # Pins publish their original image in public link-preview metadata instead.
     open_graph_fallback = True
@@ -858,6 +977,12 @@ class FacebookAdapter(YtDlpAdapter):
 
     platform = Platform.FACEBOOK
     display_name = "Facebook"
+    network_policy = {
+        "socket_timeout": 25,
+        "retries": 1,
+        "extractor_retries": 0,
+        "fragment_retries": 1,
+    }
     open_graph_fallback = True
     login_wall_message = (
         "Facebook did not serve this post to a signed-out request. Only public videos, Reels "
@@ -935,7 +1060,12 @@ class FacebookAdapter(YtDlpAdapter):
             token in text for token in ("private video", "private post", "private photo", "this content is private", "private account")
         ):
             return mapped(ErrorCode.FACEBOOK_CONTENT_PRIVATE, retryable=False)
-        if error.code == ErrorCode.LOGIN_REQUIRED or any(
+        login_redirect = re.search(
+            r"(?<![\w=])https?://(?:[a-z0-9-]+\.)*facebook\.com/"
+            r"(?:login(?:\.php)?|checkpoint|authwall)(?:[/?\s]|$)",
+            text,
+        )
+        if error.code == ErrorCode.LOGIN_REQUIRED or login_redirect or any(
             token in text for token in ("login required", "log in", "log into", "sign in to", "signed in", "logged in", "requires authentication", "login wall")
         ):
             return mapped(ErrorCode.FACEBOOK_LOGIN_REQUIRED, message=self.login_wall_message, retryable=False)
@@ -1055,6 +1185,12 @@ class LinkedInAdapter(YtDlpAdapter):
 
     platform = Platform.LINKEDIN
     display_name = "LinkedIn"
+    network_policy = {
+        "socket_timeout": 20,
+        "retries": 1,
+        "extractor_retries": 0,
+        "fragment_retries": 1,
+    }
     open_graph_fallback = True
     login_wall_message = (
         "LinkedIn shows this post only to signed-in visitors. Only public posts can be processed, "
@@ -1117,12 +1253,23 @@ def _pick_produced_file(dest: Path) -> Path | None:
 def _mime_for(ext: str, kind: str) -> str:
     from .formats import MIME_BY_EXT
 
+    # Container extensions are not sufficient for audio-only WebM/MP4/Matroska.
+    # Honour the verified media kind before applying the generic extension map.
+    if kind == "audio":
+        if ext in ("mp4", "m4a"):
+            return "audio/mp4"
+        if ext in ("webm", "weba"):
+            return "audio/webm"
+        if ext in ("opus", "ogg"):
+            return "audio/ogg"
+        if ext == "mkv":
+            return "audio/x-matroska"
+    if kind == "video" and ext == "mkv":
+        return "video/x-matroska"
+    if kind == "video" and ext == "ogg":
+        return "video/ogg"
     if ext in MIME_BY_EXT:
         return MIME_BY_EXT[ext]
-    if ext == "webm":
-        return "audio/webm" if kind == "audio" else "video/webm"
-    if ext == "mkv":
-        return "video/x-matroska"
     return "application/octet-stream"
 
 

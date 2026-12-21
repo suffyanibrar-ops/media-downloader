@@ -159,8 +159,12 @@ if (!ci) {
     warn(`yt-dlp is not installed at ${pydeps}; API jobs will answer EXTRACTOR_UNAVAILABLE. Run: bash scripts/bootstrap-runtime.sh`);
   }
   const ffmpeg = env.MEDIA_FFMPEG_PATH || join(runtimeDir, "bin", "ffmpeg");
+  const ffprobe = env.MEDIA_FFPROBE_PATH || join(runtimeDir, "bin", "ffprobe");
   if (!existsSync(ffmpeg)) {
-    warn(`FFmpeg not found at ${ffmpeg}; merges and audio conversion will fail (pass MEDIA_FFMPEG_PATH or run the bootstrap script).`);
+    warn(`FFmpeg not found at ${ffmpeg}; readiness and verified downloads require it (pass MEDIA_FFMPEG_PATH or run the bootstrap script).`);
+  }
+  if (!existsSync(ffprobe)) {
+    warn(`ffprobe not found at ${ffprobe}; readiness and verified downloads require it (pass MEDIA_FFPROBE_PATH or run the bootstrap script).`);
   }
   try {
     accessSync(dirname(storageDir), constants.W_OK);

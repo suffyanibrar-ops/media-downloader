@@ -1,0 +1,165 @@
+name: Real public media matrix (manual only)
+
+on:
+  workflow_call:
+    inputs:
+      confirm_public:
+        description: "Confirm signed-out testing of public URLs only"
+        type: boolean
+        required: true
+      confirm_download:
+        description: "Authorize real downloads of the public media selected by the server"
+        type: boolean
+        required: true
+      cases_json:
+        description: "Optional JSON case array; empty uses the maintained matrix"
+        type: string
+        default: ""
+        required: false
+      require_success:
+        description: "Fail when any case is not a fully verified extraction and download"
+        type: boolean
+        default: false
+        required: true
+  workflow_dispatch:
+    inputs:
+      confirm_public:
+        description: "Confirm signed-out testing of public URLs only; no login, proxy, CAPTCHA solving or bypass"
+        type: boolean
+        default: false
+        required: true
+      confirm_download:
+        description: "Authorize real downloads of the public media selected by the server"
+        type: boolean
+        default: false
+        required: true
+      cases_json:
+        description: "Optional JSON array of {id,url,expectedPlatform,reference} cases; empty uses the maintained matrix"
+        type: string
+        default: ""
+        required: false
+      require_success:
+        description: "Fail the workflow when any case is not a fully verified extraction and download"
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  real-media-matrix:
+    name: Production API extraction, download and byte verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SQLITE_DATABASE_PATH: ${{ github.workspace }}/.runtime/live-matrix/medialift.sqlite
+      MEDIA_STORAGE_DIR: ${{ github.workspace }}/.runtime/live-matrix/jobs
+      MEDIA_RUNTIME_DIR: ${{ github.workspace }}/.runtime/live-matrix/runtime
+      MEDIA_SERVICES_DIR: ${{ github.workspace }}/services
+      MEDIA_PYTHON_BIN: python3
+      MEDIA_FFMPEG_PATH: /usr/bin/ffmpeg
+      MEDIA_FFPROBE_PATH: /usr/bin/ffprobe
+      MEDIA_JS_RUNTIME: node
+      MEDIA_WORKER_POLL_MS: 300
+      MEDIA_JOB_TTL_SECONDS: 3600
+      MEDIA_EXTRACT_TIMEOUT_SECONDS: 120
+      MEDIA_DOWNLOAD_TIMEOUT_SECONDS: 300
+      MEDIA_MAX_FILESIZE_BYTES: 104857600
+      MEDIA_MAX_DURATION_SECONDS: 600
+      CLIENT_HASH_SALT: isolated-live-matrix-not-a-credential
+      NEXT_TELEMETRY_DISABLED: 1
+    steps:
+      - name: Require explicit public-media and download confirmation
+        env:
+          CONFIRM_PUBLIC: ${{ inputs.confirm_public }}
+          CONFIRM_DOWNLOAD: ${{ inputs.confirm_download }}
+        run: |
+          if [ "$CONFIRM_PUBLIC" != "true" ] || [ "$CONFIRM_DOWNLOAD" != "true" ]; then
+            echo "Refusing real media testing without both explicit confirmations."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: services/requirements-runtime.txt
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install matched FFmpeg and ffprobe
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install pinned engine dependencies
+        run: pip install -r services/requirements-runtime.txt
+      - name: Install application dependencies
+        run: npm ci
+      - name: Build the production application
+        run: npm run build
+      - name: Start isolated production API
+        run: |
+          mkdir -p "$(dirname "$SQLITE_DATABASE_PATH")" "$MEDIA_STORAGE_DIR" "$MEDIA_RUNTIME_DIR"
+          nohup node node_modules/next/dist/bin/next start -H 127.0.0.1 -p 3100 > .runtime/live-matrix/server.log 2>&1 &
+          echo $! > .runtime/live-matrix/server.pid
+          for attempt in {1..60}; do
+            if curl -fsS http://127.0.0.1:3100/api/health > .runtime/live-matrix/health.json; then
+              cat .runtime/live-matrix/health.json
+              exit 0
+            fi
+            sleep 1
+          done
+          cat .runtime/live-matrix/server.log
+          exit 1
+      - name: Run real extraction and download matrix
+        env:
+          CONFIRM_PUBLIC: ${{ inputs.confirm_public }}
+          CONFIRM_DOWNLOAD: ${{ inputs.confirm_download }}
+          CASES_JSON: ${{ inputs.cases_json }}
+          REQUIRE_SUCCESS: ${{ inputs.require_success }}
+          MEDIALIFT_BASE_URL: http://127.0.0.1:3100
+        run: |
+          status=0
+          args=(
+            --base-url "$MEDIALIFT_BASE_URL"
+            --database "$SQLITE_DATABASE_PATH"
+            --storage-root "$MEDIA_STORAGE_DIR"
+            --ffprobe "$MEDIA_FFPROBE_PATH"
+            --output .runtime/live-matrix/live-matrix.json
+            --summary-out .runtime/live-matrix/live-matrix-summary.md
+            --extract-timeout 300
+            --download-timeout 660
+            --annotations
+          )
+          if [ -n "${CASES_JSON//[[:space:]]/}" ]; then
+            python3 - <<'PY'
+          import os
+          from pathlib import Path
+          Path('.runtime/live-matrix/cases.json').write_text(os.environ['CASES_JSON'], encoding='utf-8')
+          PY
+            args+=(--cases .runtime/live-matrix/cases.json)
+          fi
+          if [ "$REQUIRE_SUCCESS" = "true" ]; then
+            args+=(--require-success)
+          fi
+          python3 scripts/verify-live-matrix.py "${args[@]}" || status=$?
+          if [ -f .runtime/live-matrix/live-matrix-summary.md ]; then
+            cat .runtime/live-matrix/live-matrix-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+      - name: Upload sanitized matrix report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: real-media-matrix-report
+          path: |
+            .runtime/live-matrix/live-matrix.json
+            .runtime/live-matrix/live-matrix-summary.md
+          retention-days: 30
+          if-no-files-found: ignore
+      - name: Stop isolated API
+        if: always()
+        run: |
+          if [ -f .runtime/live-matrix/server.pid ]; then
+            kill "$(cat .runtime/live-matrix/server.pid)" 2>/dev/null || true
+          fi

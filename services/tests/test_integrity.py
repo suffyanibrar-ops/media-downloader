@@ -129,7 +129,7 @@ def test_download_accepts_binary_payload_past_the_guard(monkeypatch, settings, v
 def test_verify_output_still_rejects_missing_streams():
     with pytest.raises(MediaError):
         _verify_output(
-            {"hasVideo": False, "hasAudio": False, "durationSeconds": 10.0},
+            {"verified": True, "hasVideo": False, "hasAudio": False, "durationSeconds": 10.0},
             kind="video",
             expects_video=True,
             expects_audio=True,

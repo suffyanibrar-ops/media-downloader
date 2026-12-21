@@ -36,6 +36,12 @@ def download_media(
     settings = settings or get_settings()
     if not option_id or len(option_id) > 64:
         raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="invalid option id")
+    if not settings.has_ffmpeg:
+        raise MediaError(
+            ErrorCode.EXTRACTOR_UNAVAILABLE,
+            message="Media downloads require FFmpeg and ffprobe for output verification.",
+            detail="refusing to start a download that cannot be verified",
+        )
     validated = normalize_url(url, settings)
     adapter = get_adapter(validated.platform)
     outcome = adapter.download(

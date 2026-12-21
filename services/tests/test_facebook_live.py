@@ -53,10 +53,32 @@ def test_select_option_supports_single_and_multiple_media():
     single = {"formats": [{"id": "image-0"}, {"id": "image-1"}], "items": []}
     assert live._select_option(single, None, None) == ("image-0", None)
     assert live._select_option(single, "image-1", None) == ("image-1", None)
-    multiple = {"formats": [], "items": [{"formats": [{"id": "e0-image"}]}, {"formats": [{"id": "e1-image"}]}]}
+    multiple = {
+        "formats": [],
+        "items": [
+            {"index": 0, "formats": [{"id": "e0-image"}]},
+            {"index": 1, "formats": [{"id": "e1-image"}]},
+        ],
+    }
     with pytest.raises(MediaError):
         live._select_option(multiple, None, None)
     assert live._select_option(multiple, "e1-image", 1) == ("e1-image", 1)
+
+    noncontiguous = {
+        "formats": [],
+        "items": [
+            {"index": 1, "formats": [{"id": "e1-audio", "kind": "audio"}]},
+            {"index": 3, "formats": [{"id": "e3-image", "kind": "image"}]},
+        ],
+    }
+    assert live._select_option(noncontiguous, "e3-image", 3) == ("e3-image", 3)
+    with pytest.raises(MediaError):
+        live._select_option(noncontiguous, "e3-image", 1)
+    assert [row["itemIndex"] for row in live._format_summaries(noncontiguous)] == [1, 3]
+    assert live._select_option({"formats": [], "items": [noncontiguous["items"][1]]}, None, None) == (
+        "e3-image",
+        3,
+    )
 
 
 def _mock_main(monkeypatch, settings, tmp_path, media, download_impl):
@@ -103,7 +125,14 @@ def test_report_traces_resolution_and_verifies_downloaded_bytes(monkeypatch, set
             "mimeType": "image/jpeg",
             "container": "jpg",
             "sizeBytes": len(payload),
-            "outputInfo": {"width": 1200, "height": 800, "hasVideo": True, "hasAudio": False},
+            "outputInfo": {
+                "verified": True,
+                "sizeBytes": len(payload),
+                "width": 1200,
+                "height": 800,
+                "hasVideo": False,
+                "hasAudio": False,
+            },
         }
 
     report_path = _mock_main(monkeypatch, settings, tmp_path, media, fake_download)
@@ -116,6 +145,36 @@ def test_report_traces_resolution_and_verifies_downloaded_bytes(monkeypatch, set
     assert report["download"]["sha256"] == hashlib.sha256(payload).hexdigest()
     assert report["download"]["width"] == 1200
     assert job_dirs and not job_dirs[0].exists()
+
+
+@pytest.mark.parametrize(
+    ("output_info", "expected_code"),
+    [
+        ({"verified": False, "sizeBytes": 4}, ErrorCode.EXTRACTOR_UNAVAILABLE),
+        ({"verified": True, "sizeBytes": 999}, ErrorCode.EXTRACTOR_FAILURE),
+    ],
+)
+def test_manual_download_rejects_unverified_or_inconsistent_output(
+    monkeypatch, settings, output_info, expected_code
+):
+    media = {"formats": [{"id": "img-0"}], "items": []}
+
+    def fake_download(raw, option_id, job_dir, *, item_index, settings):
+        path = job_dir / "photo.jpg"
+        path.write_bytes(b"test")
+        return {
+            "storedPath": str(path),
+            "fileName": "photo.jpg",
+            "mimeType": "image/jpeg",
+            "container": "jpg",
+            "sizeBytes": 4,
+            "outputInfo": output_info,
+        }
+
+    monkeypatch.setattr(live, "download_media", fake_download)
+    with pytest.raises(MediaError) as excinfo:
+        live._download_one(SHARE_URL, media, settings, None, None)
+    assert excinfo.value.code == expected_code
 
 
 def test_empty_extraction_does_not_claim_post_is_deleted(monkeypatch, settings, tmp_path):

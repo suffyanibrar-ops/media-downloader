@@ -1,10 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { and, count, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, count, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import fs from "node:fs/promises";
 import path from "node:path";
 
 import { db } from "@/db";
-import { mediaJobs, platformHealthEvents, type MediaJobRow } from "@/db/schema";
+import { clientRequestEvents, mediaJobs, platformHealthEvents, type MediaJobRow } from "@/db/schema";
 
 import { config } from "./config";
 import { AppError, ErrorCode } from "./errors";
@@ -24,7 +24,8 @@ export const JOB_STATUSES = [
 
 export type JobStatus = (typeof JOB_STATUSES)[number];
 
-export const ACTIVE_STATUSES: JobStatus[] = ["queued", "extracting", "downloading", "processing"];
+/** Jobs that still consume a client/global slot or block a duplicate URL. */
+export const ACTIVE_STATUSES: JobStatus[] = ["queued", "extracting", "ready", "downloading", "processing"];
 const TERMINAL_STATUSES: JobStatus[] = ["completed", "failed", "cancelled", "expired"];
 const RUNNING_STATUSES: JobStatus[] = ["extracting", "downloading", "processing"];
 const JOB_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -66,7 +67,7 @@ export type FormatOption = {
 
 export type MediaItem = {
   index: number;
-  kind: "video" | "image";
+  kind: "video" | "audio" | "image";
   title: string;
   creator?: string | null;
   durationSeconds?: number | null;
@@ -82,11 +83,12 @@ export type MediaPayload = {
   resolvedUrl?: string;
   webpageUrl?: string;
   extractor?: string | null;
-  extractorVersion?: string | null;
   urlKind?: string;
   kind?: "video" | "audio" | "image" | "gallery";
   isPlaylist?: boolean;
+  /** Total source items; items[] may be bounded or omit unavailable entries. */
   itemCount?: number;
+  unavailableItemCount?: number;
   title: string;
   description?: string | null;
   creator?: string | null;
@@ -140,8 +142,6 @@ export function jobDir(jobId: string): string {
 
 /* ------------------------------------------------------------------ rate limits */
 
-const extractHits = new Map<string, number[]>();
-
 export async function createJob(input: {
   sourceUrl: string;
   normalizedUrl: string;
@@ -151,32 +151,33 @@ export async function createJob(input: {
 }): Promise<MediaJobRow> {
   const now = Date.now();
 
-  // Admission is one IMMEDIATE transaction: rate-limit checks, the duplicate
-  // guard and INSERT cannot be interleaved with another writer. In particular,
-  // two simultaneous requests for the same URL cannot both pass a standalone
-  // SELECT and then create duplicate active jobs. The in-memory fixed-window
-  // counter is process-local; durable active/hourly/global limits are enforced
-  // by SQLite and therefore also hold across processes sharing the database.
-  const create = db.transaction(
-    (tx) => {
-      const windowStart = now - config.rateLimitWindowMs;
-      const hits = (extractHits.get(input.clientHash) ?? []).filter((stamp) => stamp > windowStart);
-      if (hits.length >= config.rateLimitMax) {
-        extractHits.set(input.clientHash, hits);
-        throw new AppError(ErrorCode.RATE_LIMITED, {
-          detail: `in-memory window: ${hits.length}/${config.rateLimitMax}`,
-          retryable: true,
-        });
-      }
-      // Count every admission attempt, including duplicate/over-limit requests
-      // and durable DB failures. Otherwise a flood of rejected requests could
-      // bypass the process-local window. This fail-closed counter is deliberately
-      // outside SQLite's rollback semantics; all durable checks remain atomic.
-      hits.push(now);
-      extractHits.set(input.clientHash, hits);
-      if (extractHits.size > 5000) {
-        const keys = [...extractHits.keys()].slice(0, Math.floor(extractHits.size / 2));
-        for (const key of keys) extractHits.delete(key);
+  // One IMMEDIATE transaction covers the durable request window, duplicate and
+  // capacity checks, and INSERT. Failures are returned rather than thrown inside
+  // the transaction so the rejected request event commits too. This preserves
+  // fail-closed abuse accounting across restarts and multiple Node processes.
+  const admission = db.transaction(
+    (tx): { row: MediaJobRow | null; failure: AppError | null } => {
+      const windowStart = new Date(now - config.rateLimitWindowMs);
+      tx.delete(clientRequestEvents).where(lt(clientRequestEvents.createdAt, windowStart)).run();
+      const [recent] = tx
+        .select({ value: count() })
+        .from(clientRequestEvents)
+        .where(
+          and(
+            eq(clientRequestEvents.clientHash, input.clientHash),
+            gt(clientRequestEvents.createdAt, windowStart),
+          ),
+        )
+        .all();
+      tx.insert(clientRequestEvents).values({ clientHash: input.clientHash, createdAt: new Date(now) }).run();
+      if ((recent?.value ?? 0) >= config.rateLimitMax) {
+        return {
+          row: null,
+          failure: new AppError(ErrorCode.RATE_LIMITED, {
+            detail: `durable window: ${recent?.value ?? 0}/${config.rateLimitMax}`,
+            retryable: true,
+          }),
+        };
       }
 
       const [duplicate] = tx
@@ -192,10 +193,13 @@ export async function createJob(input: {
         .limit(1)
         .all();
       if (duplicate) {
-        throw new AppError(ErrorCode.RATE_LIMITED, {
-          message: "That link is already being processed. Wait for it to finish, then try again.",
-          detail: `duplicate active job ${duplicate.id}`,
-        });
+        return {
+          row: null,
+          failure: new AppError(ErrorCode.RATE_LIMITED, {
+            message: "That link is already being processed. Wait for it to finish, then try again.",
+            detail: `duplicate active job ${duplicate.id}`,
+          }),
+        };
       }
 
       const [activeRow] = tx
@@ -204,10 +208,13 @@ export async function createJob(input: {
         .where(and(eq(mediaJobs.clientHash, input.clientHash), inArray(mediaJobs.status, ACTIVE_STATUSES)))
         .all();
       if ((activeRow?.value ?? 0) >= config.maxActiveJobsPerClient) {
-        throw new AppError(ErrorCode.RATE_LIMITED, {
-          message: "You already have several jobs in progress. Wait for them to finish.",
-          detail: `active jobs for client: ${activeRow?.value}`,
-        });
+        return {
+          row: null,
+          failure: new AppError(ErrorCode.RATE_LIMITED, {
+            message: "You already have several jobs in progress. Wait for them to finish.",
+            detail: `active jobs for client: ${activeRow?.value}`,
+          }),
+        };
       }
 
       const [hourlyRow] = tx
@@ -221,10 +228,13 @@ export async function createJob(input: {
         )
         .all();
       if ((hourlyRow?.value ?? 0) >= config.maxJobsPerHourPerClient) {
-        throw new AppError(ErrorCode.RATE_LIMITED, {
-          message: "Hourly job limit reached. Please try again later.",
-          detail: `jobs in the last hour: ${hourlyRow?.value}`,
-        });
+        return {
+          row: null,
+          failure: new AppError(ErrorCode.RATE_LIMITED, {
+            message: "Hourly job limit reached. Please try again later.",
+            detail: `jobs in the last hour: ${hourlyRow?.value}`,
+          }),
+        };
       }
 
       const [globalActive] = tx
@@ -233,9 +243,12 @@ export async function createJob(input: {
         .where(inArray(mediaJobs.status, ACTIVE_STATUSES))
         .all();
       if ((globalActive?.value ?? 0) >= config.maxActiveJobsGlobal) {
-        throw new AppError(ErrorCode.QUEUE_OVERLOAD, {
-          detail: `global active jobs: ${globalActive?.value}`,
-        });
+        return {
+          row: null,
+          failure: new AppError(ErrorCode.QUEUE_OVERLOAD, {
+            detail: `global active jobs: ${globalActive?.value}`,
+          }),
+        };
       }
 
       const [row] = tx
@@ -252,13 +265,19 @@ export async function createJob(input: {
         })
         .returning()
         .all();
-      if (!row) throw new AppError(ErrorCode.INTERNAL_ERROR, { detail: "insert returned no row" });
-
-      return row;
+      if (!row) {
+        return {
+          row: null,
+          failure: new AppError(ErrorCode.INTERNAL_ERROR, { detail: "insert returned no row" }),
+        };
+      }
+      return { row, failure: null };
     },
     { behavior: "immediate" },
   );
-  return create;
+  if (admission.failure) throw admission.failure;
+  if (!admission.row) throw new AppError(ErrorCode.INTERNAL_ERROR, { detail: "admission returned no job" });
+  return admission.row;
 }
 
 export async function getJobRow(jobId: string): Promise<MediaJobRow | null> {
@@ -296,6 +315,8 @@ export async function updateJob(
     outputInfo: Record<string, unknown> | null;
     workerId: string | null;
     durationMs: number | null;
+    downloadAttempts: number;
+    nextAttemptAt: Date | null;
     expiresAt: Date | null;
     completedAt: Date | null;
     cancelledAt: Date | null;
@@ -348,6 +369,8 @@ export async function requestDownload(
       startedAt: null,
       completedAt: null,
       durationMs: null,
+      downloadAttempts: 0,
+      nextAttemptAt: null,
       expiresAt: new Date(now.getTime() + config.jobTtlMs),
       updatedAt: now,
     })
@@ -392,7 +415,7 @@ export async function cancelJob(job: MediaJobRow): Promise<MediaJobRow> {
     .where(
       and(
         eq(mediaJobs.id, job.id),
-        inArray(mediaJobs.status, [...ACTIVE_STATUSES, "ready"]),
+        inArray(mediaJobs.status, ACTIVE_STATUSES),
       ),
     )
     .returning();
@@ -478,7 +501,8 @@ export async function recordHealthEvent(event: {
   errorCode?: string | null;
   durationMs?: number | null;
   queueDelayMs?: number | null;
-  extractorVersion?: string | null;
+  /** Actual yt-dlp version, not the extractor's display name. */
+  engineVersion?: string | null;
 }): Promise<void> {
   try {
     await db.insert(platformHealthEvents).values({
@@ -488,7 +512,7 @@ export async function recordHealthEvent(event: {
       errorCode: event.errorCode ?? null,
       durationMs: event.durationMs ?? null,
       queueDelayMs: event.queueDelayMs ?? null,
-      extractorVersion: event.extractorVersion ?? null,
+      engineVersion: event.engineVersion ?? null,
     });
   } catch (error) {
     // Telemetry must never break a job.
@@ -505,6 +529,7 @@ export type PlatformHealthRow = {
   successRate: number | null;
   avgDurationMs: number | null;
   avgQueueDelayMs: number | null;
+  lastSuccessAt: string | null;
   lastFailureAt: string | null;
   topErrors: { code: string; count: number }[];
 };
@@ -517,6 +542,7 @@ type RawHealthRow = {
   failures: number | string;
   avg_duration_ms: number | string | null;
   avg_queue_delay_ms: number | string | null;
+  last_success_at: string | Date | number | null;
   last_failure_at: string | Date | number | null;
 };
 
@@ -536,6 +562,9 @@ export async function platformHealthSummary(days = 7): Promise<PlatformHealthRow
       failures: sql<number>`sum(case when ${platformHealthEvents.outcome} = 'failure' then 1 else 0 end)`,
       avg_duration_ms: sql<number | null>`cast(round(avg(${platformHealthEvents.durationMs})) as integer)`,
       avg_queue_delay_ms: sql<number | null>`cast(round(avg(${platformHealthEvents.queueDelayMs})) as integer)`,
+      last_success_at: sql<
+        number | null
+      >`max(case when ${platformHealthEvents.outcome} = 'success' then ${platformHealthEvents.createdAt} end)`,
       last_failure_at: sql<
         number | null
       >`max(case when ${platformHealthEvents.outcome} = 'failure' then ${platformHealthEvents.createdAt} end)`,
@@ -583,6 +612,7 @@ export async function platformHealthSummary(days = 7): Promise<PlatformHealthRow
       avgDurationMs: row.avg_duration_ms === null ? null : Number(row.avg_duration_ms),
       avgQueueDelayMs: row.avg_queue_delay_ms === null ? null : Number(row.avg_queue_delay_ms),
       // `createdAt` is stored as epoch milliseconds, so max(...) comes back as a number.
+      lastSuccessAt: row.last_success_at ? new Date(Number(row.last_success_at)).toISOString() : null,
       lastFailureAt: row.last_failure_at ? new Date(Number(row.last_failure_at)).toISOString() : null,
       topErrors: errorRows
         .filter(
