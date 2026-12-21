@@ -41,7 +41,7 @@ const FB_ID = /^\d{5,25}$/;
 const FB_CODE = /^[A-Za-z0-9_-]{4,64}$/;
 const FB_TOKEN = /^[A-Za-z0-9_-]{8,120}$/;
 const LI_URN = /^urn:li:(activity|ugcPost):\d{10,25}$/;
-const LI_ACTIVITY = /activity-\d{10,25}/;
+const LI_ACTIVITY = /activity-(\d{10,25})/;
 const TIKTOK_ID = /^\d{5,25}$/;
 const TIKTOK_USER = /^@[A-Za-z0-9._-]{1,64}$/;
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
@@ -406,7 +406,10 @@ function normalizeLinkedIn(url: URL): UrlValidation {
   }
 
   if (segments[0] === "posts" && segments[1]) {
-    if (LI_ACTIVITY.test(segments[1])) return ok(`https://www.linkedin.com/posts/${segments[1]}`);
+    const activity = segments[1].match(LI_ACTIVITY);
+    // Match the Python core's native-extractor canonical form. In particular,
+    // short/trailing /posts/ suffixes must not fall through to Generic yt-dlp.
+    if (activity) return ok(`https://www.linkedin.com/feed/update/urn:li:activity:${activity[1]}/`);
     return fail("UNSUPPORTED_CONTENT", MESSAGES.linkedin);
   }
 

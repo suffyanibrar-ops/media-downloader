@@ -19,8 +19,7 @@ _FB_ID = re.compile(r"^\d{5,25}$")
 _FB_CODE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _FB_TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,120}$")
 _LI_URN = re.compile(r"^urn:li:(activity|ugcPost):\d{10,25}$")
-_LI_ACTIVITY = re.compile(r"activity-\d{10,25}")
-_LI_ACTIVITY_ANY = re.compile(r"-activity-\d{10,25}")
+_LI_ACTIVITY = re.compile(r"activity-(?P<id>\d{10,25})")
 _TIKTOK_ID = re.compile(r"^\d{5,25}$")
 _TIKTOK_USER = re.compile(r"^@[A-Za-z0-9._-]{1,64}$")
 
@@ -397,8 +396,20 @@ def _normalize_linkedin(url: str, original: str) -> ValidatedUrl:
 
     if segments[:1] == ["posts"] and len(segments) >= 2:
         slug = segments[1]
-        if _LI_ACTIVITY.search(slug):
-            return ValidatedUrl(Platform.LINKEDIN, f"https://www.linkedin.com/posts/{slug}", "post", original)
+        activity = _LI_ACTIVITY.search(slug)
+        if activity:
+            # Canonicalize to the activity URN supported by yt-dlp's native
+            # LinkedIn extractor. Some public /posts/ slugs have a short or
+            # trailing suffix that its /posts/ matcher does not accept; leaving
+            # those URLs unchanged silently falls through to Generic extraction
+            # and can fail again when the download phase refreshes media URLs.
+            urn = f"urn:li:activity:{activity.group('id')}"
+            return ValidatedUrl(
+                Platform.LINKEDIN,
+                f"https://www.linkedin.com/feed/update/{urn}/",
+                "post",
+                original,
+            )
         raise MediaError(
             ErrorCode.UNSUPPORTED_CONTENT,
             message=_LI_UNSUPPORTED,
