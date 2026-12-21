@@ -15,6 +15,7 @@ Design rules
 """
 from __future__ import annotations
 
+import copy
 import importlib.util
 import logging
 import re
@@ -674,8 +675,8 @@ class YtDlpAdapter:
 
         if pair is not None:
             video_id, audio_id = pair
-            video_path = self._fetch(validated, settings, fmt=video_id, dest=src_dir / f"v-{token}.%(ext)s", item_index=item_index, progress=progress, label="video stream", weight=(0.0, 0.85))
-            audio_path = self._fetch(validated, settings, fmt=audio_id, dest=src_dir / f"a-{token}.%(ext)s", item_index=item_index, progress=progress, label="audio stream", weight=(0.85, 0.97))
+            video_path = self._fetch(validated, settings, fmt=video_id, dest=src_dir / f"v-{token}.%(ext)s", item_index=item_index, progress=progress, label="video stream", weight=(0.0, 0.85), entry=entry)
+            audio_path = self._fetch(validated, settings, fmt=audio_id, dest=src_dir / f"a-{token}.%(ext)s", item_index=item_index, progress=progress, label="audio stream", weight=(0.85, 0.97), entry=entry)
             # Each response has its own streaming ceiling; also cap their sum
             # before FFmpeg can create a merged file larger than the job limit.
             try:
@@ -724,6 +725,7 @@ class YtDlpAdapter:
                 label="media",
                 weight=(0.0, 0.97),
                 merge_container=container if requires_merge else None,
+                entry=entry,
             )
             if option.get("requiresTranscode") and option.get("convertTo") == "mp3":
                 progress({"stage": "processing", "indeterminate": True, "detail": "Converting audio to MP3 with FFmpeg"})
@@ -821,8 +823,9 @@ class YtDlpAdapter:
         label: str,
         weight: tuple[float, float],
         merge_container: str | None = None,
+        entry: dict[str, Any] | None = None,
     ) -> Path:
-        """Run one real yt-dlp download into `dest`, reporting real progress."""
+        """Download refreshed media info without a second page extraction."""
         YoutubeDL, errors = _ytdlp()
         logger = _CaptureLogger()
         options = self._network_options(settings, logger)
@@ -877,7 +880,15 @@ class YtDlpAdapter:
         try:
             with YoutubeDL(options) as ydl:
                 self._configure_ytdlp(ydl)
-                ydl.download([validated.url])
+                if entry is None:
+                    # Compatibility for direct adapter callers. Production passes
+                    # the freshly resolved entry from download() above.
+                    ydl.download([validated.url])
+                else:
+                    # process_ie_result selects the requested format from these
+                    # fresh URLs. A deep copy keeps pair downloads independent
+                    # and prevents yt-dlp's in-place processing mutating metadata.
+                    ydl.process_ie_result(copy.deepcopy(entry), download=True)
         except errors as exc:
             if size_error is not None:
                 raise size_error from exc

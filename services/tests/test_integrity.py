@@ -51,7 +51,7 @@ def test_missing_file_is_not_flagged(tmp_path):
 
 
 def _fake_fetch_returning(payload: bytes):
-    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None):
+    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None, entry=None):
         target = Path(str(dest).replace("%(ext)s", "mp4"))
         target.write_bytes(payload)
         return target

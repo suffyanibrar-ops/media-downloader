@@ -86,7 +86,7 @@ def _merged_option() -> dict:
 
 
 def _fake_fetch_factory(video_src: Path, audio_src: Path, *, swap: bool = False):
-    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None):
+    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None, entry=None):
         # Format id 140 is the audio stream in these fixtures.
         is_video = str(fmt) != "140"
         if swap:
@@ -203,7 +203,7 @@ def test_gallery_download_uses_original_index_after_unavailable_entry(monkeypatc
     )
     seen_indexes: list[int | None] = []
 
-    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None):
+    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None, entry=None):
         seen_indexes.append(item_index)
         target = Path(str(dest).replace("%(ext)s", "mp4"))
         target.write_bytes(b"deterministic-gallery-media")
@@ -234,7 +234,7 @@ def test_combined_streams_are_capped_before_merge(monkeypatch, settings, validat
     job_dir = tmp_path / "job"
     job_dir.mkdir()
 
-    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None):
+    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None, entry=None):
         target = Path(str(dest).replace("%(ext)s", "mp4" if str(fmt) != "140" else "m4a"))
         target.write_bytes(b"x" * 60)
         return target
@@ -455,6 +455,88 @@ def test_transfer_size_rejects_announced_and_streamed_overflow(settings):
             _enforce_transfer_size(downloaded, total, small)
         assert excinfo.value.code == ErrorCode.FILE_TOO_LARGE
     _enforce_transfer_size(100, 100, small)
+
+
+def test_native_download_uses_refreshed_entry_without_extracting_page_twice(monkeypatch, settings, validated, tmp_path):
+    class FakeErrors(Exception):
+        pass
+
+    processed: list[dict] = []
+
+    class FakeYtdlp:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def download(self, urls):
+            raise FakeErrors(f"unexpected second page extraction: {urls}")
+
+        def process_ie_result(self, entry, download=True):
+            processed.append(entry)
+            entry["title"] = "mutated copy"
+            target = Path(self.options["outtmpl"]["default"].replace("%(ext)s", "mp4"))
+            target.write_bytes(b"deterministic-video")
+            return entry
+
+    monkeypatch.setattr(extractors, "_ytdlp", lambda: (FakeYtdlp, FakeErrors))
+    monkeypatch.setattr(
+        extractors,
+        "describe",
+        lambda path, settings: {
+            "verified": True,
+            "sizeBytes": path.stat().st_size,
+            "durationSeconds": 2,
+            "hasVideo": True,
+            "hasAudio": True,
+        },
+    )
+    settings = dataclasses.replace(settings, ffmpeg="/test/ffmpeg", ffprobe="/test/ffprobe")
+    entry = {
+        "_type": "video",
+        "id": "123",
+        "title": "Refreshed entry",
+        "webpage_url": validated.url,
+        "extractor": "youtube",
+        "extractor_key": "Youtube",
+        "duration": 2,
+        "formats": [
+            {
+                "format_id": "18",
+                "url": "https://media.example/video.mp4",
+                "ext": "mp4",
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "width": 1280,
+                "height": 720,
+            }
+        ],
+    }
+    option = {
+        "id": "best",
+        "selector": "18",
+        "kind": "video",
+        "container": "mp4",
+        "requiresMerge": False,
+        "requiresTranscode": False,
+        "height": 720,
+    }
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+
+    outcome = YouTubeAdapter()._execute_download(
+        validated, option, entry, None, job_dir, settings, lambda event: None
+    )
+
+    assert outcome.stored_path.read_bytes() == b"deterministic-video"
+    assert len(processed) == 1
+    assert processed[0] is not entry
+    assert processed[0]["title"] == "mutated copy"
+    assert entry["title"] == "Refreshed entry"
 
 
 def test_fetch_preserves_streaming_size_error_through_ytdlp_wrapping(monkeypatch, settings, validated, tmp_path):

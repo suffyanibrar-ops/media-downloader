@@ -95,7 +95,7 @@ def test_selected_download_uses_the_same_canonical_post(monkeypatch, settings_no
     )
     seen: list[str] = []
 
-    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None):
+    def fake_fetch(self, validated, settings, *, fmt, dest, item_index, progress, label, weight, merge_container=None, entry=None):
         seen.append(validated.url)
         path = Path(str(dest).replace("%(ext)s", "mp4"))
         path.write_bytes(b"deterministic-video")
