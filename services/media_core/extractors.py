@@ -1335,6 +1335,20 @@ class LinkedInAdapter(YtDlpAdapter):
         return mapped
 
 
+class TikTokAdapter(YtDlpAdapter):
+    """Single public TikTok videos through the maintained extractor."""
+
+    platform = Platform.TIKTOK
+    display_name = "TikTok"
+    impersonate = "chrome"
+    network_policy = {
+        "socket_timeout": 20,
+        "retries": 1,
+        "extractor_retries": 0,
+        "fragment_retries": 1,
+    }
+
+
 class GenericAdapter(YtDlpAdapter):
     """Adapter for additional hosts explicitly enabled via MEDIA_EXTRA_HOSTS."""
 
@@ -1348,6 +1362,7 @@ _ADAPTERS: dict[Platform, ExtractorAdapter] = {
     Platform.PINTEREST: PinterestAdapter(),
     Platform.FACEBOOK: FacebookAdapter(),
     Platform.LINKEDIN: LinkedInAdapter(),
+    Platform.TIKTOK: TikTokAdapter(),
     Platform.GENERIC: GenericAdapter(),
 }
 

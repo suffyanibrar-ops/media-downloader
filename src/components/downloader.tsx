@@ -537,7 +537,7 @@ export function Downloader({
                 >
                   {hint
                     ? `Paste a ${hint.name} link — ${hint.tagline.toLowerCase()}.`
-                    : "Paste a public YouTube, Instagram, Pinterest, Facebook or LinkedIn link. Private and unsupported links are refused."}
+                    : "Paste a public YouTube, Instagram, Pinterest, Facebook, LinkedIn or TikTok link. Private and unsupported links are refused."}
                 </motion.p>
               )}
             </AnimatePresence>

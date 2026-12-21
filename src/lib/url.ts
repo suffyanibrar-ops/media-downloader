@@ -6,7 +6,7 @@
  * before a job is queued. The Python core re-validates authoritatively,
  * including DNS resolution (SSRF guard), before any network request is made.
  */
-export type PlatformKey = "youtube" | "instagram" | "pinterest" | "facebook" | "linkedin" | "generic";
+export type PlatformKey = "youtube" | "instagram" | "pinterest" | "facebook" | "linkedin" | "tiktok" | "generic";
 
 export type UrlKind = "video" | "short" | "playlist" | "post" | "pin" | "media";
 
@@ -27,6 +27,7 @@ export const PLATFORM_LABELS: Record<PlatformKey, string> = {
   pinterest: "Pinterest",
   facebook: "Facebook",
   linkedin: "LinkedIn",
+  tiktok: "TikTok",
   generic: "Supported site",
 };
 
@@ -41,6 +42,8 @@ const FB_CODE = /^[A-Za-z0-9_-]{4,64}$/;
 const FB_TOKEN = /^[A-Za-z0-9_-]{8,120}$/;
 const LI_URN = /^urn:li:(activity|ugcPost):\d{10,25}$/;
 const LI_ACTIVITY = /activity-\d{10,25}/;
+const TIKTOK_ID = /^\d{5,25}$/;
+const TIKTOK_USER = /^@[A-Za-z0-9._-]{1,64}$/;
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
 
 // Mirror the official Pinterest hosts recognized by yt-dlp. Matching is exact
@@ -98,7 +101,7 @@ const MESSAGES = {
   credentials: "Links with a username or password in them are not accepted.",
   host: "This address points to a private or internal destination and cannot be fetched.",
   platform:
-    "This platform is not supported. We currently support YouTube, Instagram, Pinterest, Facebook and LinkedIn links.",
+    "This platform is not supported. We currently support YouTube, Instagram, Pinterest, Facebook, LinkedIn and TikTok links.",
   youtube:
     "Paste a link to a single YouTube video, Short or playlist — channels, search and clip pages are not supported.",
   instagram:
@@ -111,6 +114,7 @@ const MESSAGES = {
   linkedin: "Paste a link to a single LinkedIn post — profile, company and feed pages are not supported.",
   linkedinShort:
     "lnkd.in short links redirect through a LinkedIn sign-in gate. Open the post and copy its full linkedin.com URL.",
+  tiktok: "Paste a link to a single TikTok video — profiles, photos, LIVE and short links are not supported.",
 } as const;
 
 type Failure = { ok: false; code: string; message: string };
@@ -147,6 +151,7 @@ export function detectPlatform(
     return "facebook";
   }
   if (hostMatches(normalized, "linkedin.com") || hostMatches(normalized, "lnkd.in")) return "linkedin";
+  if (hostMatches(normalized, "tiktok.com")) return "tiktok";
   for (const extra of extraHosts) {
     const clean = extra.trim().toLowerCase();
     if (clean && hostMatches(normalized, clean)) return "generic";
@@ -416,6 +421,23 @@ function normalizeLinkedIn(url: URL): UrlValidation {
   return fail("UNSUPPORTED_CONTENT", MESSAGES.linkedin);
 }
 
+function normalizeTikTok(url: URL): UrlValidation {
+  const segments = url.pathname.split("/").filter(Boolean);
+  const [user, kind, id] = segments;
+  if (segments.length >= 3 && TIKTOK_USER.test(user) && kind === "video" && TIKTOK_ID.test(id)) {
+    return {
+      ok: true,
+      value: {
+        platform: "tiktok",
+        platformLabel: PLATFORM_LABELS.tiktok,
+        normalizedUrl: `https://www.tiktok.com/${user}/video/${id}/`,
+        kind: "video",
+      },
+    };
+  }
+  return fail("UNSUPPORTED_CONTENT", MESSAGES.tiktok);
+}
+
 /** Validate + normalize a pasted media URL. */
 export function validateMediaUrl(raw: string, extraHosts: readonly string[] = []): UrlValidation {
   if (typeof raw !== "string") return fail("INVALID_URL", MESSAGES.invalid);
@@ -453,6 +475,7 @@ export function validateMediaUrl(raw: string, extraHosts: readonly string[] = []
   if (platform === "pinterest") return normalizePinterest(url);
   if (platform === "facebook") return normalizeFacebook(url);
   if (platform === "linkedin") return normalizeLinkedIn(url);
+  if (platform === "tiktok") return normalizeTikTok(url);
   return {
     ok: true,
     value: {

@@ -34,7 +34,7 @@ export const metadata: Metadata = {
     template: "%s · MediaLift",
   },
   description:
-    "Paste a public YouTube, Instagram or Pinterest link and download the media that is actually available: real formats, real progress, temporary files.",
+    "Paste a public YouTube, Instagram, Pinterest, Facebook, LinkedIn or TikTok link and download the media that is actually available: real formats, real progress, temporary files.",
   applicationName: siteName,
   authors: [{ name: "MediaLift" }],
   robots: { index: true, follow: true },

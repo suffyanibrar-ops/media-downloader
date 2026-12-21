@@ -48,7 +48,7 @@ export const ERROR_MESSAGES: Record<ErrorCodeValue, string> = {
     "That does not look like a valid link. Paste a full https:// link to a supported post or video.",
   BLOCKED_HOST: "This address points to a private or internal destination and cannot be fetched.",
   UNSUPPORTED_PLATFORM:
-    "This platform is not supported. We currently support YouTube, Instagram, Pinterest, Facebook and LinkedIn links.",
+    "This platform is not supported. We currently support YouTube, Instagram, Pinterest, Facebook, LinkedIn and TikTok links.",
   UNSUPPORTED_CONTENT: "This link does not contain downloadable media we can access.",
   PRIVATE_CONTENT:
     "This content is private. Only public or owner-authorized media can be processed.",

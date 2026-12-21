@@ -37,6 +37,10 @@ PUBLIC_DNS = {
     "media.licdn.com": "108.174.10.10",
     "static.licdn.com": "108.174.10.10",
     "lnkd.in": "108.174.10.10",
+    "tiktok.com": "23.40.24.17",
+    "www.tiktok.com": "23.40.24.17",
+    "m.tiktok.com": "23.40.24.17",
+    "vm.tiktok.com": "23.40.24.17",
     "media.example.com": "93.184.216.34",
     # Hosts that answer with a non-public address (DNS rebinding style).
     "intranet.youtube.com": "10.0.0.7",

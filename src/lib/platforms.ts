@@ -107,6 +107,27 @@ export const PLATFORM_LIST: PlatformMeta[] = [
     example: "https://www.linkedin.com/feed/update/urn:li:activity:…",
   },
   {
+    key: "tiktok",
+    slug: "tiktok",
+    name: "TikTok",
+    href: "/tiktok",
+    host: "tiktok.com",
+    tagline: "Public single-video permalinks",
+    blurb:
+      "Canonical public TikTok video links are handled by the maintained yt-dlp extractor when TikTok serves them to a signed-out request. Profiles, photos, LIVE and unresolved short links are refused rather than guessed.",
+    supports: [
+      "Public /@user/video/... permalinks",
+      "Mobile and tracking URL variants normalized to one canonical video link",
+      "Only the source formats the extractor actually returns",
+    ],
+    limits: [
+      "Profiles, photos, LIVE and short links are not supported",
+      "Private, deleted, region-blocked and session-gated videos fail honestly",
+      "We never use accounts, cookies or access-control bypasses",
+    ],
+    example: "https://www.tiktok.com/@tiktok/video/…",
+  },
+  {
     key: "pinterest",
     slug: "pinterest",
     name: "Pinterest",
