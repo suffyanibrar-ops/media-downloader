@@ -23,6 +23,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
+from urllib.parse import urlsplit
 
 from .config import Settings
 from .errors import ErrorCode, MediaError, map_extractor_error
@@ -45,7 +46,8 @@ from .opengraph import (
     fetch_public_page,
     looks_like_login_wall,
 )
-from .platforms import Platform, ValidatedUrl
+from .platforms import Platform, ValidatedUrl, detect_platform, normalize_url
+from .urlguard import resolve_redirects
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -857,6 +859,62 @@ class FacebookAdapter(YtDlpAdapter):
         "Facebook did not serve this post to a signed-out request. Only public videos, Reels "
         "and posts are accessible — we never use accounts or cookies."
     )
+
+    def _resolve_public_share(self, validated: ValidatedUrl, settings: Settings) -> ValidatedUrl:
+        """Resolve a public `/share/` redirect without weakening access controls.
+
+        yt-dlp's Facebook extractors do not match these share URLs directly. When
+        Facebook supplies a canonical public post redirect, use it for both metadata
+        and the subsequent file download. If there is no redirect, retain the original
+        URL so the existing public Open Graph fallback can still read the share page.
+        """
+        segments = [segment for segment in (urlsplit(validated.url).path or "/").split("/") if segment]
+        if segments[:1] != ["share"] or len(segments) < 3:
+            return validated
+        def stop_at_canonical(candidate: str) -> bool:
+            candidate_path = (urlsplit(candidate).path or "").lower()
+            if any(marker in candidate_path for marker in ("/login", "/checkpoint", "/authwall")):
+                raise MediaError(
+                    ErrorCode.LOGIN_REQUIRED,
+                    message=self.login_wall_message,
+                    detail="Facebook share redirect returned a sign-in wall; no access-control bypass attempted",
+                )
+            candidate_segments = [segment for segment in candidate_path.split("/") if segment]
+            return candidate_segments[:1] != ["share"]
+
+        resolved = resolve_redirects(
+            validated.url,
+            is_allowed_host=lambda host: detect_platform(host, settings) is Platform.FACEBOOK,
+            stop_when=stop_at_canonical,
+        )
+        if resolved == validated.url:
+            return validated
+        path = (urlsplit(resolved).path or "").lower()
+        if any(marker in path for marker in ("/login", "/checkpoint", "/authwall")):
+            raise MediaError(
+                ErrorCode.LOGIN_REQUIRED,
+                message=self.login_wall_message,
+                detail="Facebook share redirect returned a sign-in wall; no access-control bypass attempted",
+            )
+        canonical = normalize_url(resolved, settings)
+        if canonical.platform is not Platform.FACEBOOK:  # defensive: resolver allowlist already enforces this
+            raise MediaError(ErrorCode.BLOCKED_HOST, detail="Facebook share redirected to another platform")
+        return ValidatedUrl(Platform.FACEBOOK, canonical.url, canonical.kind, validated.original)
+
+    def extract(self, validated: ValidatedUrl, settings: Settings) -> dict[str, Any]:
+        return super().extract(self._resolve_public_share(validated, settings), settings)
+
+    def download(
+        self,
+        validated: ValidatedUrl,
+        option_id: str,
+        item_index: int | None,
+        job_dir: Path,
+        settings: Settings,
+        progress: ProgressCallback,
+    ) -> DownloadOutcome:
+        resolved = self._resolve_public_share(validated, settings)
+        return super().download(resolved, option_id, item_index, job_dir, settings, progress)
 
     def _map_error(self, raw: str, logger: _CaptureLogger) -> MediaError:
         mapped = super()._map_error(raw, logger)

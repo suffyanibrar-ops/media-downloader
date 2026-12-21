@@ -168,3 +168,39 @@ def test_redirect_host_allowlist_is_checked_before_dns(settings, monkeypatch, de
         )
 
     assert excinfo.value.code == ErrorCode.BLOCKED_HOST
+
+
+def test_redirect_stop_hook_returns_validated_target_without_probing_it(settings, monkeypatch):
+    short = "https://pin.it/AbCdEf123"
+    canonical = "https://www.pinterest.com/pin/987654321098765432/"
+    calls: list[str] = []
+
+    def fake_probe(url, timeout=8.0):
+        calls.append(url)
+        return canonical
+
+    monkeypatch.setattr(urlguard, "_request_redirect", fake_probe)
+    result = urlguard.resolve_redirects(
+        short,
+        is_allowed_host=lambda host: detect_platform(host, settings) is not None,
+        stop_when=lambda candidate: candidate == canonical,
+    )
+
+    assert result == canonical
+    assert calls == [short]
+
+
+def test_redirect_stop_hook_still_rejects_non_public_target_dns(settings, monkeypatch):
+    monkeypatch.setattr(
+        urlguard,
+        "_request_redirect",
+        lambda _url, timeout=8.0: "https://metadata.pinterest.com/pin/123456789/",
+    )
+
+    with pytest.raises(MediaError) as excinfo:
+        urlguard.resolve_redirects(
+            "https://pin.it/AbCdEf123",
+            is_allowed_host=lambda host: detect_platform(host, settings) is not None,
+            stop_when=lambda _candidate: True,
+        )
+    assert excinfo.value.code == ErrorCode.BLOCKED_HOST

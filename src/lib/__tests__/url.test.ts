@@ -89,6 +89,9 @@ describe("URL normalization", () => {
     expect(normalized("https://www.facebook.com/share/r/AbCd1234/")).toBe(
       "https://www.facebook.com/share/r/AbCd1234/",
     );
+    expect(normalized("https://www.facebook.com/share/p/1Mgke8vaG8/")).toBe(
+      "https://www.facebook.com/share/p/1Mgke8vaG8/",
+    );
     expect(normalized("https://www.facebook.com/nasa/videos/10153231379946729/")).toBe(
       "https://www.facebook.com/nasa/videos/10153231379946729/",
     );

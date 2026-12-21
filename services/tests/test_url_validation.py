@@ -34,6 +34,7 @@ from media_core.platforms import Platform, normalize_url
         ("https://m.facebook.com/reel/1943984979901727/?ref=1", "https://www.facebook.com/reel/1943984979901727/", "video"),
         ("https://fb.watch/abc123XYZ/", "https://fb.watch/abc123XYZ/", "video"),
         ("https://www.facebook.com/share/r/AbCd1234/", "https://www.facebook.com/share/r/AbCd1234/", "video"),
+        ("https://www.facebook.com/share/p/1Mgke8vaG8/", "https://www.facebook.com/share/p/1Mgke8vaG8/", "post"),
         ("https://www.facebook.com/nasa/videos/10153231379946729/", "https://www.facebook.com/nasa/videos/10153231379946729/", "video"),
         (
             "https://www.facebook.com/lidlbulgaria/posts/pfbid0MW5S6ETQoHH2i63SNLUwdG7SoeKyrQvvHz1zh4MyGKxzgR3RwHepLS43wVPeS49Rl?rdid=1",

@@ -70,6 +70,7 @@ export const PLATFORM_LIST: PlatformMeta[] = [
       "Public videos and Reels are read by yt-dlp's maintained Facebook extractors. Public photo and text posts are read from the link-preview metadata the page itself publishes. Anything behind a sign-in wall is reported, never worked around.",
     supports: [
       "Public videos, Reels, /watch links and fb.watch short links",
+      "Public /share/ links when Facebook redirects them to a canonical public post",
       "SD/HD renditions exactly as Facebook publishes them, merged with FFmpeg",
       "Public photo and post pages through their link-preview metadata",
       "Audio-only streams when the extractor exposes them",

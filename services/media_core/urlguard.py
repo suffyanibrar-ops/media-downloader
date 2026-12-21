@@ -257,11 +257,19 @@ def _request_redirect(url: str, timeout: float = 8.0) -> str | None:
     return None
 
 
-def resolve_redirects(url: str, *, is_allowed_host, max_hops: int = MAX_REDIRECT_HOPS) -> str:
+def resolve_redirects(
+    url: str,
+    *,
+    is_allowed_host,
+    max_hops: int = MAX_REDIRECT_HOPS,
+    stop_when=None,
+) -> str:
     """Follow redirects manually, revalidating host/scheme/DNS on every hop.
 
     The host allowlist is checked before every DNS lookup, including the initial
-    URL and each redirect target.
+    URL and each redirect target. An optional ``stop_when`` predicate can return
+    a validated redirect target without probing that target; it never bypasses
+    the host allowlist or public-DNS check.
     """
     current = check_url(url, resolve_dns=False).url
     for _ in range(max_hops):
@@ -275,4 +283,8 @@ def resolve_redirects(url: str, *, is_allowed_host, max_hops: int = MAX_REDIRECT
         if not is_allowed_host(checked.host):
             raise MediaError(ErrorCode.BLOCKED_HOST, detail=f"redirect target not allowlisted: {checked.host}")
         current = checked.url
+        if stop_when is not None and stop_when(current):
+            # The target has passed structural and host-allowlist checks. Resolve
+            # its DNS now, but do not send it another HTTP request unnecessarily.
+            return check_url(current).url
     raise MediaError(ErrorCode.INVALID_URL, message="That short link redirects too many times.", detail="redirect loop")
