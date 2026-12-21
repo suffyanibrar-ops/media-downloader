@@ -53,7 +53,7 @@
     "typescript": "5.9.3",
     "vitest": "^5.1.2"
   },
-  "description": "Premium media downloader for public YouTube, Instagram and Pinterest content",
+  "description": "Premium media downloader for public YouTube, Instagram, Pinterest, Facebook, LinkedIn and TikTok content",
   "license": "MIT",
   "engines": {
     "node": "22.x"

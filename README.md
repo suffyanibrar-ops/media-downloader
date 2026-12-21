@@ -1,7 +1,7 @@
 # MediaLift
 
 MediaLift is a self-hosted web app for downloading **public or owner-authorized** media from
-YouTube, Instagram, Pinterest, Facebook and LinkedIn. It uses real yt-dlp metadata, real format
+YouTube, Instagram, Pinterest, Facebook, LinkedIn and TikTok. It uses real yt-dlp metadata, real format
 selection, a durable job queue, FFmpeg/ffprobe processing and authenticated file delivery. It does
 not collect accounts, cookies or API keys and does not bypass login walls or verification challenges.
 

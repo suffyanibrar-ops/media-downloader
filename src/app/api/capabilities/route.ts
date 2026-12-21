@@ -3,6 +3,7 @@ import { engineCapabilities } from "@/server/engine";
 import { jsonResponse } from "@/server/http";
 import { hasReadyEngine } from "@/server/media-validation";
 import { platformHealthSummary } from "@/server/jobs";
+import { PLATFORM_LIST } from "@/lib/platforms";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -41,13 +42,13 @@ export async function GET() {
   const engineReady = hasReadyEngine(engine);
   return jsonResponse({
     ok: engineReady && telemetryAvailable,
-    platforms: [
-      { key: "youtube", label: "YouTube", urlHosts: ["youtube.com", "youtu.be"] },
-      { key: "instagram", label: "Instagram", urlHosts: ["instagram.com"] },
-      { key: "pinterest", label: "Pinterest", urlHosts: ["pinterest.com", "pin.it"] },
-      { key: "facebook", label: "Facebook", urlHosts: ["facebook.com", "fb.watch"] },
-      { key: "linkedin", label: "LinkedIn", urlHosts: ["linkedin.com"] },
-    ],
+    // Keep the public API in lockstep with the six rendered platform pages.
+    // Host matching remains server-side; this is descriptive registry metadata.
+    platforms: PLATFORM_LIST.map((platform) => ({
+      key: platform.key,
+      label: platform.name,
+      urlHosts: platform.urlHosts,
+    })),
     engine,
     engineReady,
     telemetryAvailable,

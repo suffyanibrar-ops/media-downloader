@@ -5,6 +5,7 @@ import { FaqAccordion } from "@/components/faq-accordion";
 import { Hero } from "@/components/hero";
 import { HowItWorks } from "@/components/how-it-works";
 import { PlatformCards } from "@/components/platform-cards";
+import { PLATFORM_LIST } from "@/lib/platforms";
 import { pageMetadata, siteName, siteUrl } from "@/lib/seo";
 
 export const metadata = pageMetadata({
@@ -40,8 +41,7 @@ const structuredData = {
   applicationCategory: "MultimediaApplication",
   operatingSystem: "Any",
   browserRequirements: "Requires JavaScript",
-  description:
-    "Download public or authorized media from YouTube, Instagram and Pinterest: real formats from a pinned yt-dlp extractor, FFmpeg merging, verified output and automatic cleanup.",
+  description: `Download public or authorized media from ${PLATFORM_LIST.map((platform) => platform.name).join(", ")}: real formats from a pinned yt-dlp extractor, FFmpeg merging, verified output and automatic cleanup.`,
   featureList: [
     "Real format listing from the extractor",
     "FFmpeg stream-copy merging and optional MP3 conversion",
@@ -92,7 +92,7 @@ export default function HomePage() {
             <div className="max-w-2xl">
               <p className="type-eyebrow text-muted-foreground">Supported sources</p>
               <h2 id="platforms" className="type-h2 mt-3 text-foreground">
-                Five platforms, one honest pipeline
+                {PLATFORM_LIST.length} platforms, one honest pipeline
               </h2>
               <p className="type-lead mt-3">
                 Each platform has its own adapter, so a change at one source cannot break the others.

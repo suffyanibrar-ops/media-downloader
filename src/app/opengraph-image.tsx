@@ -1,4 +1,5 @@
 import { ImageResponse } from "next/og";
+import { PLATFORM_LIST } from "@/lib/platforms";
 
 export const alt = "MediaLift — download public video, audio and images";
 export const size = { width: 1200, height: 630 };
@@ -66,8 +67,7 @@ export default function OpenGraphImage() {
             Real formats. Real files. Nothing faked.
           </div>
           <div style={{ fontSize: 28, lineHeight: 1.4, color: "#58606F", maxWidth: 820 }}>
-            Public YouTube, Instagram and Pinterest media — extracted by a pinned yt-dlp engine,
-            merged with FFmpeg, verified with ffprobe, deleted automatically.
+            {`Public ${PLATFORM_LIST.map((platform) => platform.name).join(", ")} media — extracted by a pinned yt-dlp engine, merged with FFmpeg, verified with ffprobe, deleted automatically.`}
           </div>
         </div>
 
