@@ -35,7 +35,16 @@ jobs:
           CLIENT_HASH_SALT: ci-only-salt-value
       - run: npm run lint
       - run: npm run typecheck
-      - run: npm run test
+      - name: Run npm run test
+        run: |
+          mkdir -p .runtime
+          status=0
+          npm run test > .runtime/vitest.log 2>&1 || status=$?
+          cat .runtime/vitest.log
+          if [ "$status" -ne 0 ]; then
+            node scripts/emit-log-annotations.mjs .runtime/vitest.log "Vitest diagnostics"
+          fi
+          exit "$status"
       - run: npm run build
 
   python:
