@@ -105,6 +105,15 @@ try {
   evidence.finalUrl = safeUrl(page.url());
   evidence.title = (await page.title().catch(() => "")).slice(0, 500);
   evidence.bodyText = (await page.locator("body").innerText().catch(() => "")).slice(0, 20_000);
+  evidence.documentMetrics = await page.evaluate(() => {
+    const navigation = performance.getEntriesByType("navigation")[0];
+    const encoder = new TextEncoder();
+    return {
+      decodedBodyBytes: navigation?.decodedBodySize ?? null,
+      domHtmlBytes: encoder.encode(document.documentElement.outerHTML).length,
+      headHtmlBytes: document.head ? encoder.encode(document.head.outerHTML).length : null,
+    };
+  }).catch(() => null);
   evidence.linkedInUrns = await page.evaluate(() => {
     const html = document.documentElement.innerHTML;
     return [...new Set(html.match(/urn:li:(?:activity|ugcPost|share):\d+/g) ?? [])].slice(0, 50);
@@ -146,6 +155,7 @@ const compact = {
   navigation: evidence.navigation,
   finalUrl: evidence.finalUrl,
   title: evidence.title,
+  documentMetrics: evidence.documentMetrics,
   chain: evidence.chain,
   accessMarkers: evidence.accessMarkers,
   linkedInUrns: evidence.linkedInUrns,
