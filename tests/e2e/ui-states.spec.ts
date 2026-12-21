@@ -244,7 +244,9 @@ async function stubApi(page: Page, options: { failWith?: { code: string; message
               sizeBytes: 11_800_000,
               mimeType: "video/mp4",
               info: {
+                verified: true,
                 container: "mov,mp4,m4a,3gp,3g2,mj2",
+                sizeBytes: 11_800_000,
                 durationSeconds: 212.4,
                 hasVideo: true,
                 hasAudio: true,
