@@ -3,6 +3,8 @@
  * Internal diagnostics live in `detail` (server logs only); the API returns
  * `code` and a safe `message`.
  */
+import { sanitizeDiagnostic } from "./diagnostics";
+
 export const ErrorCode = {
   INVALID_URL: "INVALID_URL",
   BLOCKED_HOST: "BLOCKED_HOST",
@@ -153,7 +155,7 @@ export class AppError extends Error {
     this.name = "AppError";
     this.code = code;
     this.userMessage = message;
-    this.detail = options.detail;
+    this.detail = options.detail === undefined ? undefined : sanitizeDiagnostic(options.detail);
     this.retryable = options.retryable ?? false;
   }
 

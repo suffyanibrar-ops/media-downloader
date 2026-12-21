@@ -14,7 +14,7 @@ if it were the requested universal production service.
 
 ## What the current code actually supports
 
-- YouTube, Instagram, Pinterest, Facebook and LinkedIn URL patterns on the explicit allowlist.
+- YouTube, Instagram, Pinterest, Facebook, LinkedIn and TikTok URL patterns on the explicit allowlist.
 - Public/owner-authorized media that the deployed network and extractor can actually access.
 - One download per job, with server-returned format selection and per-job authorization.
 - Multi-image/multi-video/audio posts through a gallery picker; unavailable entries are omitted and
@@ -106,8 +106,8 @@ Source:
 ## Production URL: current blocker and required action
 
 No Render, Fly.io, VPS or other hosting deployment has been authorized or created in this session.
-No production domain has been assigned. The sandbox also cannot verify arbitrary external platforms,
-and its local FFmpeg/ffprobe and Chromium setup is incomplete. A fixture-backed preview would test
+No production domain has been assigned. Local sandbox TLS prevents reliable arbitrary-provider testing,
+so real-provider evidence comes from separately identified hosted runs. A fixture-backed preview tests
 application plumbing only; it must not be represented as a working real-media service.
 
 To produce a real URL, the owner must choose and authorize a host (or deploy the supplied Dockerfile
@@ -121,30 +121,13 @@ then pass the acceptance checks below before it is called production-ready.
 
 ## Verification performed
 
-Local results at commit `2c152c0`:
+Current results and their evidence limits are maintained in the [15-part repair and real-media
+verification report](LIVE_MEDIA_MATRIX.md). It separates deterministic tests, hosted CI, real API and
+Chromium delivery, provider refusals, artifact-retrieval failures, and undeployed production configuration.
 
-- Production Next.js build, ESLint and strict TypeScript: passed.
-- Vitest: **100 passed, 0 failed**.
-- Python pytest: **131 passed, 10 skipped, 0 failed**. Local FFmpeg/ffprobe integration facilities
-  were incomplete; the hosted Engine job installs both tools.
-- Production HTTP/SQLite lifecycle: **45 passed, 0 failed**, using the deterministic engine fixture.
-  This includes parallel admission races, exact file bytes, GET/HEAD ranges, 416 metadata, artifact
-  cache/referrer headers, authorization, cancellation and restart persistence.
-- Deployment self-check with real media disabled: **10/10 passed**.
-- Chromium: **not run locally** because the browser download was blocked by the sandbox TLS connection.
-
-Hosted GitHub Actions result at commit `faee2eb`:
-
-- [Run 50393447534](https://github.com/suffyanibrar-ops/media-downloader/actions/runs/50393447534):
-  **all four jobs passed**—Web (clean install, lint, types, unit tests and build), Engine (pytest with
-  FFmpeg/ffprobe installed), E2E (production SQLite lifecycle, Chromium installation, deployment
-  self-check and Playwright), and Docker (image build and health/capabilities smoke test).
-- Job conclusions were verified through GitHub. A subsequent detailed-log download failed with a
-  network EOF, so this document does not quote unverified hosted pytest or Playwright test counts.
-
-Real external-platform extraction/download remains **unverified**. Fixture, FFmpeg, Chromium and Docker
-success are not evidence that YouTube, Instagram, Pinterest, Facebook, LinkedIn or any additional
-platform works from a production host.
+Fixture, FFmpeg, Chromium and Docker success are not evidence that every advertised platform works from
+a production host. Platform availability must be established on the exact deployment and source URL;
+provider-restricted cases remain non-deliveries rather than being hidden by aggregate CI status.
 
 ## Go/no-go acceptance checklist
 

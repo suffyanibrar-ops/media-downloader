@@ -15,7 +15,7 @@ import path from "node:path";
 import { chromium } from "@playwright/test";
 import { contentDispositionFilename, magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
 import {
-  classifyCaughtError, classifyFailedChecks, classifyTerminalCode, itemErrorCode,
+  classifyCaughtError, classifyFailedChecks, classifyTerminalCode, displayedErrorCode, itemErrorCode,
 } from "./browser-case-classification.mjs";
 
 const reportPath = process.env.REAL_MEDIA_MATRIX_REPORT;
@@ -352,6 +352,16 @@ function writeEvidence(appendSummary = false) {
   return evidence;
 }
 
+function summarizeApiCalls(calls) {
+  return calls.slice(-4).map((call) => ({
+    method: call.method,
+    path: String(call.url ?? "").replace(/^https?:\/\/[^/]+/i, "").split("?", 1)[0].slice(0, 160),
+    status: call.status,
+    errorCode: call.responseBody?.error?.code ?? call.responseBody?.job?.error?.code,
+    jobStatus: call.responseBody?.job?.status ?? call.responseBody?.status,
+  }));
+}
+
 function compactBrowserResult(result) {
   const keys = [
     "caseId", "result", "classification", "apiJobId", "browserJobId", "expectedFormatId", "selectedUiFormatId", "requestedFormatId",
@@ -359,7 +369,7 @@ function compactBrowserResult(result) {
     "byteSize", "sha256", "sha256MatchesApi", "stage", "failureStage",
     "uiExtractionOutcome", "uiJobStatus", "uiErrorCode", "uiExtractionProvider", "uiMediaType",
     "uiCanonicalUrl", "apiExtractionResult", "apiDownloadResult", "temporaryFileDeleted",
-    "databaseDiagnostic",
+    "databaseDiagnostic", "apiCallSummary",
   ];
   const compact = Object.fromEntries(keys.filter((key) => result[key] !== undefined).map((key) => [key, result[key]]));
   compact.checks = {
@@ -588,9 +598,10 @@ try {
         const apiCode = itemErrorCode(item);
         const displayedApiCode = apiCode && extraction.text.includes(apiCode) ? apiCode : null;
         const terminalSnapshot = [...jobSnapshots].reverse().find((snapshot) => snapshot.error?.code);
-        const structuredCode = terminalSnapshot?.error?.code ?? result.uiErrorCode ?? displayedApiCode;
+        const observedCode = terminalSnapshot?.error?.code ?? result.uiErrorCode
+          ?? displayedErrorCode(extraction.text) ?? displayedApiCode;
         if (terminalSnapshot) result.uiJobStatus = terminalSnapshot.status ?? "failed";
-        const terminal = classifyTerminalCode(structuredCode);
+        const terminal = classifyTerminalCode(observedCode);
         const contentUnavailable = extraction.outcome === "no_formats" || terminal?.result === "not_deliverable";
         if (terminal) {
           result.uiErrorCode = terminal.code;
@@ -680,7 +691,7 @@ try {
         if (completion.outcome === "timeout") throw new Error(completion.text);
         await Promise.allSettled(responsePromises);
         const terminal = [...jobSnapshots].reverse().find((snapshot) => snapshot.error?.code);
-        const terminalCode = terminal?.error?.code ?? result.uiErrorCode;
+        const terminalCode = terminal?.error?.code ?? result.uiErrorCode ?? displayedErrorCode(completion.text);
         const classified = classifyTerminalCode(terminalCode);
         if (classified) {
           result.uiErrorCode = classified.code;
@@ -851,6 +862,10 @@ try {
           fs.rmSync(`${tracePath}.sanitizing`, { force: true });
         }
         await context.close().catch(() => undefined);
+      }
+      if (result.result !== "success") {
+        result.apiCallSummary = summarizeApiCalls(evidence.apiCalls);
+        result.jobSnapshots ??= jobSnapshots.slice(-6);
       }
       evidence.result = result;
       fs.writeFileSync(path.join(caseDir, "evidence.json"), `${JSON.stringify(redact(evidence), null, 2)}\n`);

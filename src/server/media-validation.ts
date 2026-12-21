@@ -1,5 +1,6 @@
 import path from "node:path";
 
+import { sanitizeDiagnostic } from "./diagnostics";
 import { AppError, ErrorCode } from "./errors";
 import type { FormatOption, MediaItem, MediaPayload } from "./jobs";
 
@@ -273,14 +274,46 @@ export function parseDownloadResult(value: unknown): DownloadResult {
   if (!path.isAbsolute(storedPath) || storedPath.includes("\0")) invalid("download.storedPath must be an absolute safe path");
   const sizeBytes = number(raw.sizeBytes, "download.sizeBytes", { integer: true, positive: true, required: true })!;
   const outputInfo = object(raw.outputInfo, "download.outputInfo");
-  const verified = boolean(outputInfo.verified, "download.outputInfo.verified");
-  if (verified !== null && typeof verified !== "boolean") invalid("download.outputInfo.verified is invalid");
-  if (outputInfo.sizeBytes !== undefined && outputInfo.sizeBytes !== null) {
-    number(outputInfo.sizeBytes, "download.outputInfo.sizeBytes", { integer: true, positive: true, nullable: true });
-  }
-  for (const key of ["hasVideo", "hasAudio"] as const) {
-    boolean(outputInfo[key], `download.outputInfo.${key}`);
-  }
+  const safeText = (key: string, maxLength: number): string | null => {
+    const value = text(outputInfo[key], `download.outputInfo.${key}`, maxLength, { nullable: true });
+    return value === null ? null : sanitizeDiagnostic(value, maxLength);
+  };
+  // Do not persist arbitrary producer keys: outputInfo is stored in SQLite and
+  // returned in the browser job DTO. Only known, bounded ffprobe metadata crosses
+  // this trust boundary; signed URLs or unexpected diagnostic objects are dropped.
+  const parsedOutputInfo: Record<string, unknown> = {
+    verified: boolean(outputInfo.verified, "download.outputInfo.verified"),
+    container: safeText("container", 120),
+    durationSeconds: number(outputInfo.durationSeconds, "download.outputInfo.durationSeconds", {
+      positive: true,
+      nullable: true,
+    }),
+    sizeBytes: number(outputInfo.sizeBytes, "download.outputInfo.sizeBytes", {
+      integer: true,
+      positive: true,
+      nullable: true,
+    }),
+    hasVideo: boolean(outputInfo.hasVideo, "download.outputInfo.hasVideo"),
+    hasAudio: boolean(outputInfo.hasAudio, "download.outputInfo.hasAudio"),
+    videoCodec: safeText("videoCodec", 80),
+    audioCodec: safeText("audioCodec", 80),
+    width: number(outputInfo.width, "download.outputInfo.width", {
+      integer: true,
+      positive: true,
+      nullable: true,
+    }),
+    height: number(outputInfo.height, "download.outputInfo.height", {
+      integer: true,
+      positive: true,
+      nullable: true,
+    }),
+    fps: number(outputInfo.fps, "download.outputInfo.fps", { positive: true, nullable: true }),
+    bitrate: number(outputInfo.bitrate, "download.outputInfo.bitrate", {
+      integer: true,
+      nullable: true,
+    }),
+    note: safeText("note", 500),
+  };
   const mimeType = text(raw.mimeType, "download.mimeType", 120, { required: true })!;
   if (!MIME.test(mimeType)) invalid("download.mimeType is invalid");
   const container = text(raw.container, "download.container", 10, { required: true })!.toLowerCase();
@@ -290,7 +323,7 @@ export function parseDownloadResult(value: unknown): DownloadResult {
     fileName: text(raw.fileName, "download.fileName", 255, { required: true })!,
     mimeType,
     sizeBytes,
-    outputInfo,
+    outputInfo: parsedOutputInfo,
     container,
   };
 }

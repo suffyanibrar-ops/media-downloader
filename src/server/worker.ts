@@ -7,6 +7,7 @@ import { closeDatabase, db, initializeDatabase } from "@/db";
 import { clientRequestEvents, mediaJobs, platformHealthEvents } from "@/db/schema";
 
 import { config } from "./config";
+import { sanitizeDiagnostic } from "./diagnostics";
 import { downloadMedia, engineCapabilities, extractMedia, killAllChildren, type ProgressEvent } from "./engine";
 import { AppError, ErrorCode } from "./errors";
 import { assertDownloadConsistency } from "./media-validation";
@@ -88,6 +89,11 @@ const toMillis = (value: Date | string | null): number | null => {
 };
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function logDiagnostic(error: unknown): string {
+  const value = error instanceof Error ? error.stack || error.message : String(error);
+  return sanitizeDiagnostic(value);
+}
 
 /**
  * Claim the oldest runnable job atomically (queued extraction or requested download).
@@ -248,6 +254,7 @@ export async function recordFailure(
       ? error
       : new AppError(ErrorCode.INTERNAL_ERROR, { detail: String(error) });
   const ownedStates = requeueStatus === "queued" ? EXTRACTION_STATES : DOWNLOAD_STATES;
+  const errorDetail = appError.detail ? sanitizeDiagnostic(appError.detail, 4000) : null;
 
   if (appError.code === ErrorCode.JOB_CANCELLED) {
     await removeAttemptFiles(job);
@@ -271,7 +278,7 @@ export async function recordFailure(
           nextAttemptAt,
           errorCode: null,
           errorMessage: null,
-          errorDetail: appError.detail?.slice(0, 4000) ?? null,
+          errorDetail,
           progress: {
             stage: "queued",
             indeterminate: true,
@@ -290,7 +297,7 @@ export async function recordFailure(
           nextAttemptAt: null,
           errorCode: appError.code,
           errorMessage: appError.userMessage,
-          errorDetail: appError.detail?.slice(0, 4000) ?? null,
+          errorDetail,
           durationMs,
           completedAt: new Date(),
           expiresAt: new Date(Date.now() + 5 * 60 * 1000),
@@ -371,7 +378,7 @@ export async function processExtraction(job: ClaimedJob): Promise<void> {
         engineVersion: capabilities?.engineVersion ?? null,
       });
     } catch (error) {
-      console.error("[media] could not record extraction telemetry", error);
+      console.error("[media] could not record extraction telemetry", logDiagnostic(error));
     }
   } catch (error) {
     await recordFailure(job, error, "queued", "extract", queueDelayMs, Date.now() - started);
@@ -429,12 +436,12 @@ export async function processDownload(job: ClaimedJob): Promise<void> {
   const onProgress = (event: ProgressEvent) => {
     if (!acceptProgress) return;
     pending = {
-      stage: event.stage,
+      stage: event.stage === undefined ? undefined : sanitizeDiagnostic(event.stage, 80),
       percent: typeof event.percent === "number" && Number.isFinite(event.percent) ? event.percent : null,
       downloadedBytes: event.downloadedBytes,
       totalBytes: event.totalBytes ?? null,
       indeterminate: event.indeterminate ?? event.percent == null,
-      detail: event.detail,
+      detail: event.detail === undefined ? undefined : sanitizeDiagnostic(event.detail, 1000),
       updatedAt: new Date().toISOString(),
     };
     void flush(event.stage !== "downloading");
@@ -542,7 +549,7 @@ export async function processDownload(job: ClaimedJob): Promise<void> {
         engineVersion: capabilities?.engineVersion ?? null,
       });
     } catch (error) {
-      console.error("[media] could not record download telemetry", error);
+      console.error("[media] could not record download telemetry", logDiagnostic(error));
     }
   } catch (error) {
     acceptProgress = false;
@@ -569,13 +576,13 @@ class LocalWorker {
       // Idempotent: returns the already-opened instance when initialized.
       initializeDatabase();
     } catch (error) {
-      console.warn("[media] local worker not started: embedded database is unavailable", error);
+      console.warn("[media] local worker not started: embedded database is unavailable", logDiagnostic(error));
       return;
     }
     this.running = true;
     this.loopPromise = this.loop();
     this.cleanupTimer = setInterval(() => {
-      void runCleanup().catch((error) => console.error("[media] cleanup failed", error));
+      void runCleanup().catch((error) => console.error("[media] cleanup failed", logDiagnostic(error)));
     }, config.cleanupIntervalMs);
     void runCleanup().catch(() => undefined);
     console.log(`[media] local worker ${WORKER_ID} started (concurrency=${config.workerConcurrency})`);
@@ -603,7 +610,7 @@ class LocalWorker {
       try {
         job = await claimNextJob();
       } catch (error) {
-        console.error("[media] claim failed", error);
+        console.error("[media] claim failed", logDiagnostic(error));
         await sleep(3000);
         continue;
       }
@@ -617,7 +624,7 @@ class LocalWorker {
         .catch(async (error) => {
           // Includes failures before the engine call (mkdir, DB read, etc.).
           // Never leave a claimed row stranded until the stale-job sweep.
-          console.error("[media] job processing crashed", error);
+          console.error("[media] job processing crashed", logDiagnostic(error));
           const extracting = claimed.status === "extracting";
           await recordFailure(
             claimed,
@@ -625,7 +632,9 @@ class LocalWorker {
             extracting ? "queued" : "downloading",
             extracting ? "extract" : "download",
             null,
-          ).catch((failureError) => console.error("[media] could not record crashed job", failureError));
+          ).catch((failureError) =>
+            console.error("[media] could not record crashed job", logDiagnostic(failureError)),
+          );
         })
         .finally(() => {
           this.active -= 1;
@@ -721,7 +730,7 @@ async function performShutdown(reason: string): Promise<void> {
       await releaseInterruptedJobs([{ id: jobId, operation: entry.operation }]);
     } catch (error) {
       // The stale-job recovery sweep is the safety net if this update fails.
-      console.error(`[media] shutdown could not requeue job ${jobId}`, error);
+      console.error(`[media] shutdown could not requeue job ${jobId}`, logDiagnostic(error));
     }
   }
 

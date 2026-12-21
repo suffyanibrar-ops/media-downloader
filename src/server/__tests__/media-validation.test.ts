@@ -182,6 +182,41 @@ describe("engine result validation", () => {
     );
   });
 
+  it("allowlists probe metadata before SQLite and browser persistence", () => {
+    const result = parseDownloadResult({
+      ...download(),
+      outputInfo: {
+        verified: true,
+        sizeBytes: 1024,
+        hasVideo: true,
+        hasAudio: true,
+        videoCodec: "h264",
+        bitrate: 0,
+        note: "see https://cdn.example/signed?token=do-not-retain",
+        unexpected: { authorization: "Bearer do-not-retain" },
+      },
+    });
+    expect(result.outputInfo).toMatchObject({ verified: true, videoCodec: "h264", bitrate: 0 });
+    expect(result.outputInfo.note).toBe("see <redacted-url>");
+    expect(result.outputInfo).not.toHaveProperty("unexpected");
+    expect(JSON.stringify(result.outputInfo)).not.toContain("do-not-retain");
+  });
+
+  it("rejects negative probe bitrates without rejecting an unknown zero bitrate", () => {
+    expect(() =>
+      parseDownloadResult({
+        ...download(),
+        outputInfo: { ...download().outputInfo, bitrate: -1 },
+      }),
+    ).toThrow("invalid result");
+    expect(() =>
+      parseDownloadResult({
+        ...download(),
+        outputInfo: { ...download().outputInfo, bitrate: 0 },
+      }),
+    ).not.toThrow();
+  });
+
   it("requires envelope, probe and real file sizes to agree", () => {
     const result = parseDownloadResult(download());
     expect(() =>
