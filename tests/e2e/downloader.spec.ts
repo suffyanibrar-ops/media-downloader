@@ -192,6 +192,75 @@ test.describe("MediaLift downloader", () => {
     expect(createHash("sha256").update(bytes).digest("hex")).toBe("4b4dede9611b77fc8a9484f05d0f661a45c757d74f4c88d66e6f501ccc52b284");
   });
 
+  test("owner copy never retries YouTube across the controlled HTTP boundary", async ({ page, request }) => {
+    const trace = process.env.E2E_OWNER_TRACE;
+    test.skip(!trace, "Requires the controlled owner-copy transport");
+    const submissions: string[] = [];
+    const browserProviderRequests: string[] = [];
+    page.on("request", (request) => {
+      const { hostname, pathname } = new URL(request.url());
+      if (/(^|\.)(youtube\.com|youtu\.be|googlevideo\.com|google[^.]*\.com)$/i.test(hostname)) {
+        browserProviderRequests.push(hostname);
+      }
+      if (request.method() === "POST" && pathname === "/api/v1/extract") {
+        submissions.push(request.postDataJSON().url);
+      }
+    });
+    await page.goto("/youtube");
+    const input = page.getByLabel("YouTube link");
+    const refused = "https://www.youtube.com/watch?v=orTONwA-PuI";
+    const copy = "https://media.example.com/video.mp4";
+    await input.fill(refused);
+    await page.getByRole("button", { name: "Get formats" }).click();
+    const useCopy = page.getByRole("button", { name: "Use an owner-provided MP4 link" });
+    await expect(useCopy).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("alert").filter({ hasText: "CONTENT_UNAVAILABLE" })).toBeVisible();
+    await expect(page.getByText("Available formats")).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Save file" })).toHaveCount(0);
+    const initial = (await fs.readFile(trace!, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    expect(initial).toEqual([["GET", "www.youtube.com"]]);
+    await useCopy.click();
+    await expect(input).toBeEmpty();
+    await expect(input).toBeFocused();
+    expect(submissions).toEqual([refused]);
+    const cookieValue = "private-owner-copy-cookie-sentinel";
+    const headerValue = "private-owner-copy-header-sentinel";
+    await page.context().addCookies([{ name: "audit_control", value: cookieValue, url: page.url() }]);
+    await page.setExtraHTTPHeaders({ "x-audit-control": headerValue });
+    await input.fill(copy);
+    const admitted = page.waitForResponse((response) => response.url().endsWith("/api/v1/extract") && response.status() === 202);
+    await page.getByRole("button", { name: "Get formats" }).click();
+    const { job, jobToken } = await (await admitted).json();
+    expect(jobToken).toBeTruthy();
+    await expect(page.getByText("Available formats")).toBeVisible({ timeout: 20_000 });
+    await page.getByRole("radio", { name: /Source MP4/i }).click();
+    await page.getByRole("button", { name: /^Download/ }).click();
+    const save = page.getByRole("link", { name: "Save file" });
+    await expect(save).toBeVisible({ timeout: 20_000 });
+    const saving = page.waitForEvent("download");
+    await save.click();
+    const file = await saving;
+    const source = createHash("sha256").update(await fs.readFile("tests/fixtures/media/video.mp4")).digest("hex");
+    expect(createHash("sha256").update(await fs.readFile((await file.path())!)).digest("hex")).toBe(source);
+    expect(submissions).toEqual([refused, copy]);
+    const events = (await fs.readFile(trace!, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    expect(events.slice(initial.length)).toEqual([["HEAD", "media.example.com"], ["GET", "media.example.com"]]);
+    expect(browserProviderRequests).toEqual([]);
+    const auditPath = "/api/internal/maintenance?audit=owner-copy";
+    expect((await request.post(auditPath)).status()).toBe(403);
+    const audit = await request.post(auditPath, { headers: { "x-maintenance-token": "controlled-browser-audit" } });
+    expect(audit.ok()).toBeTruthy();
+    const auditText = await audit.text();
+    expect(JSON.parse(auditText).ownerCopies).toContainEqual(expect.objectContaining({
+      jobId: job.id, approvedHost: "media.example.com", sourceSha256: source, fileSha256: source,
+      submitter: expect.stringMatching(/^[a-f0-9]{64}$/),
+      tokenFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/), status: "completed",
+    }));
+    for (const value of [jobToken, copy, cookieValue, headerValue, "controlled-browser-audit"]) {
+      expect(auditText).not.toContain(value);
+    }
+  });
+
   test("keeps gallery source indexes and bytes intact through the production UI", async ({ page }, testInfo) => {
     test.skip(process.env.DETERMINISTIC_ENGINE_E2E !== "1", "Run through scripts/test-browser.sh with the deterministic engine");
     test.setTimeout(90_000);

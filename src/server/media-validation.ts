@@ -13,6 +13,7 @@ import type {
 } from "./jobs";
 
 export type DownloadResult = {
+  sourceSha256?: string;
   storedPath: string;
   fileName: string;
   mimeType: string;
@@ -341,6 +342,8 @@ export function parseMediaPayload(value: unknown): PrivateMediaPayload {
 
 export function parseDownloadResult(value: unknown): DownloadResult {
   const raw = object(value, "download");
+  const sourceSha256 = raw.sourceSha256 === undefined ? undefined : text(raw.sourceSha256, "download.sourceSha256", 64, { required: true })!;
+  if (sourceSha256 !== undefined && !/^[a-f0-9]{64}$/.test(sourceSha256)) invalid("invalid source digest");
   const storedPath = text(raw.storedPath, "download.storedPath", 4096, { required: true })!;
   if (!path.isAbsolute(storedPath) || storedPath.includes("\0")) invalid("download.storedPath must be an absolute safe path");
   const sizeBytes = number(raw.sizeBytes, "download.sizeBytes", { integer: true, positive: true, required: true })!;
@@ -394,6 +397,7 @@ export function parseDownloadResult(value: unknown): DownloadResult {
   const container = text(raw.container, "download.container", 10, { required: true })!.toLowerCase();
   if (!CONTAINER.test(container)) invalid("download.container is invalid");
   return {
+    ...(sourceSha256 ? { sourceSha256 } : {}),
     storedPath,
     fileName: text(raw.fileName, "download.fileName", 255, { required: true })!,
     mimeType,

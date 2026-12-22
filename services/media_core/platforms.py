@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from .config import Settings, get_settings
 from .errors import ErrorCode, MediaError
+from .owner_copy import is_owner_copy, validate_owner_copy
 from .urlguard import assert_public_host, check_url, resolve_redirects
 
 _YT_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -510,8 +511,14 @@ def normalize_url(raw: str, settings: Settings | None = None) -> ValidatedUrl:
     settings = settings or get_settings()
     # Structural validation first (no network), then the host allowlist, and only
     # then DNS — so arbitrary user-supplied hosts are never resolved.
-    checked = check_url(raw, resolve_dns=False)
+    checked = check_url(raw, resolve_dns=False, owner_authorities=settings.owner_copy_hosts)
     platform = detect_platform(checked.host, settings)
+    if platform in (None, Platform.GENERIC) and is_owner_copy(checked.url, settings):
+        url = validate_owner_copy(checked.url, settings)
+        assert_public_host(checked.host, urlsplit(url).port or 443)
+        return ValidatedUrl(Platform.GENERIC, url, "media", raw.strip())
+    if urlsplit(checked.url).port not in (None, 443 if checked.scheme == "https" else 80):
+        raise MediaError(ErrorCode.BLOCKED_HOST, detail="non-default port outside owner copy")
     if platform is None:
         raise MediaError(
             ErrorCode.UNSUPPORTED_PLATFORM,

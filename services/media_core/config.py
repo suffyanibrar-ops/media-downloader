@@ -6,6 +6,7 @@ job directories and server-generated format selectors to the core.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from functools import lru_cache
@@ -24,6 +25,22 @@ def _env_int(name: str, default: int, minimum: int = 1, maximum: int = 2**31 - 1
     except ValueError:
         return default
     return min(max(value, minimum), maximum)
+
+
+def _owner_copy_authorities() -> tuple[str, ...]:
+    authorities = []
+    for entry in os.environ.get("MEDIA_OWNER_COPY_HOSTS", "").split(","):
+        match = re.fullmatch(r"([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?", entry.strip().lower())
+        if not match:
+            continue
+        host = match[1].rstrip(".")
+        port = int(match[2] or 443)
+        if "." not in host or host.startswith(".") or ".." in host or port > 65535:
+            continue
+        if re.search(r"(?:^|\.)(?:youtube\.com|youtu\.be|googlevideo\.com|google[^.]*\.com)$", host):
+            continue
+        authorities.append(host if port == 443 else f"{host}:{port}")
+    return tuple(dict.fromkeys(authorities))
 
 
 def _find_binary(name: str, env_var: str) -> str | None:
@@ -74,6 +91,7 @@ class Settings:
     extractor_retries: int
     fragment_retries: int
     extra_hosts: tuple[str, ...]
+    owner_copy_hosts: tuple[str, ...] = ()
 
     @property
     def has_ffmpeg(self) -> bool:
@@ -111,6 +129,7 @@ class Settings:
             extractor_retries=_env_int("MEDIA_YTDLP_EXTRACTOR_RETRIES", 1, 0, 5),
             fragment_retries=_env_int("MEDIA_YTDLP_FRAGMENT_RETRIES", 3, 0, 10),
             extra_hosts=extra_hosts,
+            owner_copy_hosts=_owner_copy_authorities(),
         )
 
 

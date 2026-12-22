@@ -168,6 +168,7 @@ export async function createJob(input: {
   platform: string;
   clientHash: string;
   tokenHash: string;
+  ownerCopyHost?: string;
 }): Promise<MediaJobRow> {
   const now = Date.now();
 
@@ -279,6 +280,7 @@ export async function createJob(input: {
           platform: input.platform,
           clientHash: input.clientHash,
           accessTokenHash: input.tokenHash,
+          ownerCopyHost: input.ownerCopyHost,
           status: "queued",
           stage: "Waiting for an extraction slot",
           expiresAt: new Date(now + config.jobTtlMs),

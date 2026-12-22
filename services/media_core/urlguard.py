@@ -105,17 +105,24 @@ def assert_public_host(host: str, port: int, *, resolve: bool = True) -> None:
         pass
     else:
         raise MediaError(ErrorCode.BLOCKED_HOST, detail=f"ip literal rejected: {host}")
-    if not resolve:
-        return
-    for address in _resolve(host, port):
+    if resolve:
+        public_addresses(host, port)
+
+
+def public_addresses(host: str, port: int) -> list[str]:
+    """Resolve once and reject the entire answer if any address is non-public."""
+    assert_public_host(host, port, resolve=False)
+    addresses = _resolve(host, port)
+    for address in addresses:
         if not is_public_ip(address):
             raise MediaError(
                 ErrorCode.BLOCKED_HOST,
                 detail=f"host {host} resolved to non-public address {address}",
             )
+    return addresses
 
 
-def check_url(raw: str, *, resolve_dns: bool = True) -> CheckedUrl:
+def check_url(raw: str, *, resolve_dns: bool = True, owner_authorities: tuple[str, ...] = ()) -> CheckedUrl:
     """Structural validation of a single URL. Does not consult the allowlist."""
     if not isinstance(raw, str):
         raise MediaError(ErrorCode.INVALID_URL, detail="url is not a string")
@@ -141,7 +148,7 @@ def check_url(raw: str, *, resolve_dns: bool = True) -> CheckedUrl:
             message="Only http and https links are supported.",
             detail=f"rejected scheme: {scheme or 'none'}",
         )
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None:
         raise MediaError(ErrorCode.INVALID_URL, detail="credentials in url are not allowed")
     if not parts.hostname:
         raise MediaError(ErrorCode.INVALID_URL, detail="missing hostname")
@@ -152,7 +159,9 @@ def check_url(raw: str, *, resolve_dns: bool = True) -> CheckedUrl:
     except ValueError as exc:
         raise MediaError(ErrorCode.INVALID_URL, detail=f"invalid port: {exc}") from exc
     scheme_default_port = 443 if scheme == "https" else 80
-    if port is not None and port != scheme_default_port:
+    if port is not None and port != scheme_default_port and not (
+        scheme == "https" and port > 0 and f"{host}:{port}" in owner_authorities
+    ):
         raise MediaError(
             ErrorCode.BLOCKED_HOST,
             detail=f"port {port} is not the default for {scheme}",

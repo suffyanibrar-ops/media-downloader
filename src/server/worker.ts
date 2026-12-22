@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -11,6 +12,7 @@ import { sanitizeDiagnostic } from "./diagnostics";
 import { downloadMedia, engineCapabilities, extractMedia, killAllChildren, type ProgressEvent } from "./engine";
 import { AppError, ErrorCode } from "./errors";
 import { assertDownloadConsistency } from "./media-validation";
+import { ownerCopyAuthorities } from "./owner-copy";
 import { retryDelayMs } from "./retry";
 import {
   cleanupTerminalJob,
@@ -60,6 +62,10 @@ function attemptDir(job: Pick<ClaimedJob, "id" | "attempts" | "operation">): str
 
 async function removeAttemptFiles(job: Pick<ClaimedJob, "id" | "attempts" | "operation">): Promise<void> {
   await fs.rm(attemptDir(job), { recursive: true, force: true });
+  // Remove only an empty parent; never race a new attempt by deleting its files.
+  await fs.rmdir(jobDir(job.id)).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY" && error.code !== "EEXIST") throw error;
+  });
 }
 
 /**
@@ -360,11 +366,16 @@ export async function processExtraction(job: ClaimedJob): Promise<void> {
   const queueDelayMs = startedAt !== null && createdAt !== null ? Math.max(0, startedAt - createdAt) : null;
   try {
     await fs.mkdir(dir, { recursive: true });
+    const ownerHost = (await getJobRow(job.id))?.ownerCopyHost;
+    if (ownerHost && !ownerCopyAuthorities().includes(ownerHost)) {
+      throw new AppError(ErrorCode.BLOCKED_HOST, { detail: "owner-copy authority is no longer approved" });
+    }
     const media = await extractMedia(job.normalizedUrl, {
       resultFile: path.join(dir, "extract.json"),
       signal: controller.signal,
       timeoutMs: config.extractTimeoutMs,
     });
+    if (ownerHost) await removeAttemptFiles(job);
     const updated = await updateOwnedJob(
       job.id,
       {
@@ -499,6 +510,9 @@ export async function processDownload(job: ClaimedJob): Promise<void> {
       return;
     }
 
+    if (row.ownerCopyHost && (!ownerCopyAuthorities().includes(row.ownerCopyHost) || selected.id !== "owner-copy-mp4")) {
+      throw new AppError(ErrorCode.BLOCKED_HOST, { detail: "owner-copy authority or format is no longer approved" });
+    }
     const result = await downloadMedia({
       url: job.normalizedUrl,
       optionId: selected.id,
@@ -539,6 +553,16 @@ export async function processDownload(job: ClaimedJob): Promise<void> {
     const ext = rawExt.replace(/[^a-z0-9]/g, "").slice(0, 10) || "bin";
     assertDownloadConsistency(result, { sizeBytes: stats.size, extension: ext }, selected.kind);
     const mimeType = result.mimeType;
+    const ownerCopy = selected.id === "owner-copy-mp4";
+    let fileDigest: string | undefined;
+    if (ownerCopy) {
+      const digest = createHash("sha256");
+      for await (const chunk of createReadStream(resolvedStored, { signal: controller.signal })) digest.update(chunk);
+      fileDigest = digest.digest("hex");
+      if (!result.sourceSha256 || result.sourceSha256 !== fileDigest) {
+        throw new AppError(ErrorCode.EXTRACTOR_FAILURE, { detail: "owner-copy source and stored file digests differ" });
+      }
+    }
     const updated = await updateOwnedJob(
       job.id,
       {
@@ -551,6 +575,7 @@ export async function processDownload(job: ClaimedJob): Promise<void> {
         fileSize: stats.size,
         mimeType,
         outputInfo: result.outputInfo ?? null,
+        ...(ownerCopy ? { ownerCopySourceSha256: result.sourceSha256, ownerCopyFileSha256: fileDigest } : {}),
         progress: {
           stage: "completed",
           percent: 100,

@@ -40,3 +40,46 @@ it("does not transition a ready job to downloading with an unavailable worker", 
   expect(mocks.worker).toHaveBeenCalledOnce();
   expect(mocks.download).not.toHaveBeenCalled();
 });
+
+it("does not queue signed, HTTP, non-MP4 or subdomain URLs for a dedicated owner host", async () => {
+  vi.stubEnv("MEDIA_OWNER_COPY_HOSTS", "media.example.com");
+  try {
+    for (const url of ["https://media.example.com/x.mp4?token=test", "http://media.example.com/x.mp4",
+      "https://media.example.com/x.m3u8", "https://sub.media.example.com/x.mp4", "https://@media.example.com/x.mp4"]) {
+      const response = await extract(request({ url }));
+      expect(response.status).toBeGreaterThanOrEqual(400);
+    }
+    expect(mocks.worker).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("does not admit a dedicated owner MP4 when the feature is disabled", async () => {
+  vi.stubEnv("MEDIA_OWNER_COPY_HOSTS", undefined);
+  vi.stubEnv("MEDIA_EXTRA_HOSTS", undefined);
+  try {
+    const response = await extract(request({ url: "https://media.example.com/video.mp4" }));
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: { code: "UNSUPPORTED_PLATFORM" } });
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.worker).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("only accepts the normalized exact custom owner endpoint for a non-default port", async () => {
+  vi.stubEnv("MEDIA_OWNER_COPY_HOSTS", "MEDIA.EXAMPLE.COM.:8443");
+  try {
+    const rejected = await extract(request({ url: "https://media.example.com:8444/video.mp4" }));
+    expect(rejected.status).toBeGreaterThanOrEqual(400);
+    expect(mocks.worker).not.toHaveBeenCalled();
+    const accepted = await extract(request({ url: "https://media.example.com.:8443/video.mp4" }));
+    expect(accepted.status).toBe(503); // structurally admitted, worker deliberately unavailable
+    expect(mocks.worker).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

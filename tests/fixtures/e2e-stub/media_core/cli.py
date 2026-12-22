@@ -279,6 +279,25 @@ def parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = parser().parse_args()
     try:
+        if getattr(args, "url", "") in {"https://www.youtube.com/watch?v=orTONwA-PuI", "https://media.example.com/video.mp4"}:
+            from .owner_copy_control import configure
+
+            configure()
+            from .errors import MediaError
+            from .pipeline import download_media, extract_media
+
+            try:
+                if args.command == "extract":
+                    data = extract_media(args.url)
+                else:
+                    data = download_media(args.url, args.option_id, args.job_dir, item_index=args.item_index,
+                                          progress=lambda event: progress(args.progress_file, event))
+            except MediaError as error:
+                write_json(args.result_file, {"ok": False, "error": {"code": error.code,
+                           "message": error.message, "detail": error.detail, "retryable": error.retryable}})
+                return 2
+            write_json(args.result_file, {"ok": True, "data": data})
+            return 0
         if args.command == "capabilities":
             write_json(args.result_file, {"ok": True, "data": capabilities()})
             return 0

@@ -1,3 +1,4 @@
+import { ownerCopyAuthorities } from "@/server/owner-copy";
 import { AppError, ErrorCode, isErrorCode, toAppError } from "@/server/errors";
 import { engineCapabilities } from "@/server/engine";
 import { hasReadyEngine } from "@/server/media-validation";
@@ -20,7 +21,7 @@ export const runtime = "nodejs";
 function extraHosts(): string[] {
   return (process.env.MEDIA_EXTRA_HOSTS ?? "")
     .split(",")
-    .map((host) => host.trim().toLowerCase())
+    .map((host) => host.trim().toLowerCase().replace(/\.+(?=:|$)/g, "").replace(/:443$/, ""))
     .filter(Boolean);
 }
 
@@ -49,7 +50,15 @@ export async function POST(request: Request) {
     const rawUrl = typeof body.url === "string" ? body.url : "";
     if (!rawUrl.trim()) throw new AppError(ErrorCode.INVALID_URL, { detail: "missing url field" });
 
-    const validated = validateMediaUrl(rawUrl, extraHosts());
+    const ownerHosts = ownerCopyAuthorities();
+    const candidate = validateMediaUrl(rawUrl, extraHosts(), { deferHostAuthorization: true, ownerAuthorities: ownerHosts });
+    const ownerUrl = candidate.ok && candidate.value.platform === "generic"
+      ? new URL(candidate.value.normalizedUrl) : null;
+    const approvedCopy = ownerUrl && ownerHosts.includes(ownerUrl.host);
+    if (approvedCopy && (ownerUrl.protocol !== "https:" || ownerUrl.search || !/\.mp4$/i.test(ownerUrl.pathname))) {
+      throw new AppError(ErrorCode.INVALID_URL, { message: "Use a public HTTPS MP4 link from an approved media host, without a query string." });
+    }
+    const validated = approvedCopy ? candidate : validateMediaUrl(rawUrl, extraHosts());
     if (!validated.ok) {
       throw new AppError(isErrorCode(validated.code) ? validated.code : ErrorCode.INVALID_URL, {
         message: validated.message,
@@ -66,6 +75,7 @@ export async function POST(request: Request) {
       platform,
       clientHash: client,
       tokenHash: sha256(jobToken),
+      ...(approvedCopy && ownerUrl ? { ownerCopyHost: ownerUrl.host } : {}),
     });
 
 

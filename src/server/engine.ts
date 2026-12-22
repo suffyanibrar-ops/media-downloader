@@ -93,6 +93,7 @@ function engineEnv(): Record<string, string> {
     MEDIA_YTDLP_RETRIES: process.env.MEDIA_YTDLP_RETRIES ?? "2",
     MEDIA_YTDLP_EXTRACTOR_RETRIES: process.env.MEDIA_YTDLP_EXTRACTOR_RETRIES ?? "1",
     MEDIA_YTDLP_FRAGMENT_RETRIES: process.env.MEDIA_YTDLP_FRAGMENT_RETRIES ?? "3",
+    MEDIA_OWNER_COPY_HOSTS: process.env.MEDIA_OWNER_COPY_HOSTS ?? "",
     MEDIA_EXTRA_HOSTS: process.env.MEDIA_EXTRA_HOSTS ?? "",
   };
   const ffmpeg = path.join(config.runtimeBinDir, "ffmpeg");

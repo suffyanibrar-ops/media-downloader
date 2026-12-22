@@ -15,6 +15,13 @@
       "when": 1797864177163,
       "tag": "0001_old_nico_minoru",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797963319099,
+      "tag": "0002_rainy_shard",
+      "breakpoints": true
     }
   ]
 }
