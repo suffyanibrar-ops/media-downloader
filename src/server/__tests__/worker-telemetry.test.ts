@@ -18,7 +18,8 @@ const ENV_KEYS = [
 ] as const;
 
 describe("post-commit telemetry failures", () => {
-  it("preserves ready and completed jobs when health-event inserts fail", async () => {
+  it.each([false, true])("preserves ready and completed jobs when health-event inserts fail (pinned=%s)", async (pinned) => {
+    vi.resetModules();
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "medialift-telemetry-test-"));
     const previousEnv = new Map(ENV_KEYS.map((key) => [key, process.env[key]]));
     const localPython = path.resolve(".venv/bin/python");
@@ -59,7 +60,7 @@ describe("post-commit telemetry failures", () => {
          END`,
       ).run();
 
-      const url = "https://example.com/watch/telemetry-success";
+      const url = `https://example.com/watch/telemetry-${pinned ? "pinned" : "success"}`;
       const inserted = await jobs.createJob({
         sourceUrl: url,
         normalizedUrl: url,
@@ -80,6 +81,7 @@ describe("post-commit telemetry failures", () => {
 
       const media = ready!.media as MediaPayload;
       const format = media.formats[0];
+      expect(format.id).toBe(pinned ? "img-og-0" : "f720");
       expect(format).toBeDefined();
       await jobs.requestDownload(ready!, format);
       const download = await worker.claimNextJob();
@@ -90,11 +92,12 @@ describe("post-commit telemetry failures", () => {
       expect(completed).toMatchObject({
         status: "completed",
         workerId: null,
-        fileSize: 69_632,
-        mimeType: "video/mp4",
+        fileSize: pinned ? 43 : 69_632,
+        mimeType: pinned ? "image/gif" : "video/mp4",
       });
       expect(completed?.storedPath).toBeTruthy();
-      expect(fs.statSync(completed!.storedPath!).size).toBe(69_632);
+      expect(fs.statSync(completed!.storedPath!).size).toBe(pinned ? 43 : 69_632);
+      expect(fs.existsSync(path.join(path.dirname(completed!.storedPath!), "direct-option.json"))).toBe(false);
       expect(healthEventErrors()).toHaveLength(2);
       expect(await database.db.select().from(schema.platformHealthEvents)).toHaveLength(0);
     } finally {

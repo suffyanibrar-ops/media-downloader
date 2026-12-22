@@ -119,8 +119,8 @@ jobs:
         run: pip install -r services/requirements-runtime.txt
       - name: Install application dependencies
         run: npm ci
-      - name: Test fail-closed browser media checks
-        run: node --test scripts/browser-media-checks.test.mjs
+      - name: Test fail-closed browser media and reporting checks
+        run: node --test scripts/browser-media-checks.test.mjs scripts/browser-reporting.test.mjs
       - name: Build the production application
         run: npm run build
       - name: Start isolated production API

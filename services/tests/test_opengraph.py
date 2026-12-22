@@ -6,15 +6,17 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import json
 import shutil
 import subprocess
 
 import pytest
 
-from media_core import extractors, ffmpeg, opengraph
+from media_core import cli, extractors, ffmpeg, opengraph
 from media_core.errors import ErrorCode, MediaError
 from media_core.extractors import LinkedInAdapter
 from media_core.formats import build_formats
+from media_core.normalize import normalize_media
 from media_core.opengraph import (
     PageFetchError,
     build_info,
@@ -488,6 +490,102 @@ def test_direct_image_reconciles_guessed_jpg_to_the_real_gif(
     assert outcome.output_info["detectedContainer"] == "gif"
     assert outcome.output_info["videoCodec"] == "gif"
     assert (outcome.output_info["width"], outcome.output_info["height"]) == (1, 1)
+
+
+def test_selected_opengraph_image_survives_a_failed_download_refresh(
+    monkeypatch, settings_no_ffmpeg, tmp_path
+):
+    """The server-selected direct image must not depend on a second page probe."""
+    verified_settings = dataclasses.replace(
+        settings_no_ffmpeg,
+        ffmpeg="/test/ffmpeg",
+        ffprobe="/test/ffprobe",
+    )
+    source_url = "https://www.linkedin.com/posts/example"
+    validated = ValidatedUrl(Platform.LINKEDIN, source_url, "post", source_url)
+    info = build_info(LINKEDIN_HTML, source_url, platform="linkedin", source_url=source_url)
+    media = normalize_media(info, Platform.LINKEDIN, validated, verified_settings)
+    option = media["formats"][0]
+    adapter = LinkedInAdapter()
+    refresh_calls = []
+
+    def fail_refresh(*_args, **_kwargs):
+        refresh_calls.append(True)
+        raise MediaError(ErrorCode.UNSUPPORTED_CONTENT, detail="download re-probe failed")
+
+    monkeypatch.setattr(adapter, "_extract_info_with_fallback", fail_refresh)
+    payload = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+    calls = []
+
+    def fake_download(url, directory, *, stem, expected_ext, settings, progress):
+        calls.append((url, expected_ext))
+        target = directory / f"{stem}.{expected_ext}"
+        target.write_bytes(payload)
+        return target
+
+    monkeypatch.setattr(extractors, "download_direct", fake_download)
+    monkeypatch.setattr(
+        extractors,
+        "probe_image",
+        lambda path, settings: {
+            "verified": True,
+            "width": 1,
+            "height": 1,
+            "sizeBytes": path.stat().st_size,
+            "videoCodec": "gif",
+            "detectedContainer": "gif",
+            "hasVideo": True,
+            "hasAudio": False,
+        },
+    )
+    job_dir = tmp_path / "persisted-direct-image"
+    job_dir.mkdir()
+
+    # Control: the legacy path really does re-probe and fail for this fixture.
+    with pytest.raises(MediaError) as excinfo:
+        adapter.download(
+            validated,
+            option["id"],
+            None,
+            job_dir,
+            verified_settings,
+            lambda _event: None,
+        )
+    assert excinfo.value.code == ErrorCode.UNSUPPORTED_CONTENT
+    assert len(refresh_calls) == 1
+
+    outcome = adapter.download(
+        validated,
+        option["id"],
+        None,
+        job_dir,
+        verified_settings,
+        lambda _event: None,
+        direct_option=option,
+    )
+
+    assert len(refresh_calls) == 1
+    assert calls == [(option["directSource"]["url"], "jpg")]
+    assert outcome.stored_path.suffix == ".gif"
+    assert outcome.stored_path.read_bytes() == payload
+    assert outcome.mime_type == "image/gif"
+    assert outcome.display_name.endswith(".gif")
+
+
+def test_direct_option_file_is_mode_0600_and_deleted_after_reading(tmp_path):
+    request = tmp_path / "direct-option.json"
+    payload = {"id": "img-og-0", "directSource": {"url": "https://media.licdn.com/image.jpg"}}
+    request.write_text(json.dumps(payload), encoding="utf-8")
+    request.chmod(0o600)
+    assert cli._read_direct_option(request, tmp_path) == payload
+    assert not request.exists()
+
+    request.write_text(json.dumps(payload), encoding="utf-8")
+    request.chmod(0o644)
+    with pytest.raises(MediaError) as excinfo:
+        cli._read_direct_option(request, tmp_path)
+    assert excinfo.value.code == ErrorCode.INTERNAL_ERROR
+    assert not request.exists()
 
 
 def test_ebml_doctype_is_parsed_from_the_header_not_payload_bytes(tmp_path):

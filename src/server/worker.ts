@@ -20,7 +20,7 @@ import {
   recordHealthEvent,
   updateJob,
   type HealthOperation,
-  type FormatOption,
+  type PrivateFormatOption,
   type JobStatus,
   type ProgressSnapshot,
 } from "./jobs";
@@ -487,7 +487,7 @@ export async function processDownload(job: ClaimedJob): Promise<void> {
     const row = await getJobRow(job.id);
     if (!row || row.workerId !== WORKER_ID || !DOWNLOAD_STATES.includes(row.status as JobStatus)) return;
 
-    const selected = (row.selectedFormat ?? null) as FormatOption | null;
+    const selected = (row.selectedFormat ?? null) as PrivateFormatOption | null;
     if (!selected || typeof selected.id !== "string") {
       await recordFailure(
         job,
@@ -502,6 +502,7 @@ export async function processDownload(job: ClaimedJob): Promise<void> {
     const result = await downloadMedia({
       url: job.normalizedUrl,
       optionId: selected.id,
+      selectedOption: selected,
       itemIndex:
         typeof selected.itemIndex === "number" && Number.isInteger(selected.itemIndex)
           ? selected.itemIndex

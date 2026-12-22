@@ -2,7 +2,15 @@ import path from "node:path";
 
 import { sanitizeDiagnostic } from "./diagnostics";
 import { AppError, ErrorCode } from "./errors";
-import type { FormatOption, MediaItem, MediaPayload } from "./jobs";
+import type {
+  DirectSource,
+  FormatOption,
+  MediaItem,
+  MediaPayload,
+  PrivateFormatOption,
+  PrivateMediaItem,
+  PrivateMediaPayload,
+} from "./jobs";
 
 export type DownloadResult = {
   storedPath: string;
@@ -141,7 +149,25 @@ const MIME_BY_CONTAINER: Record<string, ReadonlySet<string>> = {
   tiff: new Set(["image/tiff"]),
 };
 
-function formatOption(value: unknown, label: string, expectedItemIndex: number | null): FormatOption {
+function directSource(value: unknown, label: string): DirectSource | null {
+  if (value === undefined || value === null) return null;
+  const raw = object(value, label);
+  if (raw.source !== "opengraph") invalid(`${label}.source must be opengraph`);
+  return {
+    source: "opengraph",
+    url: mediaUrl(raw.url, `${label}.url`, true)!,
+    title: text(raw.title, `${label}.title`, 300, { nullable: true }),
+    creator: text(raw.creator, `${label}.creator`, 120, { nullable: true }),
+    durationSeconds: number(raw.durationSeconds, `${label}.durationSeconds`, { positive: true, nullable: true }),
+    extIsGuess: boolean(raw.extIsGuess, `${label}.extIsGuess`) ?? false,
+  };
+}
+
+function formatOption(
+  value: unknown,
+  label: string,
+  expectedItemIndex: number | null | undefined,
+): PrivateFormatOption {
   const raw = object(value, label);
   const id = text(raw.id, `${label}.id`, 64, { required: true })!;
   const kind = text(raw.kind, `${label}.kind`, 16, { required: true })!;
@@ -152,12 +178,14 @@ function formatOption(value: unknown, label: string, expectedItemIndex: number |
   if (selector && !SELECTOR.test(selector)) invalid(`${label}.selector is invalid`);
   const itemIndex = number(raw.itemIndex, `${label}.itemIndex`, { integer: true, nullable: true });
   if (itemIndex !== null && (itemIndex < 0 || itemIndex > 99)) invalid(`${label}.itemIndex is out of range`);
-  if (itemIndex !== expectedItemIndex) invalid(`${label}.itemIndex does not match its media item`);
+  if (expectedItemIndex !== undefined && itemIndex !== expectedItemIndex) {
+    invalid(`${label}.itemIndex does not match its media item`);
+  }
   const labelKind = text(raw.labelKind, `${label}.labelKind`, 16, { nullable: true });
   if (labelKind && !['source', 'converted'].includes(labelKind)) invalid(`${label}.labelKind is invalid`);
   const convertTo = text(raw.convertTo, `${label}.convertTo`, 10, { nullable: true });
 
-  return {
+  const option: PrivateFormatOption = {
     id,
     label: text(raw.label, `${label}.label`, 300, { required: true })!,
     kind: kind as FormatOption["kind"],
@@ -176,10 +204,34 @@ function formatOption(value: unknown, label: string, expectedItemIndex: number |
     labelKind: labelKind as FormatOption["labelKind"] ?? undefined,
     itemIndex,
   };
+  const pinned = directSource(raw.directSource, `${label}.directSource`);
+  if (pinned) {
+    if (
+      option.kind !== "image" ||
+      !option.selector ||
+      option.requiresMerge ||
+      option.requiresTranscode ||
+      option.convertTo
+    ) {
+      invalid(`${label}.directSource is only valid for a direct Open Graph image`);
+    }
+    option.directSource = pinned;
+  }
+  return option;
+}
+
+/** Re-validate stored server state before it crosses the Node → Python boundary. */
+export function parseDownloadOption(
+  value: unknown,
+  expected: { optionId: string; itemIndex: number | null },
+): PrivateFormatOption {
+  const parsed = formatOption(value, "download option", expected.itemIndex);
+  if (parsed.id !== expected.optionId) invalid("download option id does not match the request");
+  return parsed;
 }
 
 /** Fail closed at the Python → TypeScript trust boundary and strip unknown keys. */
-export function parseMediaPayload(value: unknown): MediaPayload {
+export function parseMediaPayload(value: unknown): PrivateMediaPayload {
   const raw = object(value, "media");
   const platform = text(raw.platform, "media.platform", 32, { required: true })!;
   const sourceUrl = mediaUrl(raw.sourceUrl, "media.sourceUrl", true)!;
@@ -198,7 +250,7 @@ export function parseMediaPayload(value: unknown): MediaPayload {
     seen.add(parsed.id);
     return parsed;
   });
-  const items: MediaItem[] = itemsRaw.map((value, index) => {
+  const items: PrivateMediaItem[] = itemsRaw.map((value, index) => {
     const item = object(value, `media.items[${index}]`);
     const itemIndex = number(item.index, `media.items[${index}].index`, { integer: true, required: true })!;
     if (itemIndex < 0 || itemIndex > 99 || seenItems.has(itemIndex)) invalid("media item indexes must be unique and bounded");

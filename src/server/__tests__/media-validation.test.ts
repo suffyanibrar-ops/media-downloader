@@ -177,6 +177,40 @@ describe("engine result validation", () => {
     ).toThrow("invalid result");
   });
 
+  it("validates a private direct image source without exposing unknown fields", () => {
+    const directSource = {
+      source: "opengraph",
+      url: "https://media.licdn.com/image.jpg?e=1&v=beta",
+      title: "Private title",
+      creator: "Public creator",
+      durationSeconds: null,
+      extIsGuess: true,
+      unexpected: "discard me",
+    };
+    const image = {
+      ...FORMAT,
+      id: "img-og-0",
+      kind: "image",
+      container: "jpg",
+      selector: "og-0",
+      directSource,
+    };
+    const parsed = parseMediaPayload({ ...media(), kind: "image", formats: [image] });
+    expect(parsed.formats[0].directSource).toEqual({
+      source: "opengraph",
+      url: directSource.url,
+      title: directSource.title,
+      creator: directSource.creator,
+      durationSeconds: null,
+      extIsGuess: true,
+    });
+    expect(() => parseMediaPayload({
+      ...media(),
+      kind: "image",
+      formats: [{ ...image, directSource: { ...directSource, url: "https://user:secret@example.com/image.jpg" } }],
+    })).toThrow("invalid result");
+  });
+
   it("rejects credentialed metadata URLs and malformed download results", () => {
     expect(() =>
       parseMediaPayload({ ...media(), thumbnailUrl: "https://user:secret@example.com/image.jpg" }),

@@ -166,6 +166,13 @@ def extract(url: str) -> dict[str, Any]:
         "formats": [format_option(None)],
         "items": [],
     }
+    if "telemetry-pinned" in url:
+        media.update(kind="image", formats=[{
+            **format_option(None), "id": "img-og-0", "label": "Source image",
+            "kind": "image", "container": "gif", "selector": "og-0",
+            "directSource": {"source": "opengraph", "url": "https://example.com/image?fixture=1",
+                             "title": None, "creator": None, "durationSeconds": None, "extIsGuess": False},
+        }])
     if "playlist" in url:
         media.update(
             {
@@ -259,6 +266,7 @@ def parser() -> argparse.ArgumentParser:
         if name == "download":
             command.add_argument("--option-id", required=True)
             command.add_argument("--item-index", type=int)
+            command.add_argument("--direct-option-file", type=Path)
             command.add_argument("--job-dir", required=True, type=Path)
             command.add_argument("--progress-file", type=Path)
     return result
@@ -278,7 +286,25 @@ def main() -> int:
         job_dir = args.job_dir.resolve()
         if job_dir != storage and storage not in job_dir.parents:
             raise ValueError("INTERNAL_ERROR")
-        data = download(args.url, args.option_id, args.item_index, job_dir, args.progress_file)
+        if args.option_id == "img-og-0":
+            request = args.direct_option_file
+            if request is None or request.parent != job_dir or request.stat().st_mode & 0o777 != 0o600:
+                raise ValueError("FORMAT_UNAVAILABLE")
+            option = json.loads(request.read_text())
+            if option["id"] != args.option_id or option["directSource"]["url"] != "https://example.com/image?fixture=1":
+                raise ValueError("FORMAT_UNAVAILABLE")
+            payload = bytes.fromhex("47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b")
+            output = job_dir / "fixture.gif"
+            output.write_bytes(payload)
+            data = {"storedPath": str(output), "fileName": "fixture.gif", "mimeType": "image/gif",
+                    "sizeBytes": len(payload), "container": "gif", "outputInfo": {
+                        "verified": True, "container": "gif", "detectedContainer": "gif", "sizeBytes": len(payload),
+                        "hasVideo": True, "hasAudio": False, "videoCodec": "gif", "width": 1, "height": 1,
+                    }}
+        else:
+            if args.direct_option_file is not None:
+                raise ValueError("FORMAT_UNAVAILABLE")
+            data = download(args.url, args.option_id, args.item_index, job_dir, args.progress_file)
         write_json(args.result_file, {"ok": True, "data": data})
         return 0
     except ValueError as error:

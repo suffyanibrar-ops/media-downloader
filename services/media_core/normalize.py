@@ -137,6 +137,41 @@ def _playlist_entry_url(entry: dict[str, Any], platform: Platform, settings: Set
     return None
 
 
+def _pin_opengraph_image_sources(
+    options: list[dict[str, Any]], info: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Retain the exact server-selected image URL for the private download phase.
+
+    This field is stripped by the Node DTO serializer. It is deliberately limited
+    to normalized Open Graph images: native formats and legacy jobs still refresh
+    their provider URLs at download time.
+    """
+    if info.get("_source") != "opengraph":
+        return options
+    raw_formats = {
+        str(fmt.get("format_id")): fmt
+        for fmt in (info.get("formats") or [])
+        if isinstance(fmt, dict) and fmt.get("format_id") is not None
+    }
+    duration = _int(info.get("duration"))
+    for option in options:
+        if option.get("kind") != "image":
+            continue
+        fmt = raw_formats.get(str(option.get("selector") or ""))
+        url = safe_https_url(fmt.get("url")) if fmt else None
+        if not url:
+            continue
+        option["directSource"] = {
+            "source": "opengraph",
+            "url": url,
+            "title": safe_text(info.get("title"), 300) or "Untitled media",
+            "creator": _creator(info),
+            "durationSeconds": duration if duration is not None and duration > 0 else None,
+            "extIsGuess": bool(fmt.get("extIsGuess")),
+        }
+    return options
+
+
 def normalize_media(
     info: dict[str, Any],
     platform: Platform,
@@ -184,7 +219,9 @@ def normalize_media(
     # gallery entries do. Looking beyond the first three avoids misclassifying a
     # gallery whose initial entries are unavailable.
     entry_formats = [
-        build_formats(entry, settings, item_index=index) if isinstance(entry, dict) else []
+        _pin_opengraph_image_sources(build_formats(entry, settings, item_index=index), entry)
+        if isinstance(entry, dict)
+        else []
         for index, entry in enumerate(bounded_entries)
     ]
     has_entry_media = any(entry_formats)
@@ -264,7 +301,7 @@ def normalize_media(
         )
         return base
 
-    formats = build_formats(info, settings)
+    formats = _pin_opengraph_image_sources(build_formats(info, settings), info)
     if not formats:
         raise MediaError(
             ErrorCode.UNSUPPORTED_CONTENT,

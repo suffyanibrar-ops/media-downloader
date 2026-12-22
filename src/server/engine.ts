@@ -10,10 +10,11 @@ import {
   parseDownloadResult,
   parseEngineCapabilities,
   parseMediaPayload,
+  parseDownloadOption,
   type DownloadResult,
   type EngineCapabilities,
 } from "./media-validation";
-import type { MediaPayload } from "./jobs";
+import type { PrivateFormatOption, PrivateMediaPayload } from "./jobs";
 
 export type { DownloadResult, EngineCapabilities } from "./media-validation";
 export { hasReadyEngine } from "./media-validation";
@@ -319,7 +320,7 @@ function envelopeData(envelope: CliEnvelope, exitCode: number | null): Record<st
   return envelope.data;
 }
 
-export type ExtractedMedia = MediaPayload;
+export type ExtractedMedia = PrivateMediaPayload;
 
 export async function extractMedia(
   url: string,
@@ -335,9 +336,21 @@ export async function extractMedia(
   return parseMediaPayload(envelopeData(envelope, output.exitCode));
 }
 
+async function writeDirectOptionFile(filePath: string, option: PrivateFormatOption): Promise<void> {
+  const handle = await fs.open(filePath, "wx", 0o600);
+  try {
+    // FileHandle.chmod avoids a path-replacement race and overrides restrictive umasks.
+    await handle.chmod(0o600);
+    await handle.writeFile(JSON.stringify(option), "utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function downloadMedia(options: {
   url: string;
   optionId: string;
+  selectedOption?: unknown;
   itemIndex: number | null;
   jobDir: string;
   resultFile: string;
@@ -346,34 +359,50 @@ export async function downloadMedia(options: {
   timeoutMs?: number;
   onProgress?: (event: ProgressEvent) => void;
 }): Promise<DownloadResult> {
+  const directOptionFile = path.join(options.jobDir, "direct-option.json");
   await fs.rm(options.resultFile, { force: true });
   await fs.rm(options.progressFile, { force: true });
-  const args = [
-    "download",
-    "--url",
-    options.url,
-    "--option-id",
-    options.optionId,
-    "--job-dir",
-    options.jobDir,
-    "--result-file",
-    options.resultFile,
-    "--progress-file",
-    options.progressFile,
-  ];
-  if (options.itemIndex !== null && Number.isInteger(options.itemIndex) && options.itemIndex >= 0) {
-    args.push("--item-index", String(options.itemIndex));
+  await fs.rm(directOptionFile, { force: true });
+  try {
+    const selected = options.selectedOption === undefined
+      ? null
+      : parseDownloadOption(options.selectedOption, {
+          optionId: options.optionId,
+          itemIndex: options.itemIndex,
+        });
+    const args = [
+      "download",
+      "--url",
+      options.url,
+      "--option-id",
+      options.optionId,
+      "--job-dir",
+      options.jobDir,
+      "--result-file",
+      options.resultFile,
+      "--progress-file",
+      options.progressFile,
+    ];
+    if (options.itemIndex !== null && Number.isInteger(options.itemIndex) && options.itemIndex >= 0) {
+      args.push("--item-index", String(options.itemIndex));
+    }
+    if (selected?.directSource) {
+      await writeDirectOptionFile(directOptionFile, selected);
+      args.push("--direct-option-file", directOptionFile);
+    }
+    const output = await runCli({
+      args,
+      timeoutMs: options.timeoutMs ?? config.downloadTimeoutMs,
+      signal: options.signal,
+      progressFile: options.progressFile,
+      onProgress: options.onProgress,
+    });
+    const envelope = await readEnvelope(options.resultFile, `${output.stdout}\n${output.stderr}`);
+    const data = envelopeData(envelope, output.exitCode);
+    return parseDownloadResult(data);
+  } finally {
+    await fs.rm(directOptionFile, { force: true });
   }
-  const output = await runCli({
-    args,
-    timeoutMs: options.timeoutMs ?? config.downloadTimeoutMs,
-    signal: options.signal,
-    progressFile: options.progressFile,
-    onProgress: options.onProgress,
-  });
-  const envelope = await readEnvelope(options.resultFile, `${output.stdout}\n${output.stderr}`);
-  const data = envelopeData(envelope, output.exitCode);
-  return parseDownloadResult(data);
 }
 
 let capabilityCache: { value: EngineCapabilities; expiresAt: number } | null = null;

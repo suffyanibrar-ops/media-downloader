@@ -444,34 +444,137 @@ function workflowCommand(level, title, encoded) {
 
 function browserAnnotationLines(evidence) {
   const incomplete = evidence.totals.notDeliverable + evidence.totals.metadataVerified > 0;
-  const level = evidence.totals.failed > 0 || (requireSuccess && incomplete) ? "error" : "notice";
+  const harnessFailed = evidence.totals.harnessErrors > 0 || Boolean(evidence.harnessError);
+  const level = harnessFailed || evidence.totals.failed > 0 || (requireSuccess && incomplete) ? "error" : "notice";
   const title = "Real browser acceptance report";
-  const groups = [];
-  let current = { totals: evidence.totals, results: [] };
   const lineFor = (payload, index = 1, total = 1) => workflowCommand(level, `${title} [${index}/${total}]`, JSON.stringify(payload));
+  const withinBudget = (lines) => lines.length > 0 && lines.length <= 10 && lines.every((line) => Buffer.byteLength(line) <= 3500);
+  const artifact = {
+    fullEvidenceArtifact: "real-media-matrix-report",
+    fullEvidencePath: outputPath,
+  };
+  const harnessError = evidence.harnessError ? {
+    stage: String(evidence.harnessError.stage ?? "unknown").slice(0, 80),
+    message: String(evidence.harnessError.message ?? evidence.harnessError).slice(0, 1500),
+  } : null;
+  const primaryBase = {
+    totals: evidence.totals,
+    ...(harnessError ? { harnessError } : {}),
+  };
+  const groups = [];
+  let current = { ...primaryBase, results: [] };
   for (const result of evidence.results.map(compactBrowserResult)) {
     const candidate = { ...current, results: [...current.results, result] };
     if (current.results.length > 0 && Buffer.byteLength(lineFor(candidate)) > 3000) {
       groups.push(current);
-      current = { results: [result] };
+      current = { ...primaryBase, results: [result] };
     } else current = candidate;
   }
   if (current.results.length > 0 || groups.length === 0) groups.push(current);
   const lines = groups.map((payload, index) => lineFor(payload, index + 1, groups.length));
-  if (lines.length > 10 || lines.some((line) => Buffer.byteLength(line) > 3500)) {
-    throw new Error("compact browser acceptance report exceeds GitHub's annotation budget");
+  if (withinBudget(lines)) return lines;
+
+  // Annotations are a convenience, not a reason to erase a completed browser
+  // run. Preserve every case's outcome in a smaller self-contained payload.
+  const fallbackBase = {
+    schemaVersion: 1,
+    evidenceScope: "Annotation-budget fallback; full checks and traces are in the workflow artifact",
+    annotationBudgetTruncated: true,
+    totals: evidence.totals,
+    ...artifact,
+  };
+  if (harnessError) fallbackBase.harnessError = harnessError;
+  const fallbackGroups = [];
+  let fallbackCurrent = { ...fallbackBase, results: [] };
+  for (const result of evidence.results) {
+    const compact = {
+      caseId: String(result.caseId ?? "unknown").slice(0, 120),
+      result: result.result,
+      classification: result.classification,
+      stage: result.stage,
+      failureStage: result.failureStage,
+      failureReason: String(result.failureReason ?? "").slice(0, 240) || undefined,
+      evidence: String(result.artifacts?.evidence ?? "").slice(0, 300) || undefined,
+    };
+    const candidate = { ...fallbackCurrent, results: [...fallbackCurrent.results, compact] };
+    if (fallbackCurrent.results.length > 0 && Buffer.byteLength(lineFor(candidate)) > 3000) {
+      fallbackGroups.push(fallbackCurrent);
+      fallbackCurrent = { ...fallbackBase, results: [compact] };
+    } else fallbackCurrent = candidate;
   }
-  return lines;
+  if (fallbackCurrent.results.length > 0 || fallbackGroups.length === 0) fallbackGroups.push(fallbackCurrent);
+  const fallbackLines = fallbackGroups.map((payload, index) => lineFor(payload, index + 1, fallbackGroups.length));
+  if (withinBudget(fallbackLines)) return fallbackLines;
+
+  // Even malformed/oversized totals must not prevent an honest final marker.
+  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  return [workflowCommand(level, `${title} [budget fallback]`, JSON.stringify({
+    schemaVersion: 1,
+    evidenceScope: "Per-case annotations omitted at the budget boundary; full evidence is in the workflow artifact",
+    annotationBudgetTruncated: true,
+    cases: count(evidence.totals.cases),
+    verified: count(evidence.totals.verified),
+    failed: count(evidence.totals.failed),
+    notDeliverable: count(evidence.totals.notDeliverable),
+    metadataVerified: count(evidence.totals.metadataVerified),
+    harnessError: harnessError ?? undefined,
+    ...artifact,
+  }))];
+}
+
+function emitFatalHarnessEvidence(stage, error) {
+  const message = redact(error instanceof Error ? error.stack || error.message : String(error)).slice(0, 4000);
+  const fatal = {
+    schemaVersion: 4,
+    mode: `${stage} failed before any production UI case was submitted`,
+    baseUrl,
+    browserVersion,
+    sourceMatrix: reportPath,
+    totals: {
+      cases: matrix.cases.length,
+      verified: 0,
+      failed: 0,
+      notDeliverable: 0,
+      metadataVerified: 0,
+      harnessErrors: 1,
+      classifications: {},
+    },
+    results: [],
+    casesNotRun: matrix.cases.map((item) => item.caseId),
+    harnessError: { stage, message },
+  };
+  fs.writeFileSync(outputPath, `${JSON.stringify(fatal, null, 2)}\n`);
+  const summary = [
+    "### Real Chromium UI delivery",
+    "",
+    `**Harness failure during ${stage}; no UI cases were submitted.**`,
+    "",
+    `Cases not run: **${matrix.cases.length}**. No provider or application outcome is inferred.`,
+    "",
+    "```text",
+    message.replaceAll("`", "'"),
+    "```",
+  ];
+  fs.writeFileSync(summaryPath, `${summary.join("\n")}\n`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary.join("\n")}\n`);
+  }
+  for (const line of browserAnnotationLines(fatal)) console.log(line);
 }
 
 let browser;
 try {
   if (matrix.cases.length > 0) {
-    browser = await chromium.launch({
-      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || undefined,
-      headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
-    });
+    try {
+      browser = await chromium.launch({
+        executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || undefined,
+        headless: true,
+        args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+      });
+    } catch (error) {
+      emitFatalHarnessEvidence("browserLaunch", error);
+      throw error;
+    }
     browserVersion = browser.version();
   }
   for (const item of matrix.cases) {

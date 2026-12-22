@@ -67,6 +67,19 @@ export type FormatOption = {
   itemIndex?: number | null;
 };
 
+export type DirectSource = {
+  source: "opengraph";
+  url: string;
+  title?: string | null;
+  creator?: string | null;
+  durationSeconds?: number | null;
+  extIsGuess?: boolean;
+};
+
+/** Server/storage only. toJobDto recursively removes directSource before responses. */
+export type PrivateFormatOption = FormatOption & { directSource?: DirectSource };
+export type PrivateMediaItem = Omit<MediaItem, "formats"> & { formats: PrivateFormatOption[] };
+
 export type MediaItem = {
   index: number;
   kind: "video" | "audio" | "image";
@@ -98,6 +111,11 @@ export type MediaPayload = {
   thumbnailUrl?: string | null;
   formats: FormatOption[];
   items: MediaItem[];
+};
+
+export type PrivateMediaPayload = Omit<MediaPayload, "formats" | "items"> & {
+  formats: PrivateFormatOption[];
+  items: PrivateMediaItem[];
 };
 
 export type ProgressSnapshot = {
@@ -510,9 +528,28 @@ function asObject<T>(value: unknown): T | null {
   return null;
 }
 
+function publicFormat(format: PrivateFormatOption): FormatOption {
+  const copy = { ...format };
+  delete copy.directSource;
+  return copy;
+}
+
+function publicMedia(media: PrivateMediaPayload | null): MediaPayload | null {
+  if (!media) return null;
+  return {
+    ...media,
+    formats: (media.formats ?? []).map(publicFormat),
+    items: (media.items ?? []).map((item) => ({
+      ...item,
+      formats: (item.formats ?? []).map(publicFormat),
+    })),
+  };
+}
+
 export function toJobDto(row: MediaJobRow): JobDto {
-  const media = asObject<MediaPayload>(row.media);
-  const selectedFormat = asObject<FormatOption>(row.selectedFormat);
+  const media = publicMedia(asObject<PrivateMediaPayload>(row.media));
+  const storedFormat = asObject<PrivateFormatOption>(row.selectedFormat);
+  const selectedFormat = storedFormat ? publicFormat(storedFormat) : null;
   const progress = asObject<ProgressSnapshot>(row.progress);
   return {
     id: row.id,

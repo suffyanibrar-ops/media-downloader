@@ -125,3 +125,13 @@ Priority order was correctness of acceptance evidence first, then delivery/metad
 7. Inspect the final diff and working tree, update current evidence/docs without erasing historical results, reconcile `origin/main` and the tracked remote branch without force, run hosted CI on the final head, and push only `arena/8304c515-media-downloader`.
 
 **Current acceptance verdict:** repairs are implemented and deterministic/local production gates are green; hosted real-media acceptance is **not yet accepted**. The preserved baseline proves five real deliveries and three provider/content non-deliveries in the eight-case pre-repair hosted run. A fresh post-repair hosted API+Chromium matrix is still required to reconcile every maintained URL and control. Neither local nor hosted evidence proves universal platform support or production deployment readiness.
+
+### Follow-up on PR #9
+
+Hosted matrix [51078110606](https://github.com/suffyanibrar-ops/media-downloader/actions/runs/51078110606) on `a46ec3e` reported 15 API cases: eight extractions, six verified file deliveries, one metadata-only playlist, seven extraction failures, and one download failure. The API harness reported zero errors. The Chromium step failed without a recoverable case report; its cause remains unknown. CI on that head does not validate the follow-up changes.
+
+The failed `linkedin_required_short` download had selected `img-og-0`. A deterministic regression reproduces the legacy provider refresh failing before use of the selected image. The repaired path stores the selected OpenGraph source privately, validates it again at download time, and passes it to the engine through a mode-0600 request file rather than argv. Public DTOs omit this metadata, and direct fetches retain URL and redirect validation. The real-worker fixture verifies both legacy video and pinned GIF completion without network access. This is not a fresh hosted LinkedIn delivery.
+
+Browser reporting now falls back to bounded annotations with an artifact pointer. An invalid Chromium executable replay produced a failing exit status, an error annotation, and a report explicitly recording that no UI cases ran. Neither regression establishes the cause of the earlier hosted Chromium failure.
+
+Local evidence: 356 Python tests, 205 Vitest tests, 30 Node harness tests, lint, typecheck, production build, compile checks, 57 SQLite checks, and 25 deterministic Chromium passes with one opt-in live-media skip. Hosted acceptance remains pending on the follow-up head.
