@@ -115,6 +115,8 @@ export async function GET() {
             ffmpeg: capabilities.ffmpeg,
             ffprobe: capabilities.ffprobe,
             jsRuntime: capabilities.jsRuntime,
+            ejsVersion: capabilities.ejsVersion,
+            youtubeRuntime: capabilities.youtubeRuntime ?? null,
           }
         : null,
       worker,

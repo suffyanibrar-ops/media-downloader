@@ -87,6 +87,10 @@ COPY services/media_core ./services/media_core
 RUN mkdir -p /var/lib/media/jobs && chown -R node:node /app /var/lib/media
 USER node
 
+# Detect a broken pinned runtime or incomplete EJS bundle during the image
+# build as the actual service account. This does not contact any provider.
+RUN PYTHONPATH=/app/services:/opt/media/pydeps python3 -c 'from media_core.pipeline import capabilities; c = capabilities(); y = c["youtubeRuntime"]; print({"ytDlp": c["engineVersion"], "ejs": c["ejsVersion"], "youtubeRuntime": y}); assert c["engineVersion"] and c["ejsVersion"] and c["ffmpeg"] and c["ffprobe"] and y["runtimeSupported"] and y["ejsResourcesReadable"], "incomplete bundled media runtime"'
+
 # Documentation only: Cloud Run injects PORT (8080) and ignores EXPOSE.
 EXPOSE 3000
 # Liveness probe for Docker/Compose: reports the process, never the database, so

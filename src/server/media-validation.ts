@@ -28,6 +28,11 @@ export type EngineCapabilities = {
   ffmpeg: boolean;
   ffprobe: boolean;
   jsRuntime: string | null;
+  youtubeRuntime?: {
+    runtimeVersion: string | null;
+    runtimeSupported: boolean;
+    ejsResourcesReadable: boolean;
+  } | null;
   maxHeight: number;
   maxDurationSeconds: number;
   maxFilesizeBytes: number;
@@ -576,6 +581,13 @@ export function parseEngineCapabilities(value: unknown): EngineCapabilities {
       };
     }
   }
+  const youtubeRuntime = raw.youtubeRuntime == null ? null : object(raw.youtubeRuntime, "capabilities.youtubeRuntime");
+  const runtimeVersion = youtubeRuntime
+    ? text(youtubeRuntime.runtimeVersion, "capabilities.youtubeRuntime.runtimeVersion", 24, { nullable: true })
+    : null;
+  if (runtimeVersion !== null && !/^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(runtimeVersion)) {
+    invalid("capabilities.youtubeRuntime.runtimeVersion is not a numeric version");
+  }
   return {
     engine: text(raw.engine, "capabilities.engine", 40, { required: true })!,
     engineVersion: text(raw.engineVersion, "capabilities.engineVersion", 80, { nullable: true }),
@@ -583,6 +595,11 @@ export function parseEngineCapabilities(value: unknown): EngineCapabilities {
     ffmpeg: boolean(raw.ffmpeg, "capabilities.ffmpeg") ?? false,
     ffprobe: boolean(raw.ffprobe, "capabilities.ffprobe") ?? false,
     jsRuntime: text(raw.jsRuntime, "capabilities.jsRuntime", 20, { nullable: true }),
+    youtubeRuntime: youtubeRuntime ? {
+      runtimeVersion,
+      runtimeSupported: boolean(youtubeRuntime.runtimeSupported, "capabilities.youtubeRuntime.runtimeSupported") ?? false,
+      ejsResourcesReadable: boolean(youtubeRuntime.ejsResourcesReadable, "capabilities.youtubeRuntime.ejsResourcesReadable") ?? false,
+    } : null,
     maxHeight: number(raw.maxHeight, "capabilities.maxHeight", { integer: true, positive: true, required: true })!,
     maxDurationSeconds: number(raw.maxDurationSeconds, "capabilities.maxDurationSeconds", { integer: true, positive: true, required: true })!,
     maxFilesizeBytes: number(raw.maxFilesizeBytes, "capabilities.maxFilesizeBytes", { integer: true, positive: true, required: true })!,

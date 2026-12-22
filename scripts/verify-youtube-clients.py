@@ -13,7 +13,6 @@ adapter produces a non-empty media file and independent ffprobe checks pass.
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import hashlib
 import importlib.metadata
 import json
@@ -34,6 +33,7 @@ from media_core.errors import ErrorCode, MediaError
 from media_core.extractors import YouTubeAdapter, _expected_streams
 from media_core.ffmpeg import duration_is_plausible, looks_like_error_document
 from media_core.formats import build_formats
+from media_core.pipeline import youtube_runtime_health
 from media_core.platforms import normalize_url
 
 ALLOWED_CLIENTS = (
@@ -188,31 +188,17 @@ class FullLogger:
 
 
 def runtime_evidence(settings: Settings) -> dict[str, Any]:
-    from yt_dlp.utils._jsruntime import DenoJsRuntime, NodeJsRuntime
     from yt_dlp.version import __version__ as ytdlp_version
 
-    runtime_info = None
-    if settings.js_runtime == "node":
-        runtime_info = NodeJsRuntime(settings.js_runtime_path).info
-    elif settings.js_runtime == "deno":
-        runtime_info = DenoJsRuntime(settings.js_runtime_path).info
-    serialized_runtime = None
-    if runtime_info is not None:
-        serialized_runtime = dataclasses.asdict(runtime_info)
-        serialized_runtime["version_tuple"] = list(runtime_info.version_tuple)
-        serialized_runtime["path"] = sanitize_diagnostic(runtime_info.path, 500)
-    try:
-        ejs_version = importlib.metadata.version("yt-dlp-ejs")
-    except importlib.metadata.PackageNotFoundError:
-        ejs_version = None
     return {
         "ytDlp": ytdlp_version,
-        "ejs": ejs_version,
+        "ejs": _package_version("yt-dlp-ejs"),
         "curlCffi": _package_version("curl-cffi"),
         "python": sys.version.split()[0],
-        "jsRuntime": serialized_runtime,
-        "ffmpeg": sanitize_diagnostic(settings.ffmpeg),
-        "ffprobe": sanitize_diagnostic(settings.ffprobe),
+        "jsRuntime": settings.js_runtime,
+        "youtubeRuntime": youtube_runtime_health(settings),
+        "ffmpeg": bool(settings.ffmpeg),
+        "ffprobe": bool(settings.ffprobe),
         "poTokenProviderAddedByHarness": False,
         "cookiesAddedByHarness": False,
         "verificationBypassAddedByHarness": False,
@@ -343,7 +329,8 @@ def observed_client_evidence(logs: list[dict[str, Any]]) -> list[str]:
     for entry in logs:
         for message in entry["logger"].messages:
             if (
-                ("client" in message.lower() or "player api" in message.lower() or "po token provider" in message.lower())
+                "\n" not in message
+                and any(marker in message.lower() for marker in ("client", "player api", "po token provider", "challenge solver", "[jsc]"))
                 and len(evidence) < 80
             ):
                 evidence.append(sanitize_diagnostic(message, 1000))
@@ -466,7 +453,8 @@ def run_client(
                     "retryable": exc.retryable,
                     "detail": detail,
                 },
-                "classification": classify_failure(exc.code, detail),
+                "classification": classify_failure(exc.code, f"{exc.message}\n{detail}"),
+                "failureStage": phase,
             }
         )
         return result
@@ -516,7 +504,7 @@ def compact_case(case: dict[str, Any]) -> dict[str, Any]:
     keys = (
         "requestedClient", "extractionResult", "downloadResult", "verifiedDelivery", "classification",
         "id", "formatCount", "refreshedFormatCount", "refreshedSelectedOptionPresent", "selectedFormat",
-        "file", "error", "durationMs", "harnessError",
+        "file", "error", "durationMs", "harnessError", "failureStage",
     )
     compact = {key: case.get(key) for key in keys if key in case}
     compact["formatIds"] = [row.get("format_id") for row in case.get("formats") or []]
@@ -586,7 +574,6 @@ def main() -> int:
     report: dict[str, Any] = {
         "schemaVersion": 1,
         "checkedAt": datetime.now(timezone.utc).isoformat(),
-        "inputUrl": args.url,
         "normalizedUrl": validated.url,
         "urlKind": validated.kind,
         "mode": "isolated production-adapter client comparison; not browser delivery",
