@@ -1,4 +1,5 @@
-import { createReadStream } from "node:fs";
+import { constants } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -14,7 +15,7 @@ export const runtime = "nodejs";
 type Context = { params: Promise<{ jobId: string }> };
 
 function contentDisposition(fileName: string): string {
-  const safe = fileName.toWellFormed().slice(0, 180);
+  const safe = fileName.slice(0, 180).toWellFormed().replace(/[\x00-\x1f\x7f/\\]/g, "_");
   const ascii = safe.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
   const encoded = encodeURIComponent(safe).replace(/['()*]/g, (character) =>
     `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
@@ -41,46 +42,44 @@ async function resolveStoredFile(jobId: string, token: string | null) {
     throw new AppError(ErrorCode.INTERNAL_ERROR, { detail: "stored path escapes the job directory" });
   }
 
-  let stats;
-  let resolvedFile: string;
+  let handle: FileHandle | undefined;
   try {
-    // realpath catches symlink escapes that a lexical startsWith check misses.
     const [realDir, realFile] = await Promise.all([fs.realpath(resolvedDir), fs.realpath(candidate)]);
     if (!realFile.startsWith(realDir + path.sep)) {
       throw new AppError(ErrorCode.INTERNAL_ERROR, { detail: "stored file symlink escapes the job directory" });
     }
-    resolvedFile = realFile;
-    stats = await fs.stat(resolvedFile);
+    // Open before responding. The same descriptor supplies metadata and bytes,
+    // so a cleanup unlink cannot turn a successful response into a missing path.
+    handle = await fs.open(realFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.size <= 0 || stats.size !== row.fileSize) {
+      throw new AppError(ErrorCode.JOB_EXPIRED, {
+        message: "This temporary file is no longer intact. Check the link again.",
+        detail: "stored file does not match verified size or file type",
+      });
+    }
+    return { row, handle, size: stats.size };
   } catch (error) {
+    await handle?.close().catch(() => undefined);
     if (error instanceof AppError) throw error;
     throw new AppError(ErrorCode.JOB_EXPIRED, {
-      message: "The temporary file has already been removed.",
-      detail: "stored file missing on disk",
+      message: "The temporary file is no longer available.",
+      detail: "could not open stored file",
     });
   }
-  if (!stats.isFile() || stats.size === 0) {
-    throw new AppError(ErrorCode.JOB_EXPIRED, { detail: "stored file is empty or not a regular file" });
-  }
-
-  return { row, resolvedFile, stats };
 }
 
-/**
- * GET /api/v1/jobs/{job_id}/file
- * Streams a completed file to an authorized requester while it is still
- * available. Supports single-range requests so large files can resume. The
- * per-job token is accepted as a header, or as `?token=` (query tokens are
- * allowed for this endpoint only, because navigations cannot set headers).
- */
-export async function GET(request: Request, context: Context) {
+/** Serve authorized, verified temporary media with matching GET and HEAD ranges. */
+async function serveFile(request: Request, context: Context, head: boolean) {
   const correlation = correlationId();
+  let file: FileHandle | undefined;
   try {
     const { jobId } = await context.params;
     const token = jobTokenFromRequest(request, { allowQuery: true });
-    const { row, resolvedFile, stats } = await resolveStoredFile(jobId, token);
-
+    const { row, handle, size } = await resolveStoredFile(jobId, token);
+    file = handle;
     const fileName = row.fileName ?? `media-${row.id.slice(0, 8)}`;
-    const baseHeaders: Record<string, string> = {
+    const headers: Record<string, string> = {
       "Content-Type": row.mimeType ?? "application/octet-stream",
       "Content-Disposition": contentDisposition(fileName),
       "Accept-Ranges": "bytes",
@@ -89,76 +88,44 @@ export async function GET(request: Request, context: Context) {
       "Referrer-Policy": "no-referrer",
       "X-Correlation-Id": correlation,
     };
-
-    const range = parseByteRange(request.headers.get("range"), stats.size);
+    const range = parseByteRange(request.headers.get("range"), size);
     if (range === "invalid") {
-      return new Response(null, {
-        status: 416,
-        headers: {
-          ...baseHeaders,
-          "Content-Range": `bytes */${stats.size}`,
-          "Content-Length": "0",
-        },
-      });
+      headers["Content-Range"] = `bytes */${size}`;
+      headers["Content-Length"] = "0";
+      return new Response(null, { status: 416, headers });
     }
+    const start = range ? range.start : 0;
+    const end = range ? range.end : size - 1;
+    headers["Content-Length"] = String(end - start + 1);
+    if (range) headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
+    const status = range ? 206 : 200;
+    if (head) return new Response(null, { status, headers });
 
-    const stream = Readable.toWeb(
-      range
-        ? createReadStream(resolvedFile, { start: range.start, end: range.end })
-        : createReadStream(resolvedFile),
-    ) as ReadableStream<Uint8Array>;
-
-    return new Response(stream, {
-      status: range ? 206 : 200,
-      headers: {
-        ...baseHeaders,
-        "Content-Length": String(range ? range.end - range.start + 1 : stats.size),
-        ...(range ? { "Content-Range": `bytes ${range.start}-${range.end}/${stats.size}` } : {}),
-      },
-    });
-  } catch (error) {
-    logError(correlation, "GET /api/v1/jobs/{id}/file", error);
-    return errorResponse(toAppError(error), correlation);
-  }
-}
-
-/** HEAD: same authorization, range semantics and headers as GET, without a body. */
-export async function HEAD(request: Request, context: Context) {
-  const correlation = correlationId();
-  try {
-    const { jobId } = await context.params;
-    const token = jobTokenFromRequest(request, { allowQuery: true });
-    const { row, stats } = await resolveStoredFile(jobId, token);
-    const fileName = row.fileName ?? `media-${row.id.slice(0, 8)}`;
-    const baseHeaders: Record<string, string> = {
-      "Content-Type": row.mimeType ?? "application/octet-stream",
-      "Content-Disposition": contentDisposition(fileName),
-      "Accept-Ranges": "bytes",
-      "Cache-Control": "no-store, private",
-      "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "no-referrer",
-      "X-Correlation-Id": correlation,
-    };
-    const range = parseByteRange(request.headers.get("range"), stats.size);
-    if (range === "invalid") {
-      return new Response(null, {
-        status: 416,
-        headers: { ...baseHeaders, "Content-Range": `bytes */${stats.size}`, "Content-Length": "0" },
-      });
+    const stream = handle.createReadStream({ start, end, autoClose: true });
+    try {
+      const response = new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { status, headers });
+      file = undefined; // The stream owns the descriptor, including cancellation.
+      return response;
+    } catch (error) {
+      stream.destroy();
+      throw error;
     }
-    return new Response(null, {
-      status: range ? 206 : 200,
-      headers: {
-        ...baseHeaders,
-        "Content-Length": String(range ? range.end - range.start + 1 : stats.size),
-        ...(range ? { "Content-Range": `bytes ${range.start}-${range.end}/${stats.size}` } : {}),
-      },
-    });
   } catch (error) {
-    logError(correlation, "HEAD /api/v1/jobs/{id}/file", error);
+    logError(correlation, `${head ? "HEAD" : "GET"} /api/v1/jobs/{id}/file`, error);
+    if (!head) return errorResponse(toAppError(error), correlation);
     return new Response(null, {
       status: toAppError(error).httpStatus,
       headers: { "Cache-Control": "no-store", "X-Correlation-Id": correlation },
     });
+  } finally {
+    await file?.close().catch(() => undefined);
   }
+}
+
+export async function GET(request: Request, context: Context) {
+  return serveFile(request, context, false);
+}
+
+export async function HEAD(request: Request, context: Context) {
+  return serveFile(request, context, true);
 }

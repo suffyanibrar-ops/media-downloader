@@ -202,7 +202,7 @@ export function Downloader({
           if (cancelled) return;
           setJob(full.job);
           setPhase("completed");
-          toast.success("Download finished");
+          toast.success("File ready to save");
           return;
         }
         if (snapshot.status === "failed") {
@@ -337,7 +337,7 @@ export function Downloader({
           toast.error(described.message);
         } else if (full.job.status === "completed") {
           setPhase("completed");
-          toast.success("Download finished");
+          toast.success("File ready to save");
         } else if (full.job.status === "failed") {
           setError(full.job.error ?? described);
           setPhase("error");
@@ -551,7 +551,7 @@ export function Downloader({
         <AnimatePresence>
           {error && phase === "error" ? (
             <div className="px-4 pb-4 sm:px-6 sm:pb-6">
-              <ErrorBanner error={error} onRetry={() => void submitUrl(url)} />
+              <ErrorBanner error={error} onRetry={error.code === "CONTENT_UNAVAILABLE" ? undefined : () => void submitUrl(url)} />
             </div>
           ) : null}
         </AnimatePresence>

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<title>MediaLift Desktop</title><link rel="stylesheet" href="style.css"><script src="index.js" defer></script></head>
+<body><main>
+<header><div class="mark" aria-hidden="true">↓</div><div><p class="eyebrow">MEDIALIFT DESKTOP</p><h1>Download on this device</h1></div><span id="version"></span></header>
+<p id="setup" role="status"></p>
+<section aria-label="Destination"><p class="eyebrow">SAVE TO</p><p id="folder"></p><button id="choose">Choose folder</button></section>
+<section aria-label="Current download"><p class="eyebrow">CURRENT DOWNLOAD</p><p id="state" role="status"></p><p id="video"></p>
+<div id="approval" hidden><label for="quality">Quality</label> <select id="quality"><option value="best">Best available</option><option value="720p">Up to 720p</option><option value="480p">Up to 480p</option><option value="audio">Audio only</option></select>
+<div class="actions"><button class="primary" id="approve">Approve download</button><button id="decline">Dismiss</button></div></div>
+<div id="transfer" hidden><progress id="progress" max="1"></progress><p id="metrics"></p><button id="cancel">Cancel download</button></div>
+<p id="error" role="alert"></p></section>
+<section><h2>Completed in this session</h2><ul id="history"></ul></section>
+</main></body></html>

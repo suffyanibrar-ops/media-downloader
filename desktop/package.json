@@ -1,0 +1,29 @@
+{
+  "name": "medialift-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MediaLift desktop download companion",
+  "author": "MediaLift",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test *.test.cjs",
+    "package": "electron-builder --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.medialift.desktop",
+    "productName": "MediaLift Desktop",
+    "directories": {"output": "dist"},
+    "files": ["main.cjs", "engine.cjs", "preload.cjs", "ui/**"],
+    "extraResources": [{"from": "tools", "to": "tools"}],
+    "protocols": [{"name": "MediaLift desktop download request", "schemes": ["medialift"]}],
+    "win": {"target": "nsis"},
+    "nsis": {"oneClick": false, "allowToChangeInstallationDirectory": true},
+    "mac": {"target": "dmg", "category": "public.app-category.utilities", "hardenedRuntime": true, "notarize": true},
+    "linux": {"target": "deb", "category": "Utility", "maintainer": "MediaLift", "desktop": {"entry": {"MimeType": "x-scheme-handler/medialift;"}}}
+  }
+}

@@ -140,3 +140,9 @@ platform access and uses the configured real runtime.
 
 Set `E2E_PORT` to a free port for `test:sqlite` or `test:browser`. The runners refuse to kill unrelated
 servers and always clean up the process they started.
+
+### Website downloads do not require a desktop app
+
+YouTube and other supported sites use the same browser flow: **Get formats**, choose an offered format, start the download job, then use **Save file** when the server has verified the output. “File ready to save” means the server has prepared the file, not that the browser has finished saving it. A playlist list or a verification prompt is not a file download.
+
+The server streams only an authorized completed file whose on-disk size still matches its verified record. Range requests can resume while the temporary file still exists. A removed, truncated, or expired file must be recreated from a fresh job. The persistent disk still needs to cover SQLite and concurrent temporary source/output files; keep one service replica and size the worker concurrency and media limits for available disk and memory. Increasing concurrency or changing the link format does not resolve a provider verification challenge.
