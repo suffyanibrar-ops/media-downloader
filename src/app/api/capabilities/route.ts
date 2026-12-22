@@ -51,6 +51,7 @@ export async function GET() {
     })),
     engine,
     engineReady,
+    ownerCopiesEnabled: Boolean(process.env.MEDIA_OWNER_COPY_HOSTS?.split(",").some((host) => host.trim())),
     telemetryAvailable,
     limits: {
       maxHeight: engine?.maxHeight ?? null,

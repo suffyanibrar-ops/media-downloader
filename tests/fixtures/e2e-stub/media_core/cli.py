@@ -144,7 +144,7 @@ def gallery_item(index: int, kind: str) -> dict[str, Any]:
 def extract(url: str) -> dict[str, Any]:
     # Leave enough time for the cancellation integration path to win the race.
     time.sleep(10 if "cancel-me" in url else 0.15)
-    if "fail-extract" in url:
+    if "fail-extract" in url or url.endswith("v=BLOCKEDTEST"):
         raise ValueError("CONTENT_UNAVAILABLE")
     media = {
         "platform": "generic",

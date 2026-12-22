@@ -192,6 +192,41 @@ test.describe("MediaLift downloader", () => {
     expect(createHash("sha256").update(bytes).digest("hex")).toBe("4b4dede9611b77fc8a9484f05d0f661a45c757d74f4c88d66e6f501ccc52b284");
   });
 
+  test("offers a separate approved MP4 after a YouTube refusal", async ({ page }) => {
+    test.skip(process.env.DETERMINISTIC_ENGINE_E2E !== "1", "Requires the deterministic engine and owner-copy host");
+    const submissions: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/extract") {
+        submissions.push(request.postDataJSON().url);
+      }
+    });
+    await page.goto("/youtube");
+    const input = page.getByLabel("YouTube link");
+    const refused = "https://www.youtube.com/watch?v=BLOCKEDTEST";
+    const copy = "https://media.example.com/video.mp4";
+    await input.fill(refused);
+    await page.getByRole("button", { name: "Get formats" }).click();
+    const useCopy = page.getByRole("button", { name: "Use an owner-provided MP4 link" });
+    await expect(useCopy).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("link", { name: "Save file" })).toHaveCount(0);
+    await useCopy.click();
+    await expect(input).toBeEmpty();
+    await expect(input).toBeFocused();
+    expect(submissions).toEqual([refused]);
+    await input.fill(copy);
+    await page.getByRole("button", { name: "Get formats" }).click();
+    await expect(page.getByText("Available formats")).toBeVisible({ timeout: 20_000 });
+    await page.getByRole("radio", { name: /720p · MP4 · integration fixture/ }).click();
+    await page.getByRole("button", { name: /^Download/ }).click();
+    const save = page.getByRole("link", { name: "Save file" });
+    await expect(save).toBeVisible({ timeout: 20_000 });
+    const saving = page.waitForEvent("download");
+    await save.click();
+    const file = await saving;
+    expect(createHash("sha256").update(await fs.readFile((await file.path())!)).digest("hex")).toBe("4b4dede9611b77fc8a9484f05d0f661a45c757d74f4c88d66e6f501ccc52b284");
+    expect(submissions).toEqual([refused, copy]);
+  });
+
   test("keeps gallery source indexes and bytes intact through the production UI", async ({ page }, testInfo) => {
     test.skip(process.env.DETERMINISTIC_ENGINE_E2E !== "1", "Run through scripts/test-browser.sh with the deterministic engine");
     test.setTimeout(90_000);

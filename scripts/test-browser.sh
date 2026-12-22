@@ -68,6 +68,7 @@ if [ "${REAL_E2E:-0}" != "1" ]; then
     "MEDIA_SERVICES_DIR=$ROOT/tests/fixtures/e2e-stub"
     "MEDIA_PYDEPS_DIR=$ROOT/tests/fixtures/e2e-stub"
     "MEDIA_EXTRA_HOSTS=example.com"
+    "MEDIA_OWNER_COPY_HOSTS=media.example.com"
   )
 fi
 

@@ -40,3 +40,18 @@ it("does not transition a ready job to downloading with an unavailable worker", 
   expect(mocks.worker).toHaveBeenCalledOnce();
   expect(mocks.download).not.toHaveBeenCalled();
 });
+
+it("does not queue signed, HTTP, non-MP4 or subdomain URLs for a dedicated owner host", async () => {
+  vi.stubEnv("MEDIA_OWNER_COPY_HOSTS", "media.example.com");
+  try {
+    for (const url of ["https://media.example.com/x.mp4?token=test", "http://media.example.com/x.mp4",
+      "https://media.example.com/x.m3u8", "https://sub.media.example.com/x.mp4"]) {
+      const response = await extract(request({ url }));
+      expect(response.status).toBeGreaterThanOrEqual(400);
+    }
+    expect(mocks.worker).not.toHaveBeenCalled();
+    expect(mocks.create).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

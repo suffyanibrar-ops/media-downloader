@@ -74,6 +74,7 @@ class Settings:
     extractor_retries: int
     fragment_retries: int
     extra_hosts: tuple[str, ...]
+    owner_copy_hosts: tuple[str, ...] = ()
 
     @property
     def has_ffmpeg(self) -> bool:
@@ -111,6 +112,7 @@ class Settings:
             extractor_retries=_env_int("MEDIA_YTDLP_EXTRACTOR_RETRIES", 1, 0, 5),
             fragment_retries=_env_int("MEDIA_YTDLP_FRAGMENT_RETRIES", 3, 0, 10),
             extra_hosts=extra_hosts,
+            owner_copy_hosts=tuple(host.strip().lower() for host in os.environ.get("MEDIA_OWNER_COPY_HOSTS", "").split(",") if host.strip()),
         )
 
 

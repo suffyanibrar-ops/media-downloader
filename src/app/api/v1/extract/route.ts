@@ -49,7 +49,15 @@ export async function POST(request: Request) {
     const rawUrl = typeof body.url === "string" ? body.url : "";
     if (!rawUrl.trim()) throw new AppError(ErrorCode.INVALID_URL, { detail: "missing url field" });
 
-    const validated = validateMediaUrl(rawUrl, extraHosts());
+    const ownerHosts = (process.env.MEDIA_OWNER_COPY_HOSTS ?? "").split(",").map((host) => host.trim().toLowerCase()).filter(Boolean);
+    const candidate = validateMediaUrl(rawUrl, extraHosts(), { deferHostAuthorization: true });
+    const ownerUrl = candidate.ok && candidate.value.platform === "generic"
+      ? new URL(candidate.value.normalizedUrl) : null;
+    const approvedCopy = ownerUrl && ownerHosts.includes(ownerUrl.hostname);
+    if (approvedCopy && (ownerUrl.protocol !== "https:" || ownerUrl.search || !/\.mp4$/i.test(ownerUrl.pathname))) {
+      throw new AppError(ErrorCode.INVALID_URL, { message: "Use a public HTTPS MP4 link from an approved media host, without a query string." });
+    }
+    const validated = approvedCopy ? candidate : validateMediaUrl(rawUrl, extraHosts());
     if (!validated.ok) {
       throw new AppError(isErrorCode(validated.code) ? validated.code : ErrorCode.INVALID_URL, {
         message: validated.message,

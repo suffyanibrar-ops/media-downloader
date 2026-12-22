@@ -552,6 +552,17 @@ export function Downloader({
           {error && phase === "error" ? (
             <div className="px-4 pb-4 sm:px-6 sm:pb-6">
               <ErrorBanner error={error} onRetry={error.code === "CONTENT_UNAVAILABLE" ? undefined : () => void submitUrl(url)} />
+              {error.code === "CONTENT_UNAVAILABLE" && detected === "youtube" && caps?.ownerCopiesEnabled === true ? (
+                <div className="mt-3 space-y-2 rounded-lg border border-border p-3 text-sm">
+                  <p className="font-medium">Have a copy from the video owner?</p>
+                  <p className="text-muted-foreground">Use a separate public MP4 link from a host approved by this deployment. This does not fetch the blocked YouTube video.</p>
+                  <Button type="button" variant="outline" size="sm" onClick={() => {
+                    applyUrl("");
+                    void reset({ cancel: true });
+                    inputRef.current?.focus();
+                  }}>Use an owner-provided MP4 link</Button>
+                </div>
+              ) : null}
             </div>
           ) : null}
         </AnimatePresence>

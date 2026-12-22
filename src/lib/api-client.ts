@@ -126,6 +126,7 @@ export type Capabilities = {
     maxPlaylistItems: number;
   } | null;
   engineReady: boolean;
+  ownerCopiesEnabled?: boolean;
   telemetryAvailable?: boolean;
   hosting?: { serverless: boolean; provider: string; apiBaseConfigured: boolean };
   limits: {

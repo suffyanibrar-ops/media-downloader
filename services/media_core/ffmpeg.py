@@ -43,7 +43,7 @@ def run(args: Sequence[str], *, timeout: int, cwd: Path | None = None) -> subpro
         raise MediaError(ErrorCode.TIMEOUT, message="Media processing timed out.", detail=f"ffmpeg timeout after {timeout}s") from exc
 
 
-def probe(path: Path, settings: Settings) -> dict[str, Any] | None:
+def probe(path: Path, settings: Settings, *, owner_mp4: bool = False) -> dict[str, Any] | None:
     """Real ffprobe output for a file, or None when it cannot be parsed."""
     if not path.is_file():
         return None
@@ -56,6 +56,7 @@ def probe(path: Path, settings: Settings) -> dict[str, Any] | None:
             "json",
             "-show_format",
             "-show_streams",
+            *(["-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0"] if owner_mp4 else []),
             str(path),
         ],
         timeout=60,
@@ -302,13 +303,17 @@ def remux_to_mp4(source: Path, out_path: Path, settings: Settings) -> None:
         raise MediaError(ErrorCode.FFMPEG_FAILURE, detail=f"remux failed: {result.stderr[-1200:] if result.stderr else 'unknown error'}")
 
 
-def describe(path: Path, settings: Settings) -> dict[str, Any]:
+def describe(path: Path, settings: Settings, *, owner_mp4: bool = False) -> dict[str, Any]:
     """ffprobe-verify the produced file and return a compact description."""
-    info = probe(path, settings)
+    info = probe(path, settings, owner_mp4=True) if owner_mp4 else probe(path, settings)
     if not info:
         raise MediaError(ErrorCode.FFMPEG_FAILURE, message="The produced file could not be verified.", detail="ffprobe returned no data")
     streams = info.get("streams") or []
     fmt = info.get("format") or {}
+    if owner_mp4:
+        if any(stream.get("codec_tag_string") in {"encv", "enca"} for stream in streams):
+            raise MediaError(ErrorCode.UNSUPPORTED_CONTENT, detail="owner-copy media is protected")
+        streams = [stream for stream in streams if not (stream.get("disposition") or {}).get("attached_pic")]
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     if not video and not audio:

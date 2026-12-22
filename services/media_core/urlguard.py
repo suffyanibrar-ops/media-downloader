@@ -105,14 +105,21 @@ def assert_public_host(host: str, port: int, *, resolve: bool = True) -> None:
         pass
     else:
         raise MediaError(ErrorCode.BLOCKED_HOST, detail=f"ip literal rejected: {host}")
-    if not resolve:
-        return
-    for address in _resolve(host, port):
+    if resolve:
+        public_addresses(host, port)
+
+
+def public_addresses(host: str, port: int) -> list[str]:
+    """Resolve once and reject the entire answer if any address is non-public."""
+    assert_public_host(host, port, resolve=False)
+    addresses = _resolve(host, port)
+    for address in addresses:
         if not is_public_ip(address):
             raise MediaError(
                 ErrorCode.BLOCKED_HOST,
                 detail=f"host {host} resolved to non-public address {address}",
             )
+    return addresses
 
 
 def check_url(raw: str, *, resolve_dns: bool = True) -> CheckedUrl:
