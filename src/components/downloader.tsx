@@ -14,6 +14,7 @@ import { api, ApiError, networkErrorMessage, type Capabilities, type JobDto } fr
 import { IS_SPLIT_DEPLOYMENT } from "@/lib/api-base";
 import { validateMediaUrl, type PlatformKey } from "@/lib/url";
 import { platformMeta } from "@/lib/platforms";
+import { localYouTubeCommand } from "@/lib/youtube-local";
 import { cn } from "@/lib/utils";
 
 type Phase = "idle" | ResultPhase;
@@ -85,6 +86,7 @@ export function Downloader({
   const [token, setToken] = React.useState<string | null>(null);
   const [error, setError] = React.useState<{ code: string; message: string } | null>(null);
   const [caps, setCaps] = React.useState<Capabilities | null>(null);
+  const localDetailsRef = React.useRef<HTMLDetailsElement>(null);
   const inputRef = React.useRef<HTMLInputElement>(null);
   const jobRef = React.useRef<{ id: string; token: string } | null>(null);
   const operationRef = React.useRef(0);
@@ -125,11 +127,19 @@ export function Downloader({
   }, []);
 
   const submitUrl = React.useCallback(
-    async (raw: string) => {
+    async (raw: string, allowYouTubeServer = false) => {
       const result = validateMediaUrl(raw, [], { deferHostAuthorization: true });
       if (!result.ok) {
         setFieldError(result.message);
         inputRef.current?.focus();
+        return;
+      }
+      if (result.value.platform === "youtube" && !allowYouTubeServer) {
+        const details = localDetailsRef.current;
+        if (details) {
+          details.open = true;
+          details.querySelector("summary")?.focus();
+        }
         return;
       }
       const operation = ++operationRef.current;
@@ -399,6 +409,8 @@ export function Downloader({
     }
   };
 
+  const isYouTube = detected === "youtube";
+  const localCommand = isYouTube ? localYouTubeCommand(url) : null;
   const hint = platformHint ? platformMeta(platformHint) : undefined;
   const working = phase === "extracting" || phase === "downloading";
   const showResult = Boolean(job && token && phase !== "idle" && phase !== "error");
@@ -498,7 +510,7 @@ export function Downloader({
                   ? "Extracting…"
                   : phase === "downloading"
                     ? "Downloading…"
-                    : "Get formats"}
+                    : isYouTube ? "Use local tool" : "Get formats"}
               </Button>
             </motion.div>
           </div>
@@ -546,12 +558,40 @@ export function Downloader({
               )}
             </AnimatePresence>
           </div>
+          {isYouTube ? (
+            <div className="mt-4 space-y-3 border-t border-border pt-4 text-sm">
+              <details ref={localDetailsRef}>
+                <summary className="cursor-pointer font-medium">YouTube: download on this computer</summary>
+                <p className="mt-2 text-muted-foreground">
+                  This option keeps the video URL off the MediaLift server. This website cannot read
+                  YouTube streams cross-origin or run desktop software. Install{" "}
+                  <a className="underline" href="https://github.com/yt-dlp/yt-dlp#installation" target="_blank" rel="noreferrer">yt-dlp</a>{" "}
+                  and its recommended dependencies yourself, then run the command in your terminal.
+                </p>
+                {localCommand ? (
+                  <>
+                    <pre className="mt-2 overflow-auto rounded-md bg-muted p-3 text-xs"><code>{localCommand}</code></pre>
+                    <p className="mt-2 text-muted-foreground">
+                      The terminal shows progress and errors. A successful download is saved in the
+                      terminal’s current folder; this page cannot confirm the result. Stop if YouTube requires verification.
+                    </p>
+                  </>
+                ) : (
+                  <p className="mt-2 text-muted-foreground">For playlists, open the playlist on YouTube and paste one video link at a time.</p>
+                )}
+              </details>
+              <Button type="button" variant="outline" disabled={working || busy} onClick={() => void submitUrl(url, true)}>
+                Get formats on server
+              </Button>
+              <p className="text-xs text-muted-foreground">This fallback sends the URL to the MediaLift server and may encounter YouTube verification.</p>
+            </div>
+          ) : null}
         </form>
 
         <AnimatePresence>
           {error && phase === "error" ? (
             <div className="px-4 pb-4 sm:px-6 sm:pb-6">
-              <ErrorBanner error={error} onRetry={() => void submitUrl(url)} />
+              <ErrorBanner error={error} onRetry={isYouTube ? undefined : () => void submitUrl(url)} />
             </div>
           ) : null}
         </AnimatePresence>

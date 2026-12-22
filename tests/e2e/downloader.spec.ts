@@ -167,10 +167,24 @@ test.describe("MediaLift downloader", () => {
     }
     expect(focusedSubmit).toBe(true);
 
-    // Enter inside the field submits the form (validation runs, no pointer needed).
+    const extractionRequests: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/extract") {
+        extractionRequests.push(request.url());
+      }
+    });
     await input.focus();
     await page.keyboard.press("Enter");
-    await expect(page.locator("#downloader")).toContainText("Extracting metadata", { timeout: 20_000 });
+    await expect(page.locator("#downloader code")).toContainText("watch?v=abcdefghijk");
+    expect(extractionRequests).toHaveLength(0);
+
+    // Sending the link to MediaLift requires choosing the separate server action.
+    const hosted = page.waitForRequest((request) =>
+      request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/extract",
+    );
+    await page.getByRole("button", { name: "Get formats on server" }).click();
+    expect((await hosted).postDataJSON()).toEqual({ url: "https://www.youtube.com/watch?v=abcdefghijk" });
+    expect(extractionRequests).toHaveLength(1);
   });
 
   test("keeps gallery source indexes and bytes intact through the production UI", async ({ page }, testInfo) => {
