@@ -468,7 +468,7 @@ function normalizeTikTok(url: URL): UrlValidation {
 export function validateMediaUrl(
   raw: string,
   extraHosts: readonly string[] = [],
-  options: { deferHostAuthorization?: boolean } = {},
+  options: { deferHostAuthorization?: boolean; deferOwnerPortAuthorization?: boolean; ownerAuthorities?: readonly string[] } = {},
 ): UrlValidation {
   if (typeof raw !== "string") return fail("INVALID_URL", MESSAGES.invalid);
   let candidate = raw.trim();
@@ -488,19 +488,22 @@ export function validateMediaUrl(
     return fail("INVALID_URL", MESSAGES.invalid);
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return fail("INVALID_URL", MESSAGES.scheme);
-  if (url.username || url.password) return fail("INVALID_URL", MESSAGES.credentials);
+  const rawAuthority = /^[a-z][a-z0-9+.-]*:[/\\]+([^/?#\\]*)/i.exec(candidate)?.[1];
+  if (url.username || url.password || rawAuthority?.includes("@")) return fail("INVALID_URL", MESSAGES.credentials);
   if (!url.hostname) return fail("INVALID_URL", MESSAGES.invalid);
   if (IPV4.test(url.hostname) || url.hostname.startsWith("[")) return fail("BLOCKED_HOST", MESSAGES.host);
   const schemeDefaultPort = url.protocol === "https:" ? "443" : "80";
   // WHATWG URL normalizes an explicit scheme-default port to an empty string.
-  // Any remaining port must equal the default for this specific scheme.
-  if (url.port && url.port !== schemeDefaultPort) return fail("BLOCKED_HOST", MESSAGES.host);
-
-  const host = url.hostname.toLowerCase();
+  // A non-default port is only valid for an explicitly approved owner endpoint.
+  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) {
     return fail("BLOCKED_HOST", MESSAGES.host);
   }
-  const detected = detectPlatform(host, extraHosts);
+  const detected = detectPlatform(url.hostname.toLowerCase(), extraHosts);
+  const authority = url.port ? `${host}:${url.port}` : host;
+  const ownerPort = url.protocol === "https:" && (!detected || detected === "generic") &&
+    /\.mp4$/i.test(url.pathname) && (options.ownerAuthorities?.includes(authority) || options.deferOwnerPortAuthorization);
+  if (url.port && url.port !== schemeDefaultPort && !ownerPort) return fail("BLOCKED_HOST", MESSAGES.host);
   const platform = detected ?? (options.deferHostAuthorization ? "generic" : null);
   if (!platform) return fail("UNSUPPORTED_PLATFORM", MESSAGES.platform);
 
@@ -515,7 +518,7 @@ export function validateMediaUrl(
     value: {
       platform,
       platformLabel: PLATFORM_LABELS[platform],
-      normalizedUrl: `${url.protocol}//${url.host}${url.pathname}${url.search}`,
+      normalizedUrl: `${url.protocol}//${authority}${url.pathname}${url.search}`,
       kind: "media",
     },
   };

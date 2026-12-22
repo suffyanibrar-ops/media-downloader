@@ -91,6 +91,10 @@ jobs:
       - run: npm run build
       - name: Production API, ranges, cancellation and restart persistence
         run: E2E_SKIP_BUILD=1 npm run test:sqlite
+      - name: Install engine tools for the controlled owner-copy test
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          pip install -r services/requirements-runtime.txt
       - name: Install browser
         run: npx playwright install --with-deps chromium
       - name: Deployment self-check and Playwright

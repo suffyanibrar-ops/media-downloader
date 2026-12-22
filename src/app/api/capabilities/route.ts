@@ -1,3 +1,4 @@
+import { ownerCopyAuthorities } from "@/server/owner-copy";
 import { config } from "@/server/config";
 import { engineCapabilities } from "@/server/engine";
 import { jsonResponse } from "@/server/http";
@@ -51,7 +52,7 @@ export async function GET() {
     })),
     engine,
     engineReady,
-    ownerCopiesEnabled: Boolean(process.env.MEDIA_OWNER_COPY_HOSTS?.split(",").some((host) => host.trim())),
+    ownerCopiesEnabled: ownerCopyAuthorities().length > 0,
     telemetryAvailable,
     limits: {
       maxHeight: engine?.maxHeight ?? null,

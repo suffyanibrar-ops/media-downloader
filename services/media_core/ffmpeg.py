@@ -59,7 +59,7 @@ def probe(path: Path, settings: Settings, *, owner_mp4: bool = False) -> dict[st
             *(["-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0"] if owner_mp4 else []),
             str(path),
         ],
-        timeout=60,
+        timeout=15 if owner_mp4 else 60,
     )
     if result.returncode != 0:
         return None
@@ -305,6 +305,11 @@ def remux_to_mp4(source: Path, out_path: Path, settings: Settings) -> None:
 
 def describe(path: Path, settings: Settings, *, owner_mp4: bool = False) -> dict[str, Any]:
     """ffprobe-verify the produced file and return a compact description."""
+    if owner_mp4:
+        hints = _container_hints(path)
+        brands = {hints["majorBrand"], *hints["compatibleBrands"]}
+        if not brands.intersection({"isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso7", "iso8", "iso9", "mp41", "mp42", "avc1", "dash", "msdh", "m4v"}):
+            raise MediaError(ErrorCode.UNSUPPORTED_CONTENT, detail="owner-copy file has no recognized MP4 signature")
     info = probe(path, settings, owner_mp4=True) if owner_mp4 else probe(path, settings)
     if not info:
         raise MediaError(ErrorCode.FFMPEG_FAILURE, message="The produced file could not be verified.", detail="ffprobe returned no data")

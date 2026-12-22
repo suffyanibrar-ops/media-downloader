@@ -477,6 +477,8 @@ test.describe("downloader UI states (stubbed job API)", () => {
     await expect(alert).toBeVisible({ timeout: 20_000 });
     await expect(alert).toContainText("deleted, region-blocked or age-restricted");
     await expect(alert).toContainText("CONTENT_UNAVAILABLE");
+    await expect(page.getByText(/requires an owner-provided copy/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Use an owner-provided MP4 link" })).toHaveCount(0);
     // A failed job must not leave a result panel behind.
     await expect(page.getByText("Available formats")).toHaveCount(0);
   });

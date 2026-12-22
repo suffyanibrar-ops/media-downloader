@@ -112,7 +112,7 @@ export function Downloader({
 
   const applyUrl = React.useCallback((value: string) => {
     setUrl(value);
-    const result = validateMediaUrl(value, [], { deferHostAuthorization: true });
+    const result = validateMediaUrl(value, [], { deferHostAuthorization: true, deferOwnerPortAuthorization: true });
     // A deferred generic host is not recognised or authorized until the API
     // responds; do not display a false platform badge while typing.
     setDetected(result.ok && result.value.platform !== "generic" ? result.value.platform : null);
@@ -126,7 +126,7 @@ export function Downloader({
 
   const submitUrl = React.useCallback(
     async (raw: string) => {
-      const result = validateMediaUrl(raw, [], { deferHostAuthorization: true });
+      const result = validateMediaUrl(raw, [], { deferHostAuthorization: true, deferOwnerPortAuthorization: true });
       if (!result.ok) {
         setFieldError(result.message);
         inputRef.current?.focus();
@@ -286,7 +286,7 @@ export function Downloader({
       applyUrl(text.trim());
       setPasted(true);
       window.setTimeout(() => setPasted(false), 1600);
-      const result = validateMediaUrl(text.trim(), [], { deferHostAuthorization: true });
+      const result = validateMediaUrl(text.trim(), [], { deferHostAuthorization: true, deferOwnerPortAuthorization: true });
       if (result.ok && result.value.platform !== "generic") {
         toast.success(`${result.value.platformLabel} link detected`);
       }
@@ -552,6 +552,9 @@ export function Downloader({
           {error && phase === "error" ? (
             <div className="px-4 pb-4 sm:px-6 sm:pb-6">
               <ErrorBanner error={error} onRetry={error.code === "CONTENT_UNAVAILABLE" ? undefined : () => void submitUrl(url)} />
+              {error.code === "CONTENT_UNAVAILABLE" && detected === "youtube" && caps?.ownerCopiesEnabled !== true ? (
+                <p className="mt-3 text-sm">This video requires an owner-provided copy. This deployment does not accept owner-provided MP4 links.</p>
+              ) : null}
               {error.code === "CONTENT_UNAVAILABLE" && detected === "youtube" && caps?.ownerCopiesEnabled === true ? (
                 <div className="mt-3 space-y-2 rounded-lg border border-border p-3 text-sm">
                   <p className="font-medium">Have a copy from the video owner?</p>

@@ -49,7 +49,7 @@ from .opengraph import (
     fetch_public_page,
     looks_like_login_wall,
 )
-from .owner_copy import OPTION_ID as OWNER_COPY_OPTION, fetch_copy
+from .owner_copy import OPTION_ID as OWNER_COPY_OPTION, fetch_copy, is_owner_copy
 from .platforms import Platform, ValidatedUrl, detect_platform, normalize_url
 from .urlguard import resolve_redirects
 
@@ -311,8 +311,11 @@ class DownloadOutcome:
     output_info: dict[str, Any]
     container: str
 
+    source_sha256: str | None = None
+
     def to_dict(self) -> dict[str, Any]:
         return {
+            **({"sourceSha256": self.source_sha256} if self.source_sha256 else {}),
             "storedPath": str(self.stored_path),
             "fileName": self.display_name,
             "mimeType": self.mime_type,
@@ -1519,7 +1522,7 @@ class GenericAdapter(YtDlpAdapter):
     display_name = "Supported site"
 
     def extract(self, validated: ValidatedUrl, settings: Settings) -> dict[str, Any]:
-        if urlsplit(validated.url).hostname not in settings.owner_copy_hosts:
+        if not is_owner_copy(validated.url, settings):
             return super().extract(validated, settings)
         size = fetch_copy(validated.url, settings)
         return {
@@ -1536,7 +1539,7 @@ class GenericAdapter(YtDlpAdapter):
         job_dir: Path, settings: Settings, progress: ProgressCallback,
         direct_option: dict[str, Any] | None = None,
     ) -> DownloadOutcome:
-        if urlsplit(validated.url).hostname not in settings.owner_copy_hosts:
+        if not is_owner_copy(validated.url, settings):
             if option_id == OWNER_COPY_OPTION:
                 raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="owner-copy destination is no longer approved")
             return super().download(validated, option_id, item_index, job_dir, settings, progress, direct_option)
@@ -1545,7 +1548,7 @@ class GenericAdapter(YtDlpAdapter):
         _require_disk_space(job_dir, settings)
         target = job_dir / f"owner-copy-{secrets.token_hex(8)}.mp4"
         try:
-            size = fetch_copy(validated.url, settings, destination=target, progress=progress)
+            size, source_sha256 = fetch_copy(validated.url, settings, destination=target, progress=progress)
             progress({"stage": "processing", "indeterminate": True, "detail": "Verifying owner copy"})
             info = describe(target, settings, owner_mp4=True)
             _verify_output(info, kind="video", expects_video=True, expects_audio=False, expected_duration=None)
@@ -1557,7 +1560,7 @@ class GenericAdapter(YtDlpAdapter):
             height = info.get("height")
             if not isinstance(height, int) or not 0 < height <= settings.max_height:
                 raise MediaError(ErrorCode.UNSUPPORTED_CONTENT, detail="owner copy has missing or excessive height")
-            return DownloadOutcome(target, "owner-supplied-video.mp4", "video/mp4", size, info, "mp4")
+            return DownloadOutcome(target, "owner-supplied-video.mp4", "video/mp4", size, info, "mp4", source_sha256=source_sha256)
         except Exception:
             target.unlink(missing_ok=True)
             raise

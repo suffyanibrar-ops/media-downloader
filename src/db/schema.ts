@@ -59,6 +59,9 @@ export const mediaJobs = sqliteTable(
       .primaryKey()
       .$defaultFn(() => randomUUID()),
     accessTokenHash: text("access_token_hash").notNull(),
+    ownerCopyHost: text("owner_copy_host"),
+    ownerCopySourceSha256: text("owner_copy_source_sha256"),
+    ownerCopyFileSha256: text("owner_copy_file_sha256"),
     clientHash: text("client_hash").notNull(),
 
     sourceUrl: text("source_url").notNull(),

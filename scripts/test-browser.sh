@@ -69,6 +69,9 @@ if [ "${REAL_E2E:-0}" != "1" ]; then
     "MEDIA_PYDEPS_DIR=$ROOT/tests/fixtures/e2e-stub"
     "MEDIA_EXTRA_HOSTS=example.com"
     "MEDIA_OWNER_COPY_HOSTS=media.example.com"
+    "MEDIA_MAINTENANCE_TOKEN=controlled-browser-audit"
+    "E2E_OWNER_TRACE=$WORK/owner-copy-transport.jsonl"
+    "NODE_OPTIONS=${NODE_OPTIONS:-} --require=$ROOT/tests/fixtures/e2e-stub/node-http-spy.cjs"
   )
 fi
 
@@ -105,6 +108,6 @@ if [ "${E2E_SKIP_PLAYWRIGHT:-0}" != "1" ]; then
   if [ "${REAL_E2E:-0}" = "1" ]; then
     E2E_BASE_URL="$BASE" npx playwright test
   else
-    DETERMINISTIC_ENGINE_E2E=1 E2E_BASE_URL="$BASE" npx playwright test
+    DETERMINISTIC_ENGINE_E2E=1 E2E_OWNER_TRACE="$WORK/owner-copy-transport.jsonl" E2E_BASE_URL="$BASE" npx playwright test
   fi
 fi
