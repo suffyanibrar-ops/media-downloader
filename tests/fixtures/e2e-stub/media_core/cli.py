@@ -166,6 +166,8 @@ def extract(url: str) -> dict[str, Any]:
         "formats": [format_option(None)],
         "items": [],
     }
+    if url == "https://www.youtube.com/watch?v=abcdefghijk":
+        media.update(platform="youtube", platformLabel="YouTube", urlKind="video", title="YouTube integration fixture")
     if url == "https://www.tiktok.com/@fixture/video/1234567890123456789/":
         media.update(platform="tiktok", platformLabel="TikTok", urlKind="video", title="TikTok integration fixture")
     if "telemetry-pinned" in url:

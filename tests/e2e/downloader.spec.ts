@@ -148,7 +148,7 @@ test.describe("MediaLift downloader", () => {
     await context.close();
   });
 
-  test("keyboard users can reach and submit the URL field", async ({ page }) => {
+  test("keyboard submits YouTube to the web queue and the browser saves its file", async ({ page }, testInfo) => {
     await page.goto("/");
     const input = page.getByLabel("Media link");
     await input.focus();
@@ -167,25 +167,29 @@ test.describe("MediaLift downloader", () => {
     }
     expect(focusedSubmit).toBe(true);
 
-    const extractionRequests: string[] = [];
-    page.on("request", (request) => {
-      if (request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/extract") {
-        extractionRequests.push(request.url());
-      }
-    });
-    await input.focus();
-    await page.keyboard.press("Enter");
-    await expect(page.getByRole("link", { name: "Open MediaLift Desktop" })).toHaveAttribute("href", "medialift://download/abcdefghijk");
-    await expect(page.getByText("Public desktop installers are not available yet.")).toBeVisible();
-    expect(extractionRequests).toHaveLength(0);
-
-    // Sending the link to MediaLift requires choosing the separate server action.
     const hosted = page.waitForRequest((request) =>
       request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/extract",
     );
-    await page.getByRole("button", { name: "Get formats on server" }).click();
+    await input.focus();
+    await page.keyboard.press("Enter");
     expect((await hosted).postDataJSON()).toEqual({ url: "https://www.youtube.com/watch?v=abcdefghijk" });
-    expect(extractionRequests).toHaveLength(1);
+    await expect(page.locator('a[href^="medialift:"]')).toHaveCount(0);
+
+    if (process.env.DETERMINISTIC_ENGINE_E2E !== "1") return;
+    await expect(page.getByText("YouTube integration fixture", { exact: true })).toBeVisible({ timeout: 20_000 });
+    await page.getByRole("radio", { name: /720p · MP4 · integration fixture/ }).click();
+    await page.getByRole("button", { name: /^Download/ }).click();
+    const save = page.getByRole("link", { name: "Save file" });
+    await expect(save).toBeVisible({ timeout: 30_000 });
+    const saving = page.waitForEvent("download");
+    await save.click();
+    const file = await saving;
+    expect(file.suggestedFilename()).toBe("Stub test video.mp4");
+    const target = testInfo.outputPath("youtube-fixture.mp4");
+    await file.saveAs(target);
+    const bytes = await fs.readFile(target);
+    expect(bytes.length).toBe(69_632);
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe("4b4dede9611b77fc8a9484f05d0f661a45c757d74f4c88d66e6f501ccc52b284");
   });
 
   test("keeps gallery source indexes and bytes intact through the production UI", async ({ page }, testInfo) => {

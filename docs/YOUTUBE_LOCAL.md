@@ -2,12 +2,7 @@
 
 ## User flow and release status
 
-1. Paste a single YouTube video or Shorts link on MediaLift and choose **Use MediaLift Desktop**, then **Open MediaLift Desktop**. The browser may ask permission to open the installed app.
-2. Review the video ID in the desktop window, choose a quality or audio-only, choose a destination, and approve. The app ships its own media tools; users do not install runtime dependencies separately.
-3. Progress, cancellation, errors, completed file location, Open File, and Show in Folder are in the desktop window. History is **session-only**. Close the app to end the session. To uninstall, use the operating system's application removal flow; saved downloads are not app data.
-4. For a playlist, select an individual video first. To opt in to a signed-out Render request instead, choose **Get formats on server**. Verification, login, or inaccessible media are not bypassed.
-
-**This is not a published desktop release.** MediaLift shows installer links only for configured, versioned assets in this repository. A missing link means there is no installer offered by this deployment. A browser cannot reliably tell whether the protocol is installed, whether the app received the request, or whether it downloaded a file. The website does not say “connected,” infer installation from a timer, or show local progress. If a browser does not launch external protocols, use a browser that supports them or explicitly choose the existing server fallback. There is currently no direct desktop URL entry or pairing channel.
+The website uses its normal server-side format and download flow for YouTube, just as it does for other supported platforms. It does not launch or require the desktop companion. The desktop implementation and installer-candidate workflow remain separate, experimental source. No public installer is offered by the website. Provider verification is not bypassed by either architecture.
 
 ## Architecture and trust boundary
 
@@ -26,4 +21,4 @@ The `Desktop installer candidates` workflow installs lockfile-pinned dependencie
 
 Before publishing: review Electron/build-tool audit results, verify the bundled yt-dlp version/EJS with the packaged Electron runtime, review FFmpeg security updates and satisfy all redistributor license/source obligations, sign Windows installers, sign and notarize macOS builds using authorized credentials, test install/uninstall and browser protocol launch on every advertised OS, and verify a real authorized YouTube download plus cancellation. Verify Linux package dependencies and protocol registration on the supported distribution. Upload only verified installers to a versioned `desktop-vX.Y.Z` GitHub release. No automatic updater is implemented; replace older versions with a verified newer signed installer from the same release channel. No tools update themselves at runtime.
 
-Configure the corresponding **build-time** environment variables on the website only after checking the assets: `NEXT_PUBLIC_DESKTOP_WINDOWS_URL`, `NEXT_PUBLIC_DESKTOP_MAC_ARM64_URL`, `NEXT_PUBLIC_DESKTOP_MAC_X64_URL`, `NEXT_PUBLIC_DESKTOP_LINUX_URL`. Each must be an actual `https://github.com/suffyanibrar-ops/media-downloader/releases/download/desktop-vX.Y.Z/MediaLift-…` installer URL with its expected extension. Redeploy Render without changing its storage or extraction configuration. Validate keyboard accessibility, protocol handoff, rejected/approved requests, destination semantics, and actual file integrity before public rollout.
+This project does not expose a desktop launcher or installer link in the web downloader. Publish or integrate the companion separately only after verifying the native release. Deploy the web downloader without changing its storage or extraction configuration.

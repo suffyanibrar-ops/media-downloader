@@ -14,7 +14,6 @@ import { api, ApiError, networkErrorMessage, type Capabilities, type JobDto } fr
 import { IS_SPLIT_DEPLOYMENT } from "@/lib/api-base";
 import { validateMediaUrl, type PlatformKey } from "@/lib/url";
 import { platformMeta } from "@/lib/platforms";
-import { desktopInstallerUrl, desktopYouTubeUrl } from "@/lib/youtube-local";
 import { cn } from "@/lib/utils";
 
 type Phase = "idle" | ResultPhase;
@@ -86,7 +85,6 @@ export function Downloader({
   const [token, setToken] = React.useState<string | null>(null);
   const [error, setError] = React.useState<{ code: string; message: string } | null>(null);
   const [caps, setCaps] = React.useState<Capabilities | null>(null);
-  const localDetailsRef = React.useRef<HTMLDetailsElement>(null);
   const inputRef = React.useRef<HTMLInputElement>(null);
   const jobRef = React.useRef<{ id: string; token: string } | null>(null);
   const operationRef = React.useRef(0);
@@ -127,19 +125,11 @@ export function Downloader({
   }, []);
 
   const submitUrl = React.useCallback(
-    async (raw: string, allowYouTubeServer = false) => {
+    async (raw: string) => {
       const result = validateMediaUrl(raw, [], { deferHostAuthorization: true });
       if (!result.ok) {
         setFieldError(result.message);
         inputRef.current?.focus();
-        return;
-      }
-      if (result.value.platform === "youtube" && !allowYouTubeServer) {
-        const details = localDetailsRef.current;
-        if (details) {
-          details.open = true;
-          details.querySelector("summary")?.focus();
-        }
         return;
       }
       const operation = ++operationRef.current;
@@ -212,7 +202,7 @@ export function Downloader({
           if (cancelled) return;
           setJob(full.job);
           setPhase("completed");
-          toast.success("Download finished");
+          toast.success("File ready to save");
           return;
         }
         if (snapshot.status === "failed") {
@@ -347,7 +337,7 @@ export function Downloader({
           toast.error(described.message);
         } else if (full.job.status === "completed") {
           setPhase("completed");
-          toast.success("Download finished");
+          toast.success("File ready to save");
         } else if (full.job.status === "failed") {
           setError(full.job.error ?? described);
           setPhase("error");
@@ -409,14 +399,6 @@ export function Downloader({
     }
   };
 
-  const isYouTube = detected === "youtube";
-  const desktopUrl = isYouTube ? desktopYouTubeUrl(url) : null;
-  const installers = [
-    { name: "Windows", href: desktopInstallerUrl(process.env.NEXT_PUBLIC_DESKTOP_WINDOWS_URL, "exe") },
-    { name: "macOS (Apple silicon)", href: desktopInstallerUrl(process.env.NEXT_PUBLIC_DESKTOP_MAC_ARM64_URL, "dmg") },
-    { name: "macOS (Intel)", href: desktopInstallerUrl(process.env.NEXT_PUBLIC_DESKTOP_MAC_X64_URL, "dmg") },
-    { name: "Linux (Debian/Ubuntu)", href: desktopInstallerUrl(process.env.NEXT_PUBLIC_DESKTOP_LINUX_URL, "deb") },
-  ].filter((installer) => installer.href !== null);
   const hint = platformHint ? platformMeta(platformHint) : undefined;
   const working = phase === "extracting" || phase === "downloading";
   const showResult = Boolean(job && token && phase !== "idle" && phase !== "error");
@@ -516,7 +498,7 @@ export function Downloader({
                   ? "Extracting…"
                   : phase === "downloading"
                     ? "Downloading…"
-                    : isYouTube ? "Use MediaLift Desktop" : "Get formats"}
+                    : "Get formats"}
               </Button>
             </motion.div>
           </div>
@@ -564,45 +546,12 @@ export function Downloader({
               )}
             </AnimatePresence>
           </div>
-          {isYouTube ? (
-            <div className="mt-4 space-y-3 border-t border-border pt-4 text-sm">
-              <details ref={localDetailsRef}>
-                <summary className="cursor-pointer font-medium">YouTube: download on this computer</summary>
-                {desktopUrl ? (
-                  <>
-                    <p className="mt-2 text-muted-foreground">
-                      Open MediaLift Desktop to approve this request, choose a quality and folder,
-                      and follow progress. The link is not sent to our extraction server.
-                    </p>
-                    <Button asChild className="mt-3" size="sm"><a href={desktopUrl}>Open MediaLift Desktop</a></Button>
-                    <p className="mt-2 text-xs text-muted-foreground">
-                      This website cannot detect installation or confirm a download. If the app does not open,
-                      make sure it is installed, then try again.
-                    </p>
-                    {installers.length ? (
-                      <ul className="mt-2 space-y-1">
-                        {installers.map((installer) => (
-                          <li key={installer.name}><a className="underline" href={installer.href!}>Install MediaLift · {installer.name}</a></li>
-                        ))}
-                      </ul>
-                    ) : <p className="mt-2 text-xs text-muted-foreground">Public desktop installers are not available yet.</p>}
-                  </>
-                ) : (
-                  <p className="mt-2 text-muted-foreground">For playlists, open the playlist on YouTube and paste one video link at a time.</p>
-                )}
-              </details>
-              <Button type="button" variant="outline" disabled={working || busy} onClick={() => void submitUrl(url, true)}>
-                Get formats on server
-              </Button>
-              <p className="text-xs text-muted-foreground">This fallback sends the URL to the MediaLift server and may encounter YouTube verification.</p>
-            </div>
-          ) : null}
         </form>
 
         <AnimatePresence>
           {error && phase === "error" ? (
             <div className="px-4 pb-4 sm:px-6 sm:pb-6">
-              <ErrorBanner error={error} onRetry={isYouTube ? undefined : () => void submitUrl(url)} />
+              <ErrorBanner error={error} onRetry={error.code === "CONTENT_UNAVAILABLE" ? undefined : () => void submitUrl(url)} />
             </div>
           ) : null}
         </AnimatePresence>

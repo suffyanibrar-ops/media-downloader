@@ -130,6 +130,35 @@ describe("job file delivery", () => {
     expect(await head.text()).toBe("");
   });
 
+  it("rejects a completed file whose size changed on disk for both methods", async () => {
+    const { row, storedPath } = await completedFile();
+    fs.truncateSync(storedPath, 32);
+    const get = await fileRoute.GET(request_for(row.id), context(row.id));
+    expect(get.status).toBe(410);
+    expect(get.headers.get("Content-Disposition")).toBeNull();
+    expect(await get.json()).toMatchObject({ error: { code: "JOB_EXPIRED" } });
+    const head = await fileRoute.HEAD(request_for(row.id, { method: "HEAD" }), context(row.id));
+    expect(head.status).toBe(410);
+    expect(await head.text()).toBe("");
+  });
+
+  it("can finish a confirmed range if cleanup unlinks the file after headers", async () => {
+    const { row, storedPath, payload } = await completedFile();
+    const get = await fileRoute.GET(request_for(row.id, { headers: { Range: "bytes=7-19" } }), context(row.id));
+    fs.unlinkSync(storedPath);
+    expect(get.status).toBe(206);
+    expect(Buffer.from(await get.arrayBuffer())).toEqual(payload.subarray(7, 20));
+  });
+
+  it("sanitizes path separators and a Unicode character split at the length limit", async () => {
+    const { row } = await completedFile({ fileName: `../${"a".repeat(176)}😀.mp4` });
+    const get = await fileRoute.GET(request_for(row.id), context(row.id));
+    expect(get.status).toBe(200);
+    expect(get.headers.get("Content-Disposition")).toContain("%EF%BF%BD");
+    expect(get.headers.get("Content-Disposition")).not.toContain("/");
+    await get.arrayBuffer();
+  });
+
   it("returns 416 with the total size for an unsatisfiable range", async () => {
     const { row, payload } = await completedFile();
     const response = await fileRoute.GET(
