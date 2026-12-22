@@ -89,6 +89,12 @@ describe("URL normalization", () => {
     }
   });
 
+  it("preserves the YouTube video ID and drops the share tracking parameter", () => {
+    expect(normalized("https://youtu.be/e5ExoaAJtxc?si=uizdfYYGg7RmSupG")).toBe(
+      "https://www.youtube.com/watch?v=e5ExoaAJtxc",
+    );
+  });
+
   it("keeps playlists addressable", () => {
     expect(normalized("https://www.youtube.com/playlist?list=PL1234567890abcdef")).toBe(
       "https://www.youtube.com/playlist?list=PL1234567890abcdef",
