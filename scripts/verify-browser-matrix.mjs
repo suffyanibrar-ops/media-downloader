@@ -6,17 +6,23 @@
  * into the report without a UI observation. Successful cases must explicitly
  * select the expected format, complete a native Chromium download, independently
  * verify the same job endpoint's headers/bytes, and pass an appropriate file
- * inspector. Separate API-job comparisons remain visible as information.
+ * inspector. Bounded playlists instead require matching independent API/UI
+ * metadata and UI cleanup; they are metadata_verified, never file deliveries.
+ * Separate API-job comparisons remain visible as information. The loopback
+ * workflow's opt-in MEDIA_MATRIX_CLIENT_IP isolates API/browser admission state.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { isIP } from "node:net";
 import path from "node:path";
 import { chromium } from "@playwright/test";
 import { contentDispositionFilename, containerHints, magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
 import { selectGalleryItem } from "./browser-gallery-selection.mjs";
+import { comparePlaylistMetadata } from "./browser-playlist-checks.mjs";
 import {
   classifyCaughtError, classifyFailedChecks, classifyTerminalCode, displayedErrorCode, itemErrorCode,
+  isBrowserAdmissionRateLimited,
 } from "./browser-case-classification.mjs";
 
 const reportPath = process.env.REAL_MEDIA_MATRIX_REPORT;
@@ -25,6 +31,9 @@ const outputDir = path.resolve(process.env.BROWSER_MATRIX_OUTPUT_DIR ?? ".runtim
 const ffprobe = process.env.MEDIA_FFPROBE_PATH ?? "ffprobe";
 const pdfinfo = process.env.PDFINFO_PATH ?? "pdfinfo";
 const requireSuccess = process.env.REQUIRE_SUCCESS === "true";
+const matrixClientIp = process.env.MEDIA_MATRIX_CLIENT_IP?.trim() ?? "";
+if (matrixClientIp && !isIP(matrixClientIp)) throw new Error("MEDIA_MATRIX_CLIENT_IP must be a valid IP address");
+const matrixHeaders = matrixClientIp ? { "X-Forwarded-For": matrixClientIp } : {};
 
 if (!reportPath) throw new Error("REAL_MEDIA_MATRIX_REPORT must point to a real API matrix report");
 const matrix = JSON.parse(fs.readFileSync(reportPath, "utf8"));
@@ -305,6 +314,9 @@ async function waitForOutcome(page, stage) {
     if (stage === "extraction" && await page.getByText("The extractor did not return downloadable formats for this link.", { exact: true }).isVisible().catch(() => false)) {
       return { outcome: "no_formats", text: "The extractor did not return downloadable formats" };
     }
+    if (stage === "extraction" && await page.getByText("Playlist entries", { exact: true }).isVisible().catch(() => false)) {
+      return { outcome: "playlist", text: "Playlist entries" };
+    }
     await page.waitForTimeout(250);
   }
   return { outcome: "timeout", text: `${stage} timed out after ${timeout}ms` };
@@ -314,6 +326,7 @@ function writeEvidence(appendSummary = false) {
   const verified = results.filter((result) => result.result === "success").length;
   const failed = results.filter((result) => result.result === "failed").length;
   const notDeliverable = results.filter((result) => result.result === "not_deliverable").length;
+  const metadataVerified = results.filter((result) => result.result === "metadata_verified").length;
   const classifications = {};
   for (const result of results) {
     const classification = result.classification ?? "unclassified";
@@ -321,13 +334,13 @@ function writeEvidence(appendSummary = false) {
   }
   const safeResults = redact(results);
   const evidence = {
-    schemaVersion: 3,
-    mode: "every case submitted in production UI; native Chromium downloads + independent endpoint/header and file inspection",
+    schemaVersion: 4,
+    mode: "every case submitted in production UI; native Chromium downloads + independent endpoint/header and file inspection; bounded playlist metadata compared independently",
     baseUrl,
     browserVersion,
     sourceMatrix: reportPath,
-    successDefinition: "exact UI format selection + native download + independent same-job endpoint GET with matching bytes/filename/MIME + ffprobe/PDF/ZIP inspection; cross-job API comparisons are informational",
-    totals: { cases: results.length, verified, failed, notDeliverable, classifications },
+    successDefinition: "exact UI format selection + native download + independent same-job endpoint GET with matching bytes/filename/MIME + ffprobe/PDF/ZIP inspection; playlists require matching bounded API/UI metadata and are metadata_verified, never file deliveries; cross-job API comparisons are informational",
+    totals: { cases: results.length, verified, failed, notDeliverable, metadataVerified, classifications },
     results: safeResults,
   };
   fs.writeFileSync(outputPath, `${JSON.stringify(evidence, null, 2)}\n`);
@@ -335,9 +348,9 @@ function writeEvidence(appendSummary = false) {
     "### Real Chromium UI delivery",
     "",
     "Every case was opened, filled and submitted in Chromium. Failed extractions include UI evidence; no API result is copied as a browser observation.",
-    "Cross-job API comparisons are informational; acceptance uses native bytes and an independent GET of the same browser job.",
+    "Cross-job API comparisons are informational; acceptance uses native bytes and an independent GET of the same browser job. Playlist metadata is reported separately, never as a file delivery.",
     "",
-    `Verified browser downloads: **${verified}** · failed: **${failed}** · not deliverable: **${notDeliverable}**`,
+    `Verified browser downloads: **${verified}** · metadata-only playlists verified: **${metadataVerified}** · failed: **${failed}** · not deliverable: **${notDeliverable}**`,
     `Classifications: **${JSON.stringify(classifications)}**`,
     "",
     "| Case | Browser result | Classification | Bytes | Same-job bytes match | Cross-job API SHA match (info) | Evidence |",
@@ -370,7 +383,7 @@ function compactBrowserResult(result) {
     "formatComparison", "apiComparison", "selectedItemIndex", "selectedItemPosition", "selectedMediaType", "suggestedFilename", "endpointFileName",
     "byteSize", "sha256", "sha256MatchesApi", "stage", "failureStage",
     "uiExtractionOutcome", "uiJobStatus", "uiErrorCode", "uiExtractionProvider", "uiMediaType",
-    "uiCanonicalUrl", "apiExtractionResult", "apiDownloadResult", "temporaryFileDeleted",
+    "uiCanonicalUrl", "uiPlaylistTitle", "playlistComparison", "playlistCleanup", "apiExtractionResult", "apiDownloadResult", "temporaryFileDeleted",
     "databaseDiagnostic", "apiCallSummary",
   ];
   const compact = Object.fromEntries(keys.filter((key) => result[key] !== undefined).map((key) => [key, result[key]]));
@@ -430,7 +443,8 @@ function workflowCommand(level, title, encoded) {
 }
 
 function browserAnnotationLines(evidence) {
-  const level = evidence.totals.failed > 0 || (requireSuccess && evidence.totals.notDeliverable > 0) ? "error" : "notice";
+  const incomplete = evidence.totals.notDeliverable + evidence.totals.metadataVerified > 0;
+  const level = evidence.totals.failed > 0 || (requireSuccess && incomplete) ? "error" : "notice";
   const title = "Real browser acceptance report";
   const groups = [];
   let current = { totals: evidence.totals, results: [] };
@@ -489,7 +503,7 @@ try {
     const responsePromises = [];
     const traceSecrets = new Set();
     const evidence = {
-      schemaVersion: 3,
+      schemaVersion: 4,
       caseId: item.caseId,
       submittedUrl: item.inputUrl,
       expectedPlatform: item.expectedPlatform,
@@ -514,7 +528,7 @@ try {
       console: [], pageErrors: [], requestFailures: [], apiCalls: [], jobSnapshots, fileResponses,
     };
     try {
-      context = await browser.newContext({ acceptDownloads: true, baseURL: baseUrl });
+      context = await browser.newContext({ acceptDownloads: true, baseURL: baseUrl, extraHTTPHeaders: matrixHeaders });
       await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
       page = await context.newPage();
       page.setDefaultTimeout(120_000);
@@ -594,6 +608,54 @@ try {
         ...uiItems.flatMap((mediaItem) => mediaItem.formats ?? []),
       ].map((format) => ({ id: format.id, label: format.label, kind: format.kind, itemIndex: format.itemIndex }));
 
+      if (extraction.outcome === "playlist") {
+        result.stage = "validatingPlaylist";
+        result.browserJobId = uiJob?.id;
+        result.uiPlaylistTitle = uiJob?.media?.title;
+        evidence.mediaText = (await page.locator('section[aria-label="Extracted media"]').innerText().catch(() => "")).slice(0, 12_000);
+        const playlist = comparePlaylistMetadata(item.playlist, uiJob?.media, safeUrl);
+        result.playlistComparison = playlist.comparison;
+        const openButtons = page.locator("#downloader").getByRole("button", { name: "Open", exact: true });
+        const renderedEntries = await openButtons.count();
+        const expectedRenderedEntries = uiItems.filter((mediaItem) => typeof mediaItem.entryUrl === "string").length;
+        const unavailable = uiJob?.media?.unavailableItemCount;
+        const unavailableText = unavailable > 0
+          ? `${unavailable} more ${unavailable === 1 ? "entry is" : "entries are"} outside this bounded result.`
+          : null;
+        Object.assign(result.checks, playlist.checks, {
+          playlistEntriesVisible: await page.getByText("Playlist entries", { exact: true }).isVisible().catch(() => false),
+          playlistRenderedEntryCount: renderedEntries === expectedRenderedEntries && renderedEntries === uiItems.length,
+          playlistUnavailableCountVisible: unavailableText
+            ? await page.getByText(unavailableText, { exact: true }).isVisible().catch(() => false)
+            : unavailable === 0,
+        });
+        const cleanupPath = result.browserJobId ? `/api/v1/jobs/${result.browserJobId}` : null;
+        const cleanupResponsePromise = cleanupPath
+          ? page.waitForResponse((response) => response.request().method() === "DELETE"
+            && new URL(response.url()).pathname === cleanupPath, { timeout: 30_000 }).catch(() => null)
+          : null;
+        if (cleanupPath) await page.getByRole("button", { name: "New link", exact: true }).click().catch(() => undefined);
+        const cleanupResponse = cleanupResponsePromise ? await cleanupResponsePromise : null;
+        result.playlistCleanup = cleanupResponse
+          ? { httpStatus: cleanupResponse.status(), ok: cleanupResponse.ok() }
+          : { ok: false, error: "No successful UI cancellation response observed" };
+        result.checks.playlistJobCancelled = cleanupResponse?.ok() === true;
+        result.checks.allPassed = Object.values(result.checks).every(Boolean);
+        if (result.checks.allPassed) {
+          result.result = "metadata_verified";
+          result.classification = "playlist_metadata_verified";
+          result.stage = "validated";
+        } else {
+          result.result = "failed";
+          const presentationOrCleanupFailed = !result.checks.playlistEntriesVisible
+            || !result.checks.playlistRenderedEntryCount || !result.checks.playlistUnavailableCountVisible
+            || !result.checks.playlistJobCancelled;
+          result.classification = presentationOrCleanupFailed ? "application_defect" : "api_ui_metadata_conflict";
+          result.failureReason = `Playlist metadata/rendering checks failed: ${Object.entries(result.checks).filter(([, passed]) => !passed).map(([name]) => name).join(", ")}`;
+        }
+        continue;
+      }
+
       if (extraction.outcome !== "ready") {
         if (extraction.outcome === "timeout") throw new Error(extraction.text);
         const apiDelivered = item.downloadResult === "success";
@@ -602,6 +664,27 @@ try {
         const terminalSnapshot = [...jobSnapshots].reverse().find((snapshot) => snapshot.error?.code);
         const observedCode = terminalSnapshot?.error?.code ?? result.uiErrorCode
           ?? displayedErrorCode(extraction.text) ?? displayedApiCode;
+        if (isBrowserAdmissionRateLimited(evidence.apiCalls, baseUrl)) {
+          result.result = "failed";
+          result.classification = "harness_defect";
+          result.uiErrorCode = observedCode ?? "RATE_LIMITED";
+          result.stage = "uiExtractionTerminal";
+          result.failureReason = "The browser harness's own extract admission returned HTTP 429 RATE_LIMITED before provider extraction; isolate the API/browser admission windows and rerun";
+          result.checks.browserAdmissionAccepted = false;
+          result.checks.uiErrorObserved = extraction.outcome === "error" || extraction.outcome === "no_formats";
+          result.checks.noDownloadAttempted = true;
+          evidence.harnessError = "Browser admission rate limit exhausted; this is not provider or application delivery evidence";
+          continue;
+        }
+        if (item.extractionResult === "playlist_metadata") {
+          result.result = "failed";
+          result.classification = "api_ui_metadata_conflict";
+          result.stage = "uiExtractionTerminal";
+          result.failureReason = `The separate API job returned bounded playlist metadata, but the UI ended at ${extraction.outcome}: ${extraction.text}`;
+          result.checks.uiErrorObserved = extraction.outcome === "error" || extraction.outcome === "no_formats";
+          result.checks.noDownloadAttempted = true;
+          continue;
+        }
         if (terminalSnapshot) result.uiJobStatus = terminalSnapshot.status ?? "failed";
         const terminal = classifyTerminalCode(observedCode, { stage: "uiExtractionTerminal", apiDelivered });
         const contentUnavailable = extraction.outcome === "no_formats" || terminal?.result === "not_deliverable";
@@ -811,7 +894,7 @@ try {
     } catch (error) {
       result.result = "failed";
       result.classification = classifyCaughtError(result.stage, result.classification, {
-        apiDelivered: item.downloadResult === "success",
+        apiDelivered: item.downloadResult === "success" || item.extractionResult === "playlist_metadata",
         uiCompleted: result.checks.uiCompleted === true,
       });
       result.failureStage = result.stage;
@@ -900,4 +983,5 @@ if (serverLog && fs.existsSync(serverLog)) {
 }
 for (const line of browserAnnotationLines(evidence)) console.log(line);
 console.log(JSON.stringify(evidence.totals, null, 2));
-if (evidence.totals.failed > 0 || (requireSuccess && evidence.totals.notDeliverable > 0)) process.exitCode = 1;
+const incomplete = evidence.totals.notDeliverable + evidence.totals.metadataVerified > 0;
+if (evidence.totals.failed > 0 || (requireSuccess && incomplete)) process.exitCode = 1;

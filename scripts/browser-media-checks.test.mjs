@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { contentDispositionFilename, containerHints, magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
+import { comparePlaylistMetadata } from "./browser-playlist-checks.mjs";
 import {
   classifyCaughtError, classifyFailedChecks, classifyTerminalCode, displayedErrorCode, itemErrorCode,
+  isBrowserAdmissionRateLimited,
 } from "./browser-case-classification.mjs";
 
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
@@ -270,6 +272,65 @@ test("terminal classification retains stage and independent delivery evidence", 
       assert.deepEqual(classifyTerminalCode(item.code, item.context), item.expected);
     });
   }
+});
+
+test("playlist metadata comparison requires matching bounds, indexes and exact safe entries", () => {
+  const api = {
+    isPlaylist: true,
+    itemCount: 4,
+    returnedItemCount: 2,
+    unavailableItemCount: 2,
+    entries: [
+      { index: 0, entryUrl: "https://www.youtube.com/watch?v=video0" },
+      { index: 2, entryUrl: "https://www.youtube.com/watch?v=video2" },
+    ],
+  };
+  const media = {
+    isPlaylist: true,
+    itemCount: 4,
+    unavailableItemCount: 2,
+    formats: [],
+    items: [
+      { index: 0, entryUrl: "https://www.youtube.com/watch?v=video0&utm_source=ui", formats: [] },
+      { index: 2, entryUrl: "https://www.youtube.com/watch?v=video2", formats: [] },
+    ],
+  };
+  const normalize = (value) => {
+    const url = new URL(value);
+    url.search = url.searchParams.has("v") ? `?v=${url.searchParams.get("v")}` : "";
+    return url.toString();
+  };
+  const matching = comparePlaylistMetadata(api, media, normalize);
+  assert.equal(matching.ok, true);
+  assert.equal(matching.comparison.entryUrlsMatch, true);
+  assert.equal(comparePlaylistMetadata(api, { ...media, itemCount: 5 }, normalize).checks.playlistCountsMatch, false);
+  assert.equal(comparePlaylistMetadata(api, { ...media, unavailableItemCount: 1 }, normalize).checks.playlistCountsMatch, false);
+  const wrongIndex = structuredClone(media);
+  wrongIndex.items[1].index = 1;
+  assert.equal(comparePlaylistMetadata(api, wrongIndex, normalize).checks.playlistEntryIndexesMatch, false);
+  const wrongUrl = structuredClone(media);
+  wrongUrl.items[1].entryUrl = "https://www.youtube.com/watch?v=other";
+  assert.equal(comparePlaylistMetadata(api, wrongUrl, normalize).checks.playlistEntryUrlsMatch, false);
+  const withFormats = structuredClone(media);
+  withFormats.items[0].formats = [{ id: "unexpected" }];
+  assert.equal(comparePlaylistMetadata(api, withFormats, normalize).checks.playlistEntriesBounded, false);
+  assert.equal(comparePlaylistMetadata(null, media, normalize).ok, false);
+  assert.equal(comparePlaylistMetadata(api, media, () => { throw new Error("bad URL"); }).checks.playlistEntryUrlsMatch, false);
+});
+
+test("browser admission rate limits are harness evidence, not provider throttling", () => {
+  const base = "http://127.0.0.1:3100";
+  const call = (url, status = 429, code = "RATE_LIMITED", method = "POST") => ({
+    method, url, status, responseBody: { error: { code } },
+  });
+  assert.equal(isBrowserAdmissionRateLimited([call("/api/v1/extract")], base), true);
+  assert.equal(isBrowserAdmissionRateLimited([call(`${base}/api/v1/extract`)], base), true);
+  assert.equal(isBrowserAdmissionRateLimited([call("/api/v1/extract", 202, "RATE_LIMITED")], base), false);
+  assert.equal(isBrowserAdmissionRateLimited([call("/api/v1/extract", 429, "QUEUE_OVERLOAD")], base), false);
+  assert.equal(isBrowserAdmissionRateLimited([call("/api/v1/jobs/job/progress")], base), false);
+  assert.equal(isBrowserAdmissionRateLimited([call("https://evil.test/api/v1/extract")], base), false);
+  assert.equal(isBrowserAdmissionRateLimited([call("/api/v1/extract", 429, "RATE_LIMITED", "GET")], base), false);
+  assert.equal(isBrowserAdmissionRateLimited(null, base), false);
 });
 
 test("failed evidence checks and caught errors retain their failure owner", () => {

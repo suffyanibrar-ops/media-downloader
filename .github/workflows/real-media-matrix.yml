@@ -89,6 +89,9 @@ jobs:
       MEDIA_MAX_FILESIZE_BYTES: 104857600
       MEDIA_MAX_DURATION_SECONDS: 600
       CLIENT_HASH_SALT: isolated-live-matrix-not-a-credential
+      # Loopback-only acceptance server: documentation IPs separate the API and
+      # Chromium admission state without changing production proxy policy.
+      TRUST_PROXY: "1"
       NEXT_TELEMETRY_DISABLED: 1
     steps:
       - name: Require explicit public-media and download confirmation
@@ -142,6 +145,7 @@ jobs:
           CASES_JSON: ${{ inputs.cases_json }}
           REQUIRE_SUCCESS: ${{ inputs.require_success }}
           MEDIALIFT_BASE_URL: http://127.0.0.1:3100
+          MEDIA_MATRIX_CLIENT_IP: 192.0.2.10
         run: |
           status=0
           args=(
@@ -184,6 +188,7 @@ jobs:
           MEDIA_SERVER_LOG: .runtime/live-matrix/server.log
           MEDIA_MATRIX_DATABASE: ${{ env.SQLITE_DATABASE_PATH }}
           REQUIRE_SUCCESS: ${{ inputs.require_success }}
+          MEDIA_MATRIX_CLIENT_IP: 192.0.2.20
         run: node scripts/verify-browser-matrix.mjs
       - name: Upload sanitized matrix report
         if: always()

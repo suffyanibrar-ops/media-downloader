@@ -46,6 +46,22 @@ export function itemErrorCode(item) {
   return category.includes(":") ? category.slice(category.lastIndexOf(":") + 1) : null;
 }
 
+/** Distinguish the browser harness's own admission rejection from provider throttling. */
+export function isBrowserAdmissionRateLimited(calls, baseUrl = "http://matrix.local") {
+  if (!Array.isArray(calls)) return false;
+  let admission;
+  try { admission = new URL("/api/v1/extract", baseUrl); } catch { return false; }
+  return calls.some((call) => {
+    if (call?.method !== "POST" || call?.status !== 429 || call?.responseBody?.error?.code !== "RATE_LIMITED") return false;
+    try {
+      const url = new URL(String(call.url ?? ""), baseUrl);
+      return url.origin === admission.origin && url.pathname === admission.pathname;
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function classifyTerminalCode(code, context = {}) {
   const stage = String(context.stage ?? "");
   // Independent success in the separate API job prevents a UI/provider code,

@@ -4,6 +4,9 @@
 This is a manual integration harness, not a fixture test. Every accepted case is
 extracted through POST /api/v1/extract. When extraction yields a format, one
 server-offered format is downloaded through the production download endpoint.
+A valid bounded playlist is reported as playlist_metadata/not_applicable, never
+as a file delivery. The manual loopback workflow sets MEDIA_MATRIX_CLIENT_IP to
+separate API/browser admission identities; normal runs send no forwarding header.
 A successful download requires all of the following:
 
 * the stored artifact exists, is a nonempty regular file, and is not HTML;
@@ -25,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -514,6 +518,10 @@ def sha256_file(path: Path) -> str:
 class Client:
     def __init__(self, base_url: str):
         self.base = base_url.rstrip("/")
+        configured_ip = os.environ.get("MEDIA_MATRIX_CLIENT_IP", "").strip()
+        # Opt-in harness identity for a loopback server with TRUST_PROXY=1.
+        # Strict parsing prevents header injection; normal local runs send nothing.
+        self.client_ip = str(ipaddress.ip_address(configured_ip)) if configured_ip else None
 
     def call(
         self,
@@ -525,6 +533,8 @@ class Client:
     ) -> tuple[int, dict[str, str], bytes]:
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(self.base + path, data=data, method=method)
+        if self.client_ip:
+            request.add_header("X-Forwarded-For", self.client_ip)
         if data is not None:
             request.add_header("Content-Type", "application/json")
         if token:
@@ -743,6 +753,53 @@ def verify_download(
     return result
 
 
+def playlist_summary(media: dict[str, Any]) -> dict[str, Any] | None:
+    """Return sanitized, independently checkable bounded-playlist metadata."""
+    if media.get("isPlaylist") is not True:
+        return None
+    raw_items = media.get("items")
+    item_count = media.get("itemCount")
+    unavailable = media.get("unavailableItemCount")
+    if (
+        not isinstance(raw_items, list)
+        or not 0 < len(raw_items) <= 100
+        or not isinstance(item_count, int)
+        or isinstance(item_count, bool)
+        or item_count < len(raw_items)
+        or not isinstance(unavailable, int)
+        or isinstance(unavailable, bool)
+        or unavailable != item_count - len(raw_items)
+        or media.get("formats") != []
+    ):
+        return None
+    entries = []
+    seen_indexes = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            return None
+        index = item.get("index")
+        entry_url = safe_url(item.get("entryUrl"))
+        if (
+            not isinstance(index, int)
+            or isinstance(index, bool)
+            or not 0 <= index <= 99
+            or index in seen_indexes
+            or not entry_url
+            or entry_url == "<invalid-url>"
+            or item.get("formats") != []
+        ):
+            return None
+        seen_indexes.add(index)
+        entries.append({"index": index, "entryUrl": entry_url})
+    return {
+        "isPlaylist": True,
+        "itemCount": item_count,
+        "returnedItemCount": len(entries),
+        "unavailableItemCount": unavailable,
+        "entries": entries,
+    }
+
+
 def blank_case(case: dict[str, Any]) -> dict[str, Any]:
     return {
         "caseId": case["id"],
@@ -759,6 +816,7 @@ def blank_case(case: dict[str, Any]) -> dict[str, Any]:
         "mediaType": None,
         "extractedDurationSeconds": None,
         "mediaItemTypes": [],
+        "playlist": None,
         "availableQualities": [],
         "downloadResult": "not_attempted",
         "actualFileType": None,
@@ -824,6 +882,9 @@ def run_case(
         report["canonicalUrl"] = log_canonical
         report["canonicalUrlTruncated"] = canonical_url_truncated(log_canonical)
         report["metadataReceived"] = bool(media)
+        playlist = playlist_summary(media) if media else None
+        if media and media.get("isPlaylist") is True:
+            report["playlist"] = playlist
         if media:
             canonical = safe_url(media.get("resolvedUrl") or media.get("webpageUrl") or media.get("sourceUrl")) or log_canonical
             report.update(
@@ -840,6 +901,22 @@ def run_case(
             )
         job_status = current.get("status") or progress.get("status")
         qualities = report["availableQualities"]
+        if job_status == "ready" and media and media.get("isPlaylist") is True and playlist is None:
+            report.update(
+                extractionResult="harness_error",
+                failureReason="Ready playlist metadata failed independent bounds/count/entry validation.",
+                failureCategory="harness:INVALID_PLAYLIST",
+                harnessError=True,
+            )
+            return report
+        if job_status == "ready" and playlist is not None:
+            report.update(
+                extractionResult="playlist_metadata",
+                downloadResult="not_applicable",
+                failureReason=None,
+                failureCategory=None,
+            )
+            return report
         if job_status == "ready" and media and qualities:
             report["extractionResult"] = "success"
         elif job_status == "ready":
@@ -950,7 +1027,7 @@ def run_case(
             job_id
             and token
             and (report.get("metadataReceived") or report.get("harnessError"))
-            and report.get("downloadResult") in ("not_attempted", "rejected", "harness_error", "harness_timeout")
+            and report.get("downloadResult") in ("not_attempted", "not_applicable", "rejected", "harness_error", "harness_timeout")
         ):
             try:
                 _, full = client.json("GET", f"/api/v1/jobs/{job_id}", token=token, timeout=30)
@@ -965,9 +1042,13 @@ def run_case(
 
 
 def summarize(cases: list[dict[str, Any]]) -> dict[str, Any]:
-    extraction_successes = [case for case in cases if case.get("extractionResult") == "success"]
+    download_eligible = [case for case in cases if case.get("extractionResult") == "success"]
+    playlist_metadata = [case for case in cases if case.get("extractionResult") == "playlist_metadata"]
+    extraction_successes = download_eligible + playlist_metadata
     download_successes = [case for case in cases if case.get("downloadResult") == "success"]
-    extraction_failures = [case for case in cases if case.get("extractionResult") != "success"]
+    extraction_failures = [
+        case for case in cases if case.get("extractionResult") not in ("success", "playlist_metadata")
+    ]
     categories: dict[str, Counter[str]] = {"extraction": Counter(), "download": Counter(), "verification": Counter(), "harness": Counter()}
     for case in cases:
         category = str(case.get("failureCategory") or "")
@@ -991,12 +1072,14 @@ def summarize(cases: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "cases": len(cases),
         "successfulExtractions": len(extraction_successes),
+        "downloadEligibleExtractions": len(download_eligible),
+        "playlistMetadata": len(playlist_metadata),
         "successfulDownloads": len(download_successes),
         "completedButUnverifiedDownloads": sum(
             case.get("downloadResult") in ("completed_unverified", "failed_verification") for case in cases
         ),
         "failedExtractions": len(extraction_failures),
-        "failedDownloadsAmongSuccessfulExtractions": len(extraction_successes) - len(download_successes),
+        "failedDownloadsAmongSuccessfulExtractions": len(download_eligible) - len(download_successes),
         "failureCategories": {stage: dict(counts) for stage, counts in categories.items()},
         "unsupportedMediaTypes": sum(row["code"] == "UNSUPPORTED_MEDIA_TYPE" for row in unsupported),
         "unsupportedPlatforms": sum(row["code"] == "UNSUPPORTED_PLATFORM" for row in unsupported),
@@ -1020,7 +1103,7 @@ def compact_case(case: dict[str, Any]) -> dict[str, Any]:
     keys = (
         "caseId", "inputUrl", "expectedPlatform", "detectedPlatform", "canonicalUrl",
         "canonicalUrlTruncated", "normalizedUrl", "extractionProvider", "extractionResult",
-        "metadataReceived", "mediaType", "extractedDurationSeconds", "mediaItemTypes",
+        "metadataReceived", "mediaType", "extractedDurationSeconds", "mediaItemTypes", "playlist",
         "downloadResult", "actualFileType", "byteSize", "durationSeconds", "failureReason",
         "failureCategory", "jobId", "attempts", "title", "itemCount", "selectedFormat",
         "downloadAttempts", "durationMs", "extractionError", "downloadError", "harnessError",
@@ -1064,7 +1147,7 @@ def compact_case(case: dict[str, Any]) -> dict[str, Any]:
 def compact_acceptance_report(cases: list[dict[str, Any]], totals: dict[str, Any]) -> dict[str, Any]:
     """Build one chunkable report instead of one or more annotations per case."""
     total_keys = (
-        "cases", "successfulExtractions", "successfulDownloads",
+        "cases", "successfulExtractions", "downloadEligibleExtractions", "playlistMetadata", "successfulDownloads",
         "completedButUnverifiedDownloads", "failedExtractions",
         "failedDownloadsAmongSuccessfulExtractions", "failureCategories", "harnessErrors",
     )

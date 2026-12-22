@@ -79,6 +79,39 @@ def test_format_rows_keep_original_gallery_index():
     assert live.format_rows(media)[0]["itemIndex"] == 7
 
 
+def test_client_isolates_matrix_identity_with_an_opt_in_validated_header(monkeypatch):
+    requests = []
+
+    class Response:
+        status = 200
+        headers = {}
+
+        def read(self):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    def fake_urlopen(request, timeout):
+        requests.append(request)
+        return Response()
+
+    monkeypatch.setattr(live.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("MEDIA_MATRIX_CLIENT_IP", "192.0.2.10")
+    live.Client("http://127.0.0.1:3100").call("GET", "/api/health")
+    monkeypatch.delenv("MEDIA_MATRIX_CLIENT_IP")
+    live.Client("http://127.0.0.1:3100").call("GET", "/api/health")
+
+    assert requests[0].get_header("X-forwarded-for") == "192.0.2.10"
+    assert requests[1].get_header("X-forwarded-for") is None
+    monkeypatch.setenv("MEDIA_MATRIX_CLIENT_IP", "not-an-ip\r\nX-Evil: true")
+    with pytest.raises(ValueError):
+        live.Client("http://127.0.0.1:3100")
+
+
 ISO_FAMILY = "mov,mp4,m4a,3gp,3g2,mj2"
 EBML_FAMILY = "matroska,webm"
 
@@ -192,6 +225,7 @@ def test_audio_only_and_unknown_container_mime_checks_fail_closed():
 
 def test_summary_separates_metadata_extraction_from_verified_download():
     cases = [
+        {"caseId": "playlist", "extractionResult": "playlist_metadata", "downloadResult": "not_applicable"},
         {"caseId": "ok", "extractionResult": "success", "downloadResult": "success"},
         {"caseId": "metadata", "extractionResult": "success", "downloadResult": "failed", "failureCategory": "download:TIMEOUT"},
         {
@@ -210,8 +244,10 @@ def test_summary_separates_metadata_extraction_from_verified_download():
         },
     ]
     totals = live.summarize(cases)
-    assert totals["cases"] == 4
-    assert totals["successfulExtractions"] == 2
+    assert totals["cases"] == 5
+    assert totals["successfulExtractions"] == 3
+    assert totals["downloadEligibleExtractions"] == 2
+    assert totals["playlistMetadata"] == 1
     assert totals["successfulDownloads"] == 1
     assert totals["failedExtractions"] == 2
     assert totals["failedDownloadsAmongSuccessfulExtractions"] == 1
@@ -420,6 +456,90 @@ def test_extraction_wait_timeout_is_harness_error_and_cancels_active_job(tmp_pat
     assert result["harnessError"] is True
     assert result["cleanup"] == "cancelled extracting job through API"
     assert ("DELETE", f"/api/v1/jobs/{job_id}") in client.calls
+
+
+def _playlist_media():
+    return {
+        "kind": None,
+        "isPlaylist": True,
+        "itemCount": 4,
+        "unavailableItemCount": 2,
+        "formats": [],
+        "sourceUrl": "https://www.youtube.com/playlist?list=PLtest",
+        "items": [
+            {
+                "index": index,
+                "kind": "video",
+                "title": f"Entry {index}",
+                "entryUrl": f"https://www.youtube.com/watch?v=video{index}&utm_source=tracking",
+                "formats": [],
+            }
+            for index in (0, 2)
+        ],
+    }
+
+
+def test_playlist_summary_preserves_bounded_counts_and_sanitized_exact_entries():
+    summary = live.playlist_summary(_playlist_media())
+    assert summary == {
+        "isPlaylist": True,
+        "itemCount": 4,
+        "returnedItemCount": 2,
+        "unavailableItemCount": 2,
+        "entries": [
+            {"index": 0, "entryUrl": "https://www.youtube.com/watch?v=video0"},
+            {"index": 2, "entryUrl": "https://www.youtube.com/watch?v=video2"},
+        ],
+    }
+    malformed = _playlist_media()
+    malformed["unavailableItemCount"] = 3
+    assert live.playlist_summary(malformed) is None
+    malformed = _playlist_media()
+    malformed["items"][1]["entryUrl"] = None
+    assert live.playlist_summary(malformed) is None
+    malformed = _playlist_media()
+    malformed["items"][1]["formats"] = [{"id": "unexpected"}]
+    assert live.playlist_summary(malformed) is None
+
+
+def test_ready_playlist_is_metadata_success_not_no_usable_formats_and_is_cancelled(tmp_path, monkeypatch):
+    job_id = "12345678-1234-4234-8234-123456789abc"
+
+    class PlaylistClient:
+        def __init__(self):
+            self.calls = []
+
+        def json(self, method, path, body=None, token=None, timeout=60):
+            self.calls.append((method, path, body))
+            if method == "POST" and path == "/api/v1/extract":
+                return 202, {"job": {"id": job_id, "platform": "youtube", "sourceUrl": body["url"]}, "jobToken": "token"}
+            if method == "GET":
+                return 200, {"job": {"id": job_id, "status": "ready", "media": _playlist_media()}}
+            if method == "DELETE":
+                return 200, {"job": {"id": job_id, "status": "cancelled"}}
+            raise AssertionError((method, path, body))
+
+    monkeypatch.setattr(live, "wait_for_job", lambda *_args, **_kwargs: {"status": "ready"})
+    monkeypatch.setattr(live, "database_row", lambda *_args: {"attempts": 1})
+    client = PlaylistClient()
+    result = live.run_case(
+        {"id": "playlist", "url": "https://www.youtube.com/playlist?list=PLtest"},
+        client,
+        tmp_path / "unused.sqlite",
+        tmp_path / "jobs",
+        "ffprobe",
+        1,
+        1,
+    )
+
+    assert result["extractionResult"] == "playlist_metadata"
+    assert result["downloadResult"] == "not_applicable"
+    assert result["failureCategory"] is None
+    assert not result.get("harnessError", False)
+    assert result["playlist"]["entries"][1] == {"index": 2, "entryUrl": "https://www.youtube.com/watch?v=video2"}
+    assert result["cleanup"] == "cancelled ready job through API"
+    assert not any(method == "POST" and path.endswith("/download") for method, path, _ in client.calls)
+    assert ("DELETE", f"/api/v1/jobs/{job_id}", None) in client.calls
 
 
 def test_default_matrix_covers_required_and_currently_supported_platforms():
