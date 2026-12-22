@@ -1,6 +1,8 @@
 """High-level extraction and download operations used by the CLI."""
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
@@ -98,6 +100,40 @@ def platform_extractor_health() -> dict[str, dict[str, Any]]:
     return health
 
 
+def youtube_runtime_health(settings: Settings) -> dict[str, Any]:
+    """Check local prerequisites only; never infer provider access from this."""
+    runtime_version = None
+    minimum = {"node": (22, 0, 0), "deno": (2, 3, 0)}.get(settings.js_runtime)
+    runtime_supported = False
+    if minimum and settings.js_runtime_path:
+        try:
+            version_result = subprocess.run(
+                [settings.js_runtime_path, "--version"], capture_output=True,
+                check=True, timeout=2,
+            )
+            # Accept only known banner shapes. Never return executable paths,
+            # arbitrary stdout or error details in the capabilities payload.
+            pattern = rb"v(\d{1,4}\.\d{1,4}\.\d{1,4})" if settings.js_runtime == "node" else rb"deno (\d{1,4}\.\d{1,4}\.\d{1,4})"
+            match = re.match(pattern + rb"(?:\s|$)", version_result.stdout)
+            if match:
+                runtime_version = match[1].decode("ascii")
+                runtime_supported = tuple(map(int, runtime_version.split("."))) >= minimum
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        # Load the same packaged resources used by yt-dlp, not merely dist-info.
+        from yt_dlp_ejs.yt import solver
+
+        ejs_resources_readable = bool(solver.core() and solver.lib())
+    except Exception:  # A missing or broken optional package is diagnostic only.
+        ejs_resources_readable = False
+    return {
+        "runtimeVersion": runtime_version,
+        "runtimeSupported": runtime_supported,
+        "ejsResourcesReadable": ejs_resources_readable,
+    }
+
+
 def capabilities(settings: Settings | None = None) -> dict[str, Any]:
     """Engine diagnostics for /api/v1/capabilities and /api/health."""
     settings = settings or get_settings()
@@ -119,6 +155,7 @@ def capabilities(settings: Settings | None = None) -> dict[str, Any]:
         "ffmpeg": bool(settings.ffmpeg),
         "ffprobe": bool(settings.ffprobe),
         "jsRuntime": settings.js_runtime,
+        "youtubeRuntime": youtube_runtime_health(settings),
         "maxHeight": settings.max_height,
         "maxDurationSeconds": settings.max_duration_seconds,
         "maxFilesizeBytes": settings.max_filesize_bytes,

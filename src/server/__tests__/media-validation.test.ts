@@ -468,3 +468,13 @@ describe("engine result validation", () => {
     expect(hasReadyEngine(parseEngineCapabilities({ ...capabilities(), engineVersion: null }))).toBe(false);
   });
 });
+
+it("allowlists local YouTube runtime evidence without making it provider readiness", () => {
+  const parsed = parseEngineCapabilities({ ...capabilities(), youtubeRuntime: {
+    runtimeVersion: "22.22.3", runtimeSupported: true, ejsResourcesReadable: false, executable: "/private/runtime",
+  } });
+  expect(parsed.youtubeRuntime).toEqual({ runtimeVersion: "22.22.3", runtimeSupported: true, ejsResourcesReadable: false });
+  expect(hasReadyEngine(parsed)).toBe(true);
+  expect(parseEngineCapabilities(capabilities()).youtubeRuntime).toBeNull();
+  expect(() => parseEngineCapabilities({ ...capabilities(), youtubeRuntime: { runtimeVersion: "/private/runtime" } })).toThrow();
+});
