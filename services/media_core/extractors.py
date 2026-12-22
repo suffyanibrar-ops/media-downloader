@@ -991,7 +991,11 @@ class YtDlpAdapter:
                 }
             )
 
+        finalized: list[str] = []
         options["progress_hooks"] = [hook]
+        # Unlike a finished transfer event, this runs after merging, fixups,
+        # and the final filename move. A fragment is not a deliverable.
+        options["post_hooks"] = [finalized.append]
         started = time.time()
         try:
             with YoutubeDL(options) as ydl:
@@ -1023,7 +1027,7 @@ class YtDlpAdapter:
             raise MediaError(ErrorCode.EXTRACTOR_FAILURE, detail=f"{type(exc).__name__}: {exc}") from exc
         log.info("download finished in %.1fs (fmt=%s)", time.time() - started, fmt)
 
-        produced = _pick_produced_file(dest)
+        produced = _finalized_media_file(dest, finalized)
         if produced is None:
             raise MediaError(
                 ErrorCode.EXTRACTOR_FAILURE,
@@ -1536,17 +1540,23 @@ def supported_platforms() -> list[str]:
     return [platform.value for platform in _ADAPTERS]
 
 
-def _pick_produced_file(dest: Path) -> Path | None:
-    """yt-dlp writes `<stem>.<ext>` next to `dest`; pick the largest candidate."""
-    stem = dest.name.split("%(")[0]
-    candidates = [
-        path
-        for path in dest.parent.glob(f"{stem}*")
-        if path.is_file() and not path.name.endswith((".part", ".ytdl", ".temp"))
-    ]
-    if not candidates:
+def _finalized_media_file(dest: Path, finalized: list[str]) -> Path | None:
+    """Accept exactly one nonempty final file in this isolated download directory."""
+    if len(finalized) != 1:
         return None
-    return max(candidates, key=lambda p: p.stat().st_size)
+    candidate = Path(finalized[0])
+    prefix = dest.name.split("%(", 1)[0]
+    if (
+        not candidate.is_absolute()
+        or candidate.parent.resolve() != dest.parent.resolve()
+        or not candidate.name.startswith(prefix)
+        or candidate.name.endswith((".part", ".ytdl", ".temp"))
+        or candidate.is_symlink()
+        or not candidate.is_file()
+        or candidate.stat().st_size == 0
+    ):
+        return None
+    return candidate
 
 
 def _detected_image_ext(path: Path, output_info: dict[str, Any]) -> str | None:

@@ -498,6 +498,9 @@ def test_native_download_uses_refreshed_entry_without_extracting_page_twice(monk
             entry["title"] = "mutated copy"
             target = Path(self.options["outtmpl"]["default"].replace("%(ext)s", "mp4"))
             target.write_bytes(b"deterministic-video")
+            # A larger piece left by a multi-stream download must never win.
+            target.with_suffix(".f137.mp4").write_bytes(b"unfinished" * 10)
+            self.options["post_hooks"][0](str(target))
             return entry
 
     monkeypatch.setattr(extractors, "_ytdlp", lambda: (FakeYtdlp, FakeErrors))
@@ -854,3 +857,23 @@ def test_format_options_omit_unknown_containers_and_keep_actual_audio_container(
     assert [(option["id"], option["container"]) for option in options] == [("a-opus", "ogg")]
     assert "OGG" in options[0]["label"]
     assert "WebM" not in options[0]["label"]
+
+
+def test_finalized_media_file_rejects_partial_empty_ambiguous_and_foreign_outputs(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    template = source / "raw.%(ext)s"
+    final = source / "raw.webm"
+    final.write_bytes(b"media")
+    partial = source / "raw.mp4.part"
+    partial.write_bytes(b"partial download")
+    empty = source / "raw.mp4"
+    empty.touch()
+    foreign = tmp_path / "raw.webm"
+    foreign.write_bytes(b"foreign")
+    symlink = source / "raw.mkv"
+    symlink.symlink_to(foreign)
+
+    assert extractors._finalized_media_file(template, [str(final)]) == final
+    for outputs in ([], [str(partial)], [str(empty)], [str(foreign)], [str(symlink)], [str(final), str(empty)]):
+        assert extractors._finalized_media_file(template, outputs) is None
