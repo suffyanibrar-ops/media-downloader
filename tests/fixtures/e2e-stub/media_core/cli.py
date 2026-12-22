@@ -1,7 +1,8 @@
 """Small, deterministic implementation of the media_core subprocess protocol.
 
-This fixture never accesses the network and never needs FFmpeg. It lets integration
-tests exercise the real Next.js routes, SQLite queue, worker and file streaming.
+This fixture never accesses the network and needs no media tools at test runtime.
+Static real-media samples let integration tests exercise the real Next.js routes,
+SQLite queue, worker and file streaming with deterministic bytes.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import time
 from typing import Any
 
 FILE_SIZE = 69_632
+FIXTURE_DIR = Path(__file__).resolve().parents[2] / "media"
 
 
 def write_json(path: Path | None, payload: dict[str, Any]) -> None:
@@ -32,6 +34,37 @@ def progress(path: Path | None, event: dict[str, Any]) -> None:
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(event) + "\n")
         handle.flush()
+
+
+def _make_payload(kind: str) -> bytes:
+    name = "audio.m4a" if kind == "audio" else "video.mp4"
+    payload = (FIXTURE_DIR / name).read_bytes()
+    if not payload or len(payload) > FILE_SIZE:
+        raise ValueError("FILE_TOO_LARGE")
+    return payload + b"\0" * (FILE_SIZE - len(payload))
+
+
+def _output_info(kind: str, size: int) -> dict[str, Any]:
+    # This envelope describes the checked-in sample for the production worker's
+    # trust-boundary tests. It is not independent decodability evidence; the
+    # local audit probes the actual native download separately with ffprobe.
+    audio = kind == "audio"
+    return {
+        "verified": True,
+        "container": "mov,mp4,m4a,3gp,3g2,mj2",
+        "detectedContainer": "m4a" if audio else "mp4",
+        "majorBrand": "M4A " if audio else "isom",
+        "compatibleBrands": ["isom", "iso2"] if audio else ["isom", "iso2", "avc1", "mp41"],
+        "ebmlDocType": None,
+        "sizeBytes": size,
+        "durationSeconds": 2,
+        "hasVideo": not audio,
+        "hasAudio": True,
+        "videoCodec": None if audio else "h264",
+        "audioCodec": "aac",
+        "width": None if audio else 1280,
+        "height": None if audio else 720,
+    }
 
 
 def capabilities() -> dict[str, Any]:
@@ -133,6 +166,33 @@ def extract(url: str) -> dict[str, Any]:
         "formats": [format_option(None)],
         "items": [],
     }
+    if "telemetry-pinned" in url:
+        media.update(kind="image", formats=[{
+            **format_option(None), "id": "img-og-0", "label": "Source image",
+            "kind": "image", "container": "gif", "selector": "og-0",
+            "directSource": {"source": "opengraph", "url": "https://example.com/image?fixture=1",
+                             "title": None, "creator": None, "durationSeconds": None, "extIsGuess": False},
+        }])
+    if "playlist" in url:
+        media.update(
+            {
+                "kind": None,
+                "isPlaylist": True,
+                "itemCount": 250,
+                "unavailableItemCount": 247,
+                "title": "Stub bounded playlist",
+                "formats": [],
+                "items": [
+                    {
+                        **gallery_item(index, "video"),
+                        "title": f"Stub playlist entry {index}",
+                        "entryUrl": f"https://example.com/watch/stub-entry-{index}",
+                        "formats": [],
+                    }
+                    for index in range(3)
+                ],
+            }
+        )
     if "gallery" in url:
         # Source position zero is unavailable. Returned array positions therefore
         # differ from the original indexes required by the download protocol.
@@ -165,7 +225,7 @@ def download(
     is_audio = option_id == "e1-a128"
     extension = "m4a" if is_audio else "mp4"
     output = job_dir / f"stub-{'audio' if is_audio else 'video'}.{extension}"
-    payload = bytes(range(256)) * (FILE_SIZE // 256)
+    payload = _make_payload("audio" if is_audio else "video")
     chunk_size = 16_384
     with output.open("wb") as handle:
         for offset in range(0, len(payload), chunk_size):
@@ -190,14 +250,7 @@ def download(
         "fileName": f"Stub test {'audio' if is_audio else 'video'}.{extension}",
         "mimeType": "audio/mp4" if is_audio else "video/mp4",
         "sizeBytes": len(payload),
-        "outputInfo": {
-            "verified": True,
-            "container": extension,
-            "sizeBytes": len(payload),
-            "durationSeconds": 2,
-            "hasVideo": not is_audio,
-            "hasAudio": True,
-        },
+        "outputInfo": _output_info("audio" if is_audio else "video", len(payload)),
         "container": extension,
     }
 
@@ -213,6 +266,7 @@ def parser() -> argparse.ArgumentParser:
         if name == "download":
             command.add_argument("--option-id", required=True)
             command.add_argument("--item-index", type=int)
+            command.add_argument("--direct-option-file", type=Path)
             command.add_argument("--job-dir", required=True, type=Path)
             command.add_argument("--progress-file", type=Path)
     return result
@@ -232,7 +286,25 @@ def main() -> int:
         job_dir = args.job_dir.resolve()
         if job_dir != storage and storage not in job_dir.parents:
             raise ValueError("INTERNAL_ERROR")
-        data = download(args.url, args.option_id, args.item_index, job_dir, args.progress_file)
+        if args.option_id == "img-og-0":
+            request = args.direct_option_file
+            if request is None or request.parent != job_dir or request.stat().st_mode & 0o777 != 0o600:
+                raise ValueError("FORMAT_UNAVAILABLE")
+            option = json.loads(request.read_text())
+            if option["id"] != args.option_id or option["directSource"]["url"] != "https://example.com/image?fixture=1":
+                raise ValueError("FORMAT_UNAVAILABLE")
+            payload = bytes.fromhex("47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b")
+            output = job_dir / "fixture.gif"
+            output.write_bytes(payload)
+            data = {"storedPath": str(output), "fileName": "fixture.gif", "mimeType": "image/gif",
+                    "sizeBytes": len(payload), "container": "gif", "outputInfo": {
+                        "verified": True, "container": "gif", "detectedContainer": "gif", "sizeBytes": len(payload),
+                        "hasVideo": True, "hasAudio": False, "videoCodec": "gif", "width": 1, "height": 1,
+                    }}
+        else:
+            if args.direct_option_file is not None:
+                raise ValueError("FORMAT_UNAVAILABLE")
+            data = download(args.url, args.option_id, args.item_index, job_dir, args.progress_file)
         write_json(args.result_file, {"ok": True, "data": data})
         return 0
     except ValueError as error:

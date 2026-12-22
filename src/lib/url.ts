@@ -457,8 +457,19 @@ function normalizeTikTok(url: URL): UrlValidation {
   return fail("UNSUPPORTED_CONTENT", MESSAGES.tiktok);
 }
 
-/** Validate + normalize a pasted media URL. */
-export function validateMediaUrl(raw: string, extraHosts: readonly string[] = []): UrlValidation {
+/**
+ * Validate + normalize a pasted media URL.
+ *
+ * `deferHostAuthorization` is exclusively a browser convenience: an unknown
+ * public host is structurally valid and may be submitted to the authoritative
+ * extract API. Server callers retain the strict allowlist default and still
+ * perform DNS, redirect and extraction checks.
+ */
+export function validateMediaUrl(
+  raw: string,
+  extraHosts: readonly string[] = [],
+  options: { deferHostAuthorization?: boolean } = {},
+): UrlValidation {
   if (typeof raw !== "string") return fail("INVALID_URL", MESSAGES.invalid);
   let candidate = raw.trim();
   if (!candidate) return fail("INVALID_URL", MESSAGES.invalid);
@@ -480,13 +491,17 @@ export function validateMediaUrl(raw: string, extraHosts: readonly string[] = []
   if (url.username || url.password) return fail("INVALID_URL", MESSAGES.credentials);
   if (!url.hostname) return fail("INVALID_URL", MESSAGES.invalid);
   if (IPV4.test(url.hostname) || url.hostname.startsWith("[")) return fail("BLOCKED_HOST", MESSAGES.host);
-  if (url.port && url.port !== "80" && url.port !== "443") return fail("BLOCKED_HOST", MESSAGES.host);
+  const schemeDefaultPort = url.protocol === "https:" ? "443" : "80";
+  // WHATWG URL normalizes an explicit scheme-default port to an empty string.
+  // Any remaining port must equal the default for this specific scheme.
+  if (url.port && url.port !== schemeDefaultPort) return fail("BLOCKED_HOST", MESSAGES.host);
 
   const host = url.hostname.toLowerCase();
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) {
     return fail("BLOCKED_HOST", MESSAGES.host);
   }
-  const platform = detectPlatform(host, extraHosts);
+  const detected = detectPlatform(host, extraHosts);
+  const platform = detected ?? (options.deferHostAuthorization ? "generic" : null);
   if (!platform) return fail("UNSUPPORTED_PLATFORM", MESSAGES.platform);
 
   if (platform === "youtube") return normalizeYouTube(url);
@@ -500,7 +515,7 @@ export function validateMediaUrl(raw: string, extraHosts: readonly string[] = []
     value: {
       platform,
       platformLabel: PLATFORM_LABELS[platform],
-      normalizedUrl: `${url.protocol}//${url.host}${url.pathname}`,
+      normalizedUrl: `${url.protocol}//${url.host}${url.pathname}${url.search}`,
       kind: "media",
     },
   };

@@ -70,6 +70,36 @@ async function insertJob(overrides: Partial<NewMediaJobRow> = {}): Promise<Media
 }
 
 describe("job DTO serialization", () => {
+  it("keeps direct source URLs private in storage but strips them from every DTO", async () => {
+    const signedUrl = "https://media.licdn.com/image.jpg?e=1&v=beta&token=private";
+    const privateOption = {
+      id: "img-og-0",
+      label: "Source image",
+      kind: "image",
+      container: "jpg",
+      selector: "og-0",
+      itemIndex: null,
+      directSource: { source: "opengraph", url: signedUrl, title: "Private title", extIsGuess: true },
+    };
+    const row = await insertJob({
+      status: "downloading",
+      media: {
+        title: "Private title",
+        formats: [privateOption],
+        items: [{ index: 2, kind: "image", title: "Gallery", formats: [{ ...privateOption, id: "e2-img-og-0", itemIndex: 2 }] }],
+      },
+      selectedFormat: privateOption,
+    });
+
+    const stored = await getJobRow(row.id);
+    expect(JSON.stringify(stored?.media)).toContain(signedUrl);
+    const dto = toJobDto(stored!);
+    expect(JSON.stringify(dto)).not.toContain(signedUrl);
+    expect(dto.media?.formats[0]).not.toHaveProperty("directSource");
+    expect(dto.media?.items[0].formats[0]).not.toHaveProperty("directSource");
+    expect(dto.selectedFormat).not.toHaveProperty("directSource");
+  });
+
   it("reads outputInfo from a legacy raw JSON-text SQLite row", async () => {
     const row = await insertJob({
       status: "completed",
@@ -135,7 +165,9 @@ describe("job authorization and state transitions", () => {
     const row = await insertJob({ status: "extracting", workerId: "worker-a" });
     const cancelled = await cancelJob(row);
     expect(cancelled.status).toBe("cancelled");
-    expect(cancelled.workerId).toBeNull();
+    // Ownership is retained until the worker acknowledges cancellation so
+    // scheduled cleanup cannot delete files under the exiting engine.
+    expect(cancelled.workerId).toBe("worker-a");
     expect((await cancelJob(cancelled)).status).toBe("cancelled");
   });
 });
@@ -413,7 +445,10 @@ describe("atomic worker claims", () => {
       requeued: 0,
       failed: 0,
     });
-    expect(await getJobRow(cancelled.id)).toMatchObject({ status: "cancelled", workerId: null });
+    expect(await getJobRow(cancelled.id)).toMatchObject({
+      status: "cancelled",
+      workerId: expect.stringMatching(/^local-/),
+    });
 
     const recovered = await insertJob({ status: "queued" });
     expect(await claimNextJob()).toMatchObject({ id: recovered.id, operation: "extract" });

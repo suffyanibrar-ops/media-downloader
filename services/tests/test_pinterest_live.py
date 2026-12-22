@@ -36,7 +36,10 @@ def test_select_download_uses_server_offered_format():
 def test_select_download_requires_an_explicit_gallery_item():
     media = {
         "formats": [],
-        "items": [{"formats": [{"id": "e0-img-0"}]}, {"formats": [{"id": "e1-img-0"}]}],
+        "items": [
+            {"index": 0, "formats": [{"id": "e0-img-0", "itemIndex": 0}]},
+            {"index": 1, "formats": [{"id": "e1-img-0", "itemIndex": 1}]},
+        ],
     }
     with pytest.raises(MediaError) as excinfo:
         live._select_download(media, None, None)
@@ -44,6 +47,23 @@ def test_select_download_requires_an_explicit_gallery_item():
     assert live._select_download(media, "e1-img-0", 1) == ("e1-img-0", 1)
     with pytest.raises(MediaError):
         live._select_download(media, None, 2)
+
+
+def test_select_download_uses_original_index_for_compacted_gallery_items():
+    media = {
+        "formats": [],
+        "items": [
+            {"index": 1, "formats": [{"id": "e1-img", "itemIndex": 1}]},
+            {"index": 3, "formats": [{"id": "e3-img", "itemIndex": 3}]},
+        ],
+    }
+
+    assert live._select_download(media, "e1-img", 1) == ("e1-img", 1)
+    assert live._select_download(media, "e3-img", 3) == ("e3-img", 3)
+    assert live._select_download({"formats": [], "items": [media["items"][1]]}, None, None) == ("e3-img", 3)
+    with pytest.raises(MediaError) as excinfo:
+        live._select_download(media, "e3-img", 1)
+    assert excinfo.value.code == ErrorCode.FORMAT_UNAVAILABLE
 
 
 def test_download_requires_separate_confirmation_before_any_network(tmp_path):

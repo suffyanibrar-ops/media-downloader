@@ -30,6 +30,7 @@ from .config import Settings
 from .diagnostics import sanitize_diagnostic
 from .errors import ErrorCode, MediaError, map_extractor_error
 from .ffmpeg import (
+    _container_hints,
     convert_audio_to_mp3,
     describe,
     duration_is_plausible,
@@ -333,6 +334,7 @@ class ExtractorAdapter(Protocol):
         job_dir: Path,
         settings: Settings,
         progress: ProgressCallback,
+        direct_option: dict[str, Any] | None = None,
     ) -> DownloadOutcome: ...
 
 
@@ -535,6 +537,80 @@ class YtDlpAdapter:
         return info
 
     # --- downloading ------------------------------------------------------
+    def _pinned_direct_option(
+        self,
+        direct_option: dict[str, Any],
+        option_id: str,
+        item_index: int | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Validate a server-persisted Open Graph image without refreshing it."""
+        invalid = MediaError(
+            ErrorCode.FORMAT_UNAVAILABLE,
+            message="The selected direct image is invalid. Re-check the available formats.",
+            detail="persisted direct option failed validation",
+        )
+        if not isinstance(direct_option, dict):
+            raise invalid
+        if direct_option.get("id") != option_id or direct_option.get("itemIndex") != item_index:
+            raise invalid
+        kind = direct_option.get("kind")
+        container = str(direct_option.get("container") or "").lower()
+        selector = direct_option.get("selector")
+        if (
+            kind != "image"
+            or container not in IMAGE_EXTS
+            or not isinstance(selector, str)
+            or not selector
+            or direct_option.get("requiresMerge")
+            or direct_option.get("requiresTranscode")
+            or direct_option.get("convertTo")
+        ):
+            raise invalid
+        source = direct_option.get("directSource")
+        if not isinstance(source, dict):
+            raise invalid
+        url = safe_https_url(source.get("url"))
+        ext_is_guess = source.get("extIsGuess", False)
+        duration = source.get("durationSeconds")
+        if (
+            source.get("source") != "opengraph"
+            or not url
+            or not isinstance(ext_is_guess, bool)
+            or (
+                duration is not None
+                and (
+                    isinstance(duration, bool)
+                    or not isinstance(duration, (int, float))
+                    or duration <= 0
+                )
+            )
+        ):
+            raise invalid
+        option = dict(direct_option)
+        option.pop("directSource", None)
+        entry = {
+            "_source": "opengraph",
+            "title": safe_text(source.get("title"), 300)
+            or safe_text(option.get("label"), 300)
+            or "media",
+            "uploader": safe_text(source.get("creator"), 120),
+            "duration": duration,
+            "formats": [
+                {
+                    "format_id": selector,
+                    "url": url,
+                    "ext": container,
+                    "extIsGuess": ext_is_guess,
+                    "width": option.get("width"),
+                    "height": option.get("height"),
+                    "vcodec": None,
+                    "acodec": None,
+                    "protocol": "https",
+                }
+            ],
+        }
+        return option, entry
+
     def download(
         self,
         validated: ValidatedUrl,
@@ -543,11 +619,15 @@ class YtDlpAdapter:
         job_dir: Path,
         settings: Settings,
         progress: ProgressCallback,
+        direct_option: dict[str, Any] | None = None,
     ) -> DownloadOutcome:
         if not job_dir.is_dir():
             raise MediaError(ErrorCode.INTERNAL_ERROR, detail="job directory missing")
-        progress({"stage": "extracting", "indeterminate": True, "detail": "Refreshing media URLs"})
         _require_disk_space(job_dir, settings)
+        if direct_option is not None:
+            option, entry = self._pinned_direct_option(direct_option, option_id, item_index)
+            return self._execute_direct_download(option, entry, job_dir, settings, progress)
+        progress({"stage": "extracting", "indeterminate": True, "detail": "Refreshing media URLs"})
         info = self._extract_info_with_fallback(validated, settings)
 
         entry = info
@@ -643,6 +723,19 @@ class YtDlpAdapter:
                 ext = detected_ext
         elif settings.has_ffmpeg:
             output_info = describe(final_path, settings)
+            detected_ext = output_info.get("detectedContainer")
+            if not isinstance(detected_ext, str) or not detected_ext:
+                final_path.unlink(missing_ok=True)
+                raise MediaError(
+                    ErrorCode.FFMPEG_FAILURE,
+                    message="The downloaded media container could not be verified.",
+                    detail=f"unrecognized container {output_info.get('container')!r}",
+                )
+            if detected_ext != ext:
+                corrected_path = final_path.with_suffix(f".{detected_ext}")
+                final_path.replace(corrected_path)
+                final_path = corrected_path
+                ext = detected_ext
         else:
             output_info = _basic_file_info(final_path)
 
@@ -1359,10 +1452,14 @@ class FacebookAdapter(YtDlpAdapter):
         job_dir: Path,
         settings: Settings,
         progress: ProgressCallback,
+        direct_option: dict[str, Any] | None = None,
     ) -> DownloadOutcome:
-        resolved = self._resolve_public_url(validated, settings)
+        # A persisted direct image needs no short-link resolution or page probe.
+        resolved = validated if direct_option is not None else self._resolve_public_url(validated, settings)
         try:
-            return super().download(resolved, option_id, item_index, job_dir, settings, progress)
+            return super().download(
+                resolved, option_id, item_index, job_dir, settings, progress, direct_option=direct_option
+            )
         except MediaError as exc:
             raise self._classify_error(exc, resolved) from exc
 
@@ -1471,11 +1568,12 @@ def _detected_image_ext(path: Path, output_info: dict[str, Any]) -> str | None:
         return "bmp"
     if head.startswith((b"II*\x00", b"MM\x00*")):
         return "tiff"
-    if len(head) >= 12 and head[4:8] == b"ftyp":
-        brands = {head[8:12], *(head[offset:offset + 4] for offset in range(16, len(head) - 3, 4))}
-        if brands & {b"avif", b"avis"}:
+    hints = _container_hints(path)
+    if hints["majorBrand"]:
+        brands = {str(hints["majorBrand"]).lower(), *(str(brand).lower() for brand in hints["compatibleBrands"])}
+        if brands & {"avif", "avis"}:
             return "avif"
-        if brands & {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs"}:
+        if brands & {"heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"}:
             return "heic"
         return None
     codec = str(output_info.get("videoCodec") or "").lower()

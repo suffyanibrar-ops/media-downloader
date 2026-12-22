@@ -39,12 +39,19 @@ afterEach(async () => {
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
-async function completedFile(options: { symlinkTo?: string; expiresAt?: Date } = {}) {
+async function completedFile(options: {
+  symlinkTo?: string;
+  expiresAt?: Date;
+  storedName?: string;
+  fileName?: string;
+  mimeType?: string;
+  payload?: Buffer;
+} = {}) {
   const id = randomUUID();
   const directory = path.join(storageDir, id, "attempt-1");
   fs.mkdirSync(directory, { recursive: true });
-  const storedPath = path.join(directory, "video.mp4");
-  const payload = Buffer.alloc(1_024, 7);
+  const storedPath = path.join(directory, options.storedName ?? "video.mp4");
+  const payload = options.payload ?? Buffer.alloc(1_024, 7);
   if (options.symlinkTo) fs.symlinkSync(options.symlinkTo, storedPath);
   else fs.writeFileSync(storedPath, payload);
   const [row] = await database.db
@@ -58,9 +65,9 @@ async function completedFile(options: { symlinkTo?: string; expiresAt?: Date } =
       platform: "generic",
       status: "completed",
       storedPath,
-      fileName: 'video "quoted".mp4',
+      fileName: options.fileName ?? 'video "quoted".mp4',
       fileSize: payload.length,
-      mimeType: "video/mp4",
+      mimeType: options.mimeType ?? "video/mp4",
       expiresAt: options.expiresAt ?? new Date(Date.now() + 60_000),
     })
     .returning();
@@ -91,6 +98,35 @@ describe("job file delivery", () => {
     expect(head.status).toBe(206);
     expect(head.headers.get("Content-Length")).toBe("10");
     expect(head.headers.get("Content-Range")).toBe(`bytes 10-19/${payload.length}`);
+    expect(await head.text()).toBe("");
+  });
+
+  it("serves a reconciled GIF with exact bytes, MIME, and filename on GET and HEAD", async () => {
+    const payload = Buffer.from(
+      "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+      "base64",
+    );
+    const { row } = await completedFile({
+      storedName: "media.gif",
+      fileName: "Extensionless_animation.gif",
+      mimeType: "image/gif",
+      payload,
+    });
+
+    const get = await fileRoute.GET(request_for(row.id), context(row.id));
+    expect(get.status).toBe(200);
+    expect(get.headers.get("Content-Type")).toBe("image/gif");
+    expect(get.headers.get("Content-Disposition")).toContain('filename="Extensionless_animation.gif"');
+    expect(Buffer.from(await get.arrayBuffer())).toEqual(payload);
+
+    const head = await fileRoute.HEAD(
+      request_for(row.id, { method: "HEAD" }),
+      context(row.id),
+    );
+    expect(head.status).toBe(200);
+    expect(head.headers.get("Content-Type")).toBe("image/gif");
+    expect(head.headers.get("Content-Disposition")).toContain('filename="Extensionless_animation.gif"');
+    expect(head.headers.get("Content-Length")).toBe(String(payload.length));
     expect(await head.text()).toBe("");
   });
 

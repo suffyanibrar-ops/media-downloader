@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from yt_dlp import YoutubeDL
 
-from media_core import extractors, ffmpeg
+from media_core import extractors, ffmpeg, pipeline
 from media_core.config import Settings
 from media_core.errors import ErrorCode, MediaError, map_extractor_error
 from media_core.extractors import (
@@ -756,6 +756,37 @@ def test_pipeline_refuses_unverifiable_download_before_network(settings_no_ffmpe
             settings=settings_no_ffmpeg,
         )
     assert excinfo.value.code == ErrorCode.EXTRACTOR_UNAVAILABLE
+
+
+def test_pipeline_forwards_only_an_explicit_pinned_direct_option(
+    monkeypatch, settings, validated, tmp_path
+):
+    verified_settings = dataclasses.replace(settings, ffmpeg="/test/ffmpeg", ffprobe="/test/ffprobe")
+    calls = []
+
+    class Outcome:
+        def to_dict(self):
+            return {"storedPath": "unused"}
+
+    class Adapter:
+        def download(self, *args, **kwargs):
+            calls.append(kwargs)
+            return Outcome()
+
+    monkeypatch.setattr(pipeline, "normalize_url", lambda *_args: validated)
+    monkeypatch.setattr(pipeline, "get_adapter", lambda *_args: Adapter())
+    download_media(validated.url, "best", tmp_path, settings=verified_settings)
+    direct_option = {"id": "best", "directSource": {"url": "https://media.example.com/image.jpg"}}
+    download_media(
+        validated.url,
+        "best",
+        tmp_path,
+        settings=verified_settings,
+        direct_option=direct_option,
+    )
+
+    assert "direct_option" not in calls[0]
+    assert calls[1]["direct_option"] is direct_option
 
 
 def test_provider_network_policies_are_bounded_and_isolated(settings):

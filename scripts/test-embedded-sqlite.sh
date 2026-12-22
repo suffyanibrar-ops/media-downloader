@@ -252,6 +252,7 @@ expect_eq "audio-only output keeps its audio MIME type" "$(json "['job']['file']
 gallery_file_code=$(curl -sS -o "$WORK/gallery-audio.m4a" -w "%{http_code}" "$BASE/api/v1/jobs/$gallery_id/file?token=$gallery_token" || echo fail)
 expect_eq "gallery audio file is downloadable" "$gallery_file_code" "200"
 expect_eq "gallery audio bytes match the deterministic fixture" "$(wc -c < "$WORK/gallery-audio.m4a" 2>/dev/null | tr -d ' ' || echo 0)" "69632"
+expect_eq "gallery audio SHA-256 matches the real fixture" "$(sha256sum "$WORK/gallery-audio.m4a" 2>/dev/null | awk '{print $1}' || echo missing)" "dbdef809ed1bd09ce44272818b1d4e6724bb24d75d54f9dc9fa2f5ef8b5e01d0"
 
 echo "-- 5. cancel + authz paths --"
 create2=$(curl -fsS -X POST "$BASE/api/v1/extract" -H "Content-Type: application/json" \

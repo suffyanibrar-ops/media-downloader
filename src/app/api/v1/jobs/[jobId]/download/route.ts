@@ -11,8 +11,8 @@ import {
   getAuthorizedJob,
   requestDownload,
   toJobDto,
-  type FormatOption,
-  type MediaPayload,
+  type PrivateFormatOption,
+  type PrivateMediaPayload,
 } from "@/server/jobs";
 import { getWorker } from "@/server/worker";
 
@@ -21,7 +21,7 @@ export const runtime = "nodejs";
 
 type Context = { params: Promise<{ jobId: string }> };
 
-function findStoredOption(media: MediaPayload | null, formatId: string): FormatOption | null {
+function findStoredOption(media: PrivateMediaPayload | null, formatId: string): PrivateFormatOption | null {
   if (!media) return null;
   for (const option of media.formats ?? []) {
     if (option.id === formatId) return option;
@@ -54,7 +54,7 @@ export async function POST(request: Request, context: Context) {
       });
     }
 
-    const media = (row.media ?? null) as MediaPayload | null;
+    const media = (row.media ?? null) as PrivateMediaPayload | null;
     const option = findStoredOption(media, formatId);
     if (!option) {
       throw new AppError(ErrorCode.FORMAT_UNAVAILABLE, {

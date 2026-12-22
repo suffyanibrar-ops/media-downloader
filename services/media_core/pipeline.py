@@ -31,8 +31,9 @@ def download_media(
     item_index: int | None = None,
     settings: Settings | None = None,
     progress: ProgressCallback | None = None,
+    direct_option: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Re-validate the stored URL, refresh formats and produce the real file."""
+    """Produce the selected file, refreshing only when no direct source was stored."""
     settings = settings or get_settings()
     if not option_id or len(option_id) > 64:
         raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="invalid option id")
@@ -44,6 +45,9 @@ def download_media(
         )
     validated = normalize_url(url, settings)
     adapter = get_adapter(validated.platform)
+    download_args: dict[str, Any] = {}
+    if direct_option is not None:
+        download_args["direct_option"] = direct_option
     outcome = adapter.download(
         validated,
         option_id,
@@ -51,6 +55,7 @@ def download_media(
         job_dir,
         settings,
         progress or (lambda _event: None),
+        **download_args,
     )
     return outcome.to_dict()
 

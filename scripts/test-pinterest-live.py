@@ -48,20 +48,34 @@ def _write_report(report: dict, path: Path | None, *, error: bool = False) -> No
 
 
 def _select_download(media: dict, option_id: str | None, item_index: int | None) -> tuple[str, int | None]:
-    """Choose one server-offered format without parsing IDs or downloading a gallery."""
+    """Choose one server-offered format without parsing IDs or downloading a gallery.
+
+    Public ``items`` is compacted, but ``item.index`` and ``format.itemIndex``
+    retain the original extractor position required by the download adapter.
+    """
     items = [item for item in (media.get("items") or []) if isinstance(item, dict)]
+    selected_item_index: int | None = None
     if items:
         if item_index is None:
             if len(items) != 1:
                 raise MediaError(
                     ErrorCode.FORMAT_UNAVAILABLE,
                     message="This Pin has multiple items. Choose one item for this one-file live check.",
-                    detail="item index required for a multi-item Pin",
+                    detail="original source item index required for a multi-item Pin",
                 )
-            item_index = 0
-        if item_index < 0 or item_index >= len(items):
-            raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail=f"gallery item {item_index} not present")
-        formats = [fmt for fmt in (items[item_index].get("formats") or []) if isinstance(fmt, dict)]
+            selected_item = items[0]
+        else:
+            selected_item = next((item for item in items if item.get("index") == item_index), None)
+            if selected_item is None:
+                raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail=f"source item {item_index} not present")
+        selected_item_index = selected_item.get("index")
+        if (
+            not isinstance(selected_item_index, int)
+            or isinstance(selected_item_index, bool)
+            or selected_item_index < 0
+        ):
+            raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="gallery item has no valid original index")
+        formats = [fmt for fmt in (selected_item.get("formats") or []) if isinstance(fmt, dict)]
     else:
         if item_index is not None:
             raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="item index supplied for a single-item Pin")
@@ -78,7 +92,9 @@ def _select_download(media: dict, option_id: str | None, item_index: int | None)
     selected_id = str(selected.get("id") or "")
     if not selected_id:
         raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="the selected format has no ID")
-    return selected_id, item_index
+    if selected_item_index is not None and selected.get("itemIndex") != selected_item_index:
+        raise MediaError(ErrorCode.FORMAT_UNAVAILABLE, detail="selected format has a mismatched original item index")
+    return selected_id, selected_item_index
 
 
 def _download_one(
@@ -132,7 +148,7 @@ def main() -> int:
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--download", action="store_true", help="Download one selected format after explicit confirmation")
     parser.add_argument("--option-id", default=None, help="Server-returned format ID; defaults to the first offered format")
-    parser.add_argument("--item-index", type=int, default=None, help="Zero-based gallery item for a multi-item Pin")
+    parser.add_argument("--item-index", type=int, default=None, help="Original zero-based source index for a multi-item Pin")
     args = parser.parse_args()
     if not args.download and (args.option_id or args.item_index is not None):
         parser.error("--option-id and --item-index require --download")

@@ -2,7 +2,8 @@
 
     python3 -m media_core.cli extract  --url URL --result-file PATH
     python3 -m media_core.cli download --url URL --option-id ID --item-index N \
-        --job-dir DIR --result-file PATH --progress-file PATH
+        --job-dir DIR --result-file PATH --progress-file PATH \
+        [--direct-option-file PATH]
     python3 -m media_core.cli capabilities
 
 The result file always contains {"ok": bool, "data": ..., "error": {...}}.
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -49,6 +51,41 @@ def _cmd_extract(args: argparse.Namespace, settings: Settings) -> None:
     _write_result(args.result_file, {"ok": True, "data": media})
 
 
+def _read_direct_option(path: Path, job_dir: Path) -> dict[str, Any]:
+    """Read and immediately remove Node's short-lived private option file."""
+    invalid = MediaError(ErrorCode.INTERNAL_ERROR, detail="invalid direct option request file")
+    if (
+        path.name != "direct-option.json"
+        or path.is_symlink()
+        or path.parent.resolve() != job_dir.resolve()
+    ):
+        raise invalid
+    try:
+        info = path.stat(follow_symlinks=False)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_size == 0
+            or info.st_size > 16 * 1024
+        ):
+            raise invalid
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise invalid
+        return payload
+    except MediaError:
+        raise
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise invalid from exc
+    finally:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
 def _cmd_download(args: argparse.Namespace, settings: Settings) -> None:
     job_dir = Path(args.job_dir)
     # The job directory must live under the configured storage root.
@@ -59,6 +96,11 @@ def _cmd_download(args: argparse.Namespace, settings: Settings) -> None:
     if not resolved.is_dir():
         raise MediaError(ErrorCode.INTERNAL_ERROR, detail="job directory does not exist")
     item_index = args.item_index if args.item_index is None or args.item_index >= 0 else None
+    direct_option = (
+        _read_direct_option(Path(args.direct_option_file), resolved)
+        if args.direct_option_file is not None
+        else None
+    )
     data = download_media(
         args.url,
         args.option_id,
@@ -66,6 +108,7 @@ def _cmd_download(args: argparse.Namespace, settings: Settings) -> None:
         item_index=item_index,
         settings=settings,
         progress=_progress_writer(args.progress_file),
+        direct_option=direct_option,
     )
     _write_result(args.result_file, {"ok": True, "data": data})
 
@@ -91,6 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument("--job-dir", required=True, type=Path)
     download.add_argument("--result-file", required=True, type=Path)
     download.add_argument("--progress-file", type=Path, default=None)
+    download.add_argument("--direct-option-file", type=Path, default=None)
 
     caps = sub.add_parser("capabilities", help="Print engine diagnostics")
     caps.add_argument("--result-file", type=Path, default=None)

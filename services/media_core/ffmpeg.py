@@ -68,6 +68,177 @@ def probe(path: Path, settings: Settings) -> dict[str, Any] | None:
         return None
 
 
+def _ebml_vint(data: bytes, offset: int, *, strip_marker: bool) -> tuple[int, int] | None:
+    """Read one bounded EBML ID/size; unknown sizes are not accepted."""
+    if offset >= len(data):
+        return None
+    first = data[offset]
+    marker = 0x80
+    length = 1
+    while length <= 8 and not first & marker:
+        marker >>= 1
+        length += 1
+    end = offset + length
+    if length > 8 or marker == 0 or end > len(data):
+        return None
+    value = first & (marker - 1) if strip_marker else first
+    for byte in data[offset + 1:end]:
+        value = (value << 8) | byte
+    if strip_marker and value == (1 << (7 * length)) - 1:
+        return None  # unknown-sized elements cannot be bounded here
+    return value, end
+
+
+def _ebml_doc_type(prefix: bytes) -> str | None:
+    """Parse DocType (0x4282) only from the bounded EBML header children."""
+    if not prefix.startswith(b"\x1aE\xdf\xa3"):
+        return None
+    header_size = _ebml_vint(prefix, 4, strip_marker=True)
+    if header_size is None:
+        return None
+    size, offset = header_size
+    header_end = offset + size
+    if header_end > len(prefix):
+        return None
+    while offset < header_end:
+        element_id = _ebml_vint(prefix, offset, strip_marker=False)
+        if element_id is None:
+            return None
+        identity, offset = element_id
+        element_size = _ebml_vint(prefix, offset, strip_marker=True)
+        if element_size is None:
+            return None
+        size, offset = element_size
+        end = offset + size
+        if end > header_end:
+            return None
+        if identity == 0x4282:
+            try:
+                value = prefix[offset:end].decode("ascii").strip("\x00 ").lower()
+            except UnicodeDecodeError:
+                return None
+            return value if 1 <= len(value) <= 16 and value.isprintable() else None
+        offset = end
+    return None
+
+
+def _iso_brands(prefix: bytes) -> tuple[str | None, list[str]] | None:
+    """Walk bounded ISO-BMFF boxes and return major/compatible ftyp brands."""
+    offset = 0
+    for _ in range(32):
+        if offset + 8 > len(prefix):
+            return None
+        size = int.from_bytes(prefix[offset:offset + 4], "big")
+        box_type = prefix[offset + 4:offset + 8]
+        header_size = 8
+        if size == 1:
+            if offset + 16 > len(prefix):
+                return None
+            size = int.from_bytes(prefix[offset + 8:offset + 16], "big")
+            header_size = 16
+        elif size == 0:
+            if box_type != b"ftyp":
+                return None
+            size = len(prefix) - offset
+        if size < header_size or offset + size > len(prefix):
+            return None
+        if box_type == b"ftyp":
+            brand_start = offset + header_size
+            box_end = offset + size
+            if size < header_size + 8 or brand_start + 8 > box_end:
+                return None
+            major = prefix[brand_start:brand_start + 4].decode("latin-1").strip("\x00 ").lower() or None
+            compatible: list[str] = []
+            for cursor in range(brand_start + 8, box_end - 3, 4):
+                if len(compatible) >= 64:
+                    break
+                brand = prefix[cursor:cursor + 4].decode("latin-1").strip("\x00 ").lower()
+                if brand:
+                    compatible.append(brand)
+            return major, compatible
+        offset += size
+    return None
+
+
+def _container_hints(path: Path) -> dict[str, Any]:
+    """Read bounded, independent container identity hints from file boxes."""
+    try:
+        with path.open("rb") as handle:
+            prefix = handle.read(64 * 1024)
+    except OSError:
+        prefix = b""
+    iso = _iso_brands(prefix)
+    return {
+        "majorBrand": iso[0] if iso else None,
+        "compatibleBrands": iso[1] if iso else [],
+        "ebmlDocType": _ebml_doc_type(prefix),
+    }
+
+
+def _detected_container(path: Path, fmt: dict[str, Any], streams: list[dict[str, Any]]) -> tuple[str | None, dict[str, Any]]:
+    """Map ffprobe's container family and independent byte hints to a suffix."""
+    hints = _container_hints(path)
+    names = {name for name in str(fmt.get("format_name") or "").split(",") if name}
+    tags = fmt.get("tags") if isinstance(fmt.get("tags"), dict) else {}
+    tag_brand = str(tags.get("major_brand") or "").strip().lower() or None
+    brand = hints["majorBrand"]
+    brands = {brand, *hints["compatibleBrands"]}
+    # Contradictory producer metadata and file bytes are not identity evidence.
+    if tag_brand and brand and tag_brand != brand:
+        return None, hints
+    has_video = any(stream.get("codec_type") == "video" for stream in streams)
+    has_audio = any(stream.get("codec_type") == "audio" for stream in streams)
+    detected: str | None = None
+
+    if "matroska" in names or "webm" in names:
+        detected = {"webm": "webm", "matroska": "mkv"}.get(str(hints["ebmlDocType"]))
+    elif names & {"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}:
+        if not brand:
+            detected = None
+        elif brand == "qt":
+            detected = "mov"
+        elif brand.startswith("3gp"):
+            detected = "3gp"
+        elif brands & {"avif", "avis"}:
+            detected = "avif"
+        elif brands & {"heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"}:
+            detected = "heic"
+        elif has_video:
+            detected = "mp4"
+        elif has_audio:
+            detected = "m4a"
+    elif len(names) == 1:
+        name = next(iter(names))
+        video_codec = next(
+            (str(stream.get("codec_name") or "").lower() for stream in streams if stream.get("codec_type") == "video"),
+            "",
+        )
+        if name in ("image2", "image2pipe"):
+            detected = {
+                "mjpeg": "jpg", "png": "png", "gif": "gif", "webp": "webp",
+                "bmp": "bmp", "tiff": "tiff",
+            }.get(video_codec)
+        else:
+            detected = {
+                "gif": "gif",
+                "png_pipe": "png",
+                "mjpeg": "jpg",
+                "jpeg_pipe": "jpg",
+                "webp_pipe": "webp",
+                "bmp_pipe": "bmp",
+                "tiff_pipe": "tiff",
+                "ogg": "ogg",
+                "mp3": "mp3",
+                "flac": "flac",
+                "wav": "wav",
+                "aac": "aac",
+                "flv": "flv",
+                "mpegts": "ts",
+                "avi": "avi",
+            }.get(name)
+    return detected, hints
+
+
 def merge_streams(video_path: Path, audio_path: Path | None, out_path: Path, container: str, settings: Settings) -> None:
     """Merge separate streams. Stream copy only — never re-encode by default."""
     args = [_binary(settings, "ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video_path)]
@@ -147,9 +318,12 @@ def describe(path: Path, settings: Settings) -> dict[str, Any]:
         duration_seconds = round(float(duration), 2)
     except (TypeError, ValueError):
         duration_seconds = None
+    detected_container, container_hints = _detected_container(path, fmt, streams)
     return {
         "verified": True,
         "container": fmt.get("format_name"),
+        "detectedContainer": detected_container,
+        **container_hints,
         "durationSeconds": duration_seconds,
         "sizeBytes": int(fmt.get("size") or path.stat().st_size),
         "hasVideo": bool(video),
@@ -186,9 +360,14 @@ def probe_image(path: Path, settings: Settings) -> dict[str, Any]:
     video = next((s for s in (info.get("streams") or []) if s.get("codec_type") == "video"), None)
     if video is None:
         raise MediaError(ErrorCode.FFMPEG_FAILURE, message="The downloaded image could not be decoded.", detail="no image stream")
+    fmt = info.get("format") or {}
+    streams = info.get("streams") or []
+    detected_container, container_hints = _detected_container(path, fmt, streams)
     return {
         "verified": True,
-        "container": (info.get("format") or {}).get("format_name"),
+        "container": fmt.get("format_name"),
+        "detectedContainer": detected_container,
+        **container_hints,
         "width": video.get("width"),
         "height": video.get("height"),
         "videoCodec": video.get("codec_name"),

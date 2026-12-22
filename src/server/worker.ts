@@ -13,14 +13,14 @@ import { AppError, ErrorCode } from "./errors";
 import { assertDownloadConsistency } from "./media-validation";
 import { retryDelayMs } from "./retry";
 import {
+  cleanupTerminalJob,
   getJobRow,
   isJobId,
   jobDir,
   recordHealthEvent,
-  removeJobFiles,
   updateJob,
   type HealthOperation,
-  type FormatOption,
+  type PrivateFormatOption,
   type JobStatus,
   type ProgressSnapshot,
 } from "./jobs";
@@ -80,6 +80,22 @@ async function updateOwnedJob(jobId: string, patch: JobPatch, states: JobStatus[
     )
     .returning();
   return row ?? null;
+}
+
+/** Release a cancelled attempt only after its engine path has exited. */
+async function releaseCancelledOwner(jobId: string): Promise<void> {
+  const [released] = await db
+    .update(mediaJobs)
+    .set({ workerId: null, stage: null, progress: null, updatedAt: new Date() })
+    .where(
+      and(
+        eq(mediaJobs.id, jobId),
+        eq(mediaJobs.workerId, WORKER_ID),
+        eq(mediaJobs.status, "cancelled"),
+      ),
+    )
+    .returning({ id: mediaJobs.id });
+  if (released) await cleanupTerminalJob(jobId);
 }
 
 const toMillis = (value: Date | string | null): number | null => {
@@ -225,6 +241,14 @@ function watchCancellation(jobId: string, controller: AbortController): () => vo
         }
         if (row.status === "cancelled" || row.status === "expired") {
           controller.abort();
+          // Keep a live cancellation owner fresh while its engine exits. A
+          // crashed owner becomes stale and is recovered by runCleanup().
+          if (ticks % 4 === 0) {
+            await db
+              .update(mediaJobs)
+              .set({ updatedAt: new Date() })
+              .where(and(eq(mediaJobs.id, jobId), eq(mediaJobs.workerId, WORKER_ID)));
+          }
           return;
         }
         if (ticks % 4 === 0) {
@@ -258,7 +282,10 @@ export async function recordFailure(
 
   if (appError.code === ErrorCode.JOB_CANCELLED) {
     await removeAttemptFiles(job);
-    return; // the DELETE route already persisted the cancelled state
+    // The engine has exited, so release the retained ownership fence before
+    // invoking the same redacting cleanup used by DELETE and the sweep.
+    await releaseCancelledOwner(job.id);
+    return;
   }
 
   // Only transient failures are retried, and only up to the phase-local budget.
@@ -385,6 +412,12 @@ export async function processExtraction(job: ClaimedJob): Promise<void> {
   } finally {
     inFlight.delete(job.id);
     stopWatch();
+    // A cancellation can win after the engine returns but before the fenced
+    // ready transition. That path does not enter recordFailure, so acknowledge
+    // the departed owner here rather than leaving residuals until stale recovery.
+    await releaseCancelledOwner(job.id).catch((error) => {
+      console.error("[media] could not acknowledge cancelled extraction", logDiagnostic(error));
+    });
   }
 }
 
@@ -454,7 +487,7 @@ export async function processDownload(job: ClaimedJob): Promise<void> {
     const row = await getJobRow(job.id);
     if (!row || row.workerId !== WORKER_ID || !DOWNLOAD_STATES.includes(row.status as JobStatus)) return;
 
-    const selected = (row.selectedFormat ?? null) as FormatOption | null;
+    const selected = (row.selectedFormat ?? null) as PrivateFormatOption | null;
     if (!selected || typeof selected.id !== "string") {
       await recordFailure(
         job,
@@ -469,6 +502,7 @@ export async function processDownload(job: ClaimedJob): Promise<void> {
     const result = await downloadMedia({
       url: job.normalizedUrl,
       optionId: selected.id,
+      selectedOption: selected,
       itemIndex:
         typeof selected.itemIndex === "number" && Number.isInteger(selected.itemIndex)
           ? selected.itemIndex
@@ -560,6 +594,11 @@ export async function processDownload(job: ClaimedJob): Promise<void> {
     inFlight.delete(job.id);
     clearInterval(flushTimer);
     stopWatch();
+    // Also covers cancellation before the initial row check and cancellation
+    // racing the final completed transition; neither path calls recordFailure.
+    await releaseCancelledOwner(job.id).catch((error) => {
+      console.error("[media] could not acknowledge cancelled download", logDiagnostic(error));
+    });
   }
 }
 
@@ -899,45 +938,58 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
     .where(
       and(
         inArray(mediaJobs.status, ["queued", "ready", "completed", "failed", "cancelled"]),
+        isNull(mediaJobs.workerId),
         isNotNull(mediaJobs.expiresAt),
         lt(mediaJobs.expiresAt, now),
       ),
     )
     .returning({ id: mediaJobs.id });
 
+  // A worker that vanished after accepting cancellation cannot retain the
+  // file fence forever. Live cancellation owners heartbeat in watchCancellation.
+  await db
+    .update(mediaJobs)
+    .set({ workerId: null, stage: null, progress: null, updatedAt: now })
+    .where(
+      and(
+        eq(mediaJobs.status, "cancelled"),
+        isNotNull(mediaJobs.workerId),
+        lt(mediaJobs.updatedAt, staleCutoff),
+      ),
+    );
+
+  const residualMetadata = or(
+    isNull(mediaJobs.cleanedAt),
+    isNotNull(mediaJobs.stage),
+    isNotNull(mediaJobs.media),
+    isNotNull(mediaJobs.selectedFormat),
+    isNotNull(mediaJobs.progress),
+    isNotNull(mediaJobs.errorDetail),
+    isNotNull(mediaJobs.fileName),
+    isNotNull(mediaJobs.storedPath),
+    isNotNull(mediaJobs.fileSize),
+    isNotNull(mediaJobs.mimeType),
+    isNotNull(mediaJobs.outputInfo),
+    isNotNull(mediaJobs.nextAttemptAt),
+    sql`${mediaJobs.sourceUrl} <> '(removed)'`,
+    sql`${mediaJobs.normalizedUrl} <> '(removed)'`,
+  );
   const cleanupCandidates = await db
     .select({ id: mediaJobs.id })
     .from(mediaJobs)
     .where(
       and(
-        isNull(mediaJobs.cleanedAt),
         inArray(mediaJobs.status, ["expired", "failed", "cancelled"]),
+        isNull(mediaJobs.workerId),
+        residualMetadata,
       ),
     )
     .limit(200);
 
-  const cleanedIds: string[] = [];
+  let cleanedCount = 0;
   for (const candidate of cleanupCandidates) {
-    await removeJobFiles(candidate.id);
-    cleanedIds.push(candidate.id);
-  }
-
-  if (cleanedIds.length > 0) {
-    await db
-      .update(mediaJobs)
-      .set({
-        cleanedAt: new Date(),
-        updatedAt: new Date(),
-        media: null,
-        selectedFormat: null,
-        progress: null,
-        storedPath: null,
-        fileName: null,
-        outputInfo: null,
-        sourceUrl: "(removed)",
-        normalizedUrl: "(removed)",
-      })
-      .where(inArray(mediaJobs.id, cleanedIds));
+    const cleaned = await cleanupTerminalJob(candidate.id);
+    if (cleaned.cleaned) cleanedCount += 1;
   }
 
   // 5. Retention: prune cleaned terminal rows and old telemetry so the tables
@@ -970,7 +1022,7 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
         await fs.rm(path.join(config.storageDir, entry.name), { recursive: true, force: true });
         continue;
       }
-      if (row.cleanedAt && ["expired", "failed", "cancelled"].includes(row.status)) {
+      if (row.cleanedAt && !row.workerId && ["expired", "failed", "cancelled"].includes(row.status)) {
         await fs.rm(path.join(config.storageDir, entry.name), { recursive: true, force: true });
       }
     }
@@ -982,7 +1034,7 @@ export async function runCleanup(): Promise<{ requeued: number; failed: number; 
     requeued: requeuedExtracting.length + requeuedDownloading.length,
     failed: failedStale.length,
     expired: expiredRows.length,
-    cleaned: cleanedIds.length,
+    cleaned: cleanedCount,
     pruned: prunedRows.length,
   };
 }
