@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { migrate } from "drizzle-orm/better-sqlite3/migrator";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -70,7 +72,7 @@ describe("embedded SQLite store", () => {
     expect(inserted.media).toEqual({ title: "Round trip", nested: { ok: true } });
   });
 
-  it("upgrades a legacy 0000 database and preserves its jobs", async () => {
+  it("upgrades a legacy 0000 database without losing jobs and matches the fresh schema", async () => {
     const filename = databasePath();
     const migrationsDir = path.join(process.cwd(), "drizzle");
     const journal = JSON.parse(fs.readFileSync(path.join(migrationsDir, "meta", "_journal.json"), "utf8")) as {
@@ -106,8 +108,20 @@ describe("embedded SQLite store", () => {
     expect(client.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'media_jobs_claim_idx'").get()).toBeTruthy();
 
     const rows = await db.select().from(mediaJobs);
+    const fresh = new Database(":memory:");
+    try {
+      migrate(drizzle(fresh), { migrationsFolder: migrationsDir });
+      const schema = "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name <> '__drizzle_migrations' ORDER BY type, name";
+      expect(client.prepare(schema).all()).toEqual(fresh.prepare(schema).all());
+    } finally {
+      fresh.close();
+    }
+
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
+      ownerCopyHost: null,
+      ownerCopySourceSha256: null,
+      ownerCopyFileSha256: null,
       id,
       normalizedUrl: "https://example.com/legacy",
       attempts: 0,

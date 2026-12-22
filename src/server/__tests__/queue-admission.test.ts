@@ -57,9 +57,13 @@ it("does not queue signed, HTTP, non-MP4 or subdomain URLs for a dedicated owner
 });
 
 it("does not admit a dedicated owner MP4 when the feature is disabled", async () => {
-  vi.stubEnv("MEDIA_OWNER_COPY_HOSTS", "");
+  vi.stubEnv("MEDIA_OWNER_COPY_HOSTS", undefined);
+  vi.stubEnv("MEDIA_EXTRA_HOSTS", undefined);
   try {
-    expect((await extract(request({ url: "https://media.example.com/video.mp4" }))).status).toBe(422);
+    const response = await extract(request({ url: "https://media.example.com/video.mp4" }));
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: { code: "UNSUPPORTED_PLATFORM" } });
+    expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.worker).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllEnvs();

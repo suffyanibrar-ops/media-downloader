@@ -223,10 +223,15 @@ test.describe("MediaLift downloader", () => {
     await expect(input).toBeEmpty();
     await expect(input).toBeFocused();
     expect(submissions).toEqual([refused]);
+    const cookieValue = "private-owner-copy-cookie-sentinel";
+    const headerValue = "private-owner-copy-header-sentinel";
+    await page.context().addCookies([{ name: "audit_control", value: cookieValue, url: page.url() }]);
+    await page.setExtraHTTPHeaders({ "x-audit-control": headerValue });
     await input.fill(copy);
     const admitted = page.waitForResponse((response) => response.url().endsWith("/api/v1/extract") && response.status() === 202);
     await page.getByRole("button", { name: "Get formats" }).click();
-    const { job } = await (await admitted).json();
+    const { job, jobToken } = await (await admitted).json();
+    expect(jobToken).toBeTruthy();
     await expect(page.getByText("Available formats")).toBeVisible({ timeout: 20_000 });
     await page.getByRole("radio", { name: /Source MP4/i }).click();
     await page.getByRole("button", { name: /^Download/ }).click();
@@ -245,11 +250,15 @@ test.describe("MediaLift downloader", () => {
     expect((await request.post(auditPath)).status()).toBe(403);
     const audit = await request.post(auditPath, { headers: { "x-maintenance-token": "controlled-browser-audit" } });
     expect(audit.ok()).toBeTruthy();
-    expect((await audit.json()).ownerCopies).toContainEqual(expect.objectContaining({
+    const auditText = await audit.text();
+    expect(JSON.parse(auditText).ownerCopies).toContainEqual(expect.objectContaining({
       jobId: job.id, approvedHost: "media.example.com", sourceSha256: source, fileSha256: source,
       submitter: expect.stringMatching(/^[a-f0-9]{64}$/),
       tokenFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/), status: "completed",
     }));
+    for (const value of [jobToken, copy, cookieValue, headerValue, "controlled-browser-audit"]) {
+      expect(auditText).not.toContain(value);
+    }
   });
 
   test("keeps gallery source indexes and bytes intact through the production UI", async ({ page }, testInfo) => {
