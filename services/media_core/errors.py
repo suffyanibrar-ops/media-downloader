@@ -169,7 +169,11 @@ def map_extractor_error(raw: str) -> MediaError:
     if any(k in text for k in ("not a bot", "confirm you’re not a bot", "confirm you're not a bot")):
         return MediaError(
             ErrorCode.CONTENT_UNAVAILABLE,
-            message="The platform asked for a signed-in verification challenge, which we do not bypass.",
+            message=(
+                "The platform asked this server to verify its signed-out request. "
+                "The link may still work in your browser, but this server cannot download it "
+                "while verification is required. Changing the link format will not help."
+            ),
             detail=detail,
         )
     if any(k in text for k in ("login required", "requires authentication", "sign in to", "cookies", "you need to log in", "login_required")):

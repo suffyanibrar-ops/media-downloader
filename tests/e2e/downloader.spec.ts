@@ -282,6 +282,33 @@ test.describe("MediaLift downloader", () => {
     expect(filePath).toBeTruthy();
   });
 
+  test("finds TikTok on desktop and mobile and downloads the selected video", async ({ page }) => {
+    test.skip(process.env.DETERMINISTIC_ENGINE_E2E !== "1", "Requires the deterministic engine");
+    await page.goto("/");
+    await page.getByRole("navigation", { name: "Main", exact: true }).getByRole("link", { name: "TikTok", exact: true }).click();
+    await expect(page).toHaveURL(/\/tiktok$/);
+    await expect(page.getByLabel("TikTok link")).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Tools", exact: true }).getByRole("link", { name: "TikTok downloader" })).toHaveAttribute("href", "/tiktok");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Open menu" }).click();
+    await page.getByRole("navigation", { name: "Mobile" }).getByRole("link", { name: "TikTok", exact: true }).click();
+    await page.getByLabel("TikTok link").fill("https://www.tiktok.com/@fixture/video/1234567890123456789");
+    await page.getByRole("button", { name: "Get formats" }).click();
+    await expect(page.getByText("TikTok integration fixture", { exact: true })).toBeVisible({ timeout: 20_000 });
+    await page.getByRole("radio", { name: /720p · MP4 · integration fixture/ }).click();
+    await page.getByRole("button", { name: /^Download/ }).click();
+    const save = page.getByRole("link", { name: /save file/i });
+    await expect(save).toBeVisible({ timeout: 20_000 });
+    const downloadPromise = page.waitForEvent("download");
+    await save.click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe("Stub test video.mp4");
+    const bytes = await fs.readFile((await download.path())!);
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe("4b4dede9611b77fc8a9484f05d0f661a45c757d74f4c88d66e6f501ccc52b284");
+  });
+
   test("new platform pages render and explain real capabilities", async ({ page }) => {
     for (const [path, heading, label] of [
       ["/facebook", "Facebook", "Facebook link"],

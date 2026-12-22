@@ -10,6 +10,7 @@ from media_core.platforms import Platform, normalize_url
     ("raw", "expected", "kind"),
     [
         ("https://www.youtube.com/watch?v=abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk", "video"),
+        ("https://youtu.be/e5ExoaAJtxc?si=uizdfYYGg7RmSupG", "https://www.youtube.com/watch?v=e5ExoaAJtxc", "video"),
         ("https://youtu.be/abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk", "video"),
         ("https://www.youtube.com/shorts/abcdefghijk?feature=share", "https://www.youtube.com/watch?v=abcdefghijk", "short"),
         ("https://m.youtube.com/watch?v=abcdefghijk&list=PLabcdefghijklmnop", "https://www.youtube.com/watch?v=abcdefghijk", "video"),

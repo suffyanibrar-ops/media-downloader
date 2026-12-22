@@ -17,6 +17,7 @@ const NAV_LINKS = [
   { href: "/pinterest", label: "Pinterest" },
   { href: "/facebook", label: "Facebook" },
   { href: "/linkedin", label: "LinkedIn" },
+  { href: "/tiktok", label: "TikTok" },
   { href: "/how-it-works", label: "How it works" },
   { href: "/faq", label: "FAQ" },
 ];

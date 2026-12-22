@@ -15,6 +15,7 @@ const TOOL_LINKS = [
   { href: "/pinterest", label: "Pinterest downloader" },
   { href: "/facebook", label: "Facebook downloader" },
   { href: "/linkedin", label: "LinkedIn downloader" },
+  { href: "/tiktok", label: "TikTok downloader" },
   { href: "/how-it-works", label: "How it works" },
   { href: "/faq", label: "FAQ" },
 ];
