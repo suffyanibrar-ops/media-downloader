@@ -49,6 +49,33 @@ CHUNK = 256 * 1024
 
 IMAGE_EXTS = ("jpg", "jpeg", "png", "webp", "avif", "gif")
 VIDEO_EXTS = ("mp4", "webm", "mov", "m4v")
+MIME_EXTENSIONS = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/avif": "avif",
+    "image/gif": "gif",
+    "image/heic": "heic",
+    "image/bmp": "bmp",
+    "image/tiff": "tiff",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "video/quicktime": "mov",
+    "video/x-matroska": "mkv",
+    "video/x-flv": "flv",
+    "video/3gpp": "3gp",
+    "video/mp2t": "ts",
+    "video/x-msvideo": "avi",
+    "video/ogg": "ogg",
+    "audio/mp4": "m4a",
+    "audio/webm": "webm",
+    "audio/ogg": "ogg",
+    "audio/mpeg": "mp3",
+    "audio/flac": "flac",
+    "audio/wav": "wav",
+    "audio/aac": "aac",
+}
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -212,12 +239,25 @@ def _absolute(url: str | None, base: str) -> str | None:
     return absolute
 
 
-def _guess_ext(url: str, default: str) -> str:
+def _path_ext(url: str) -> str | None:
     path = urlsplit(url).path.lower()
-    for ext in IMAGE_EXTS + VIDEO_EXTS:
+    for ext in (*IMAGE_EXTS, *VIDEO_EXTS, "mkv", "flv", "3gp", "ts", "avi", "ogg", "m4a", "mp3", "wav", "flac", "aac"):
         if path.endswith(f".{ext}"):
             return "jpg" if ext == "jpeg" else ext
-    return default
+    return None
+
+
+def _normalized_mime(value: Any) -> str:
+    return str(value or "").split(";", 1)[0].strip().lower()
+
+
+def _guess_ext(url: str, default: str, mime_type: Any = None) -> str:
+    declared = MIME_EXTENSIONS.get(_normalized_mime(mime_type))
+    return declared or _path_ext(url) or default
+
+
+def _ext_is_guess(url: str, mime_type: Any = None) -> bool:
+    return _path_ext(url) is None and _normalized_mime(mime_type) not in MIME_EXTENSIONS
 
 
 def _dedupe(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -250,40 +290,65 @@ def parse_page_metadata(html: str, base_url: str) -> PageMetadata:
     def all_of(*keys: str) -> list[str]:
         return [content.strip() for _, key, content in meta if key in keys and content.strip()]
 
-    width = first("og:image:width", "twitter:image:width")
-    height = first("og:image:height", "twitter:image:height")
-
     images: list[dict[str, Any]] = []
-    for url in all_of("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src", "image"):
-        absolute = _absolute(url, base_url)
-        if absolute:
-            images.append(
-                {
-                    "url": absolute,
-                    "ext": _guess_ext(absolute, "jpg"),
-                    "width": _int(width),
-                    "height": _int(height),
-                }
-            )
-    for rel, href in parser.links:
-        if rel in ("image_src", "apple-touch-icon", "icon"):
-            absolute = _absolute(href, base_url)
-            if absolute and rel == "image_src":
-                images.append({"url": absolute, "ext": _guess_ext(absolute, "jpg"), "width": None, "height": None})
-
     videos: list[dict[str, Any]] = []
-    for key in ("og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"):
-        for url in all_of(key):
-            absolute = _absolute(url, base_url)
-            if absolute:
-                videos.append(
-                    {
-                        "url": absolute,
-                        "ext": _guess_ext(absolute, "mp4"),
-                        "width": _int(first("og:video:width")),
-                        "height": _int(first("og:video:height")),
-                    }
-                )
+    current_image: dict[str, Any] | None = None
+    current_video: dict[str, Any] | None = None
+
+    def append_media(collection: list[dict[str, Any]], url: str, default_ext: str) -> dict[str, Any] | None:
+        absolute = _absolute(url, base_url)
+        if not absolute:
+            return None
+        item = {
+            "url": absolute,
+            "ext": _guess_ext(absolute, default_ext),
+            "extIsGuess": _ext_is_guess(absolute),
+            "width": None,
+            "height": None,
+            "mimeType": None,
+        }
+        collection.append(item)
+        return item
+
+    def update_type(item: dict[str, Any] | None, value: str, default_ext: str) -> None:
+        if item is None:
+            return
+        item["mimeType"] = value
+        item["ext"] = _guess_ext(item["url"], default_ext, value)
+        item["extIsGuess"] = _ext_is_guess(item["url"], value)
+
+    # Open Graph structured properties belong to the preceding root URL. Do not
+    # apply the first image/video dimensions or type to every later item.
+    for _, key, content in meta:
+        value = content.strip()
+        if key in ("og:image", "twitter:image", "twitter:image:src", "image"):
+            current_image = append_media(images, value, "jpg")
+        elif key in ("og:image:url", "og:image:secure_url"):
+            absolute = _absolute(value, base_url)
+            if absolute and (current_image is None or current_image.get("url") != absolute):
+                current_image = append_media(images, value, "jpg")
+        elif key in ("og:image:width", "twitter:image:width") and current_image is not None:
+            current_image["width"] = _int(value)
+        elif key in ("og:image:height", "twitter:image:height") and current_image is not None:
+            current_image["height"] = _int(value)
+        elif key in ("og:image:type", "twitter:image:type"):
+            update_type(current_image, value, "jpg")
+        elif key in ("og:video", "twitter:player:stream"):
+            current_video = append_media(videos, value, "mp4")
+        elif key in ("og:video:url", "og:video:secure_url"):
+            absolute = _absolute(value, base_url)
+            if absolute and (current_video is None or current_video.get("url") != absolute):
+                current_video = append_media(videos, value, "mp4")
+        elif key == "og:video:width" and current_video is not None:
+            current_video["width"] = _int(value)
+        elif key == "og:video:height" and current_video is not None:
+            current_video["height"] = _int(value)
+        elif key == "og:video:type":
+            update_type(current_video, value, "mp4")
+
+    for rel, href in parser.links:
+        if rel == "image_src":
+            append_media(images, href, "jpg")
 
     # schema.org VideoObject / ImageObject blocks carry direct content URLs.
     for block in parser.json_ld:
@@ -294,12 +359,16 @@ def parse_page_metadata(html: str, base_url: str) -> PageMetadata:
                 continue
             is_video = str(node.get("@type", "")).lower() in ("videoobject", "video")
             target = videos if is_video else images
+            mime_type = node.get("encodingFormat") or node.get("mimeType")
+            default_ext = "mp4" if is_video else "jpg"
             target.append(
                 {
                     "url": absolute,
-                    "ext": _guess_ext(absolute, "mp4" if is_video else "jpg"),
+                    "ext": _guess_ext(absolute, default_ext, mime_type),
+                    "extIsGuess": _ext_is_guess(absolute, mime_type),
                     "width": _int(node.get("width")),
                     "height": _int(node.get("height")),
+                    "mimeType": mime_type,
                 }
             )
 
@@ -408,6 +477,8 @@ def build_info(html: str, final_url: str, *, platform: str, source_url: str) -> 
                 "format_id": f"og-{index}",
                 "url": image["url"],
                 "ext": image["ext"],
+                "extIsGuess": image.get("extIsGuess", False),
+                "mime_type": image.get("mimeType"),
                 "width": image.get("width"),
                 "height": image.get("height"),
                 "vcodec": None,
@@ -423,6 +494,8 @@ def build_info(html: str, final_url: str, *, platform: str, source_url: str) -> 
                 "format_id": f"og-{offset + index}",
                 "url": video["url"],
                 "ext": video["ext"],
+                "extIsGuess": video.get("extIsGuess", False),
+                "mime_type": video.get("mimeType"),
                 "width": video.get("width"),
                 "height": video.get("height"),
                 "vcodec": "unknown",

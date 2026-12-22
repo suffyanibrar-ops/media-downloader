@@ -101,5 +101,9 @@ if [ "${E2E_VERIFY_DEPLOYMENT:-0}" = "1" ]; then
 fi
 
 if [ "${E2E_SKIP_PLAYWRIGHT:-0}" != "1" ]; then
-  E2E_BASE_URL="$BASE" npx playwright test
+  if [ "${REAL_E2E:-0}" = "1" ]; then
+    E2E_BASE_URL="$BASE" npx playwright test
+  else
+    DETERMINISTIC_ENGINE_E2E=1 E2E_BASE_URL="$BASE" npx playwright test
+  fi
 fi

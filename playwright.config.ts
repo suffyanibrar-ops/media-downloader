@@ -18,6 +18,9 @@ export default defineConfig({
     trace: "retain-on-failure",
     video: "off",
     screenshot: "only-on-failure",
+    launchOptions: {
+      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || undefined,
+    },
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
 });

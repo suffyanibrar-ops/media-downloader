@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+
 import { expect, test } from "@playwright/test";
 
 test.describe("MediaLift downloader", () => {
@@ -17,7 +20,6 @@ test.describe("MediaLift downloader", () => {
   test("rejects an unsupported platform without starting a job", async ({ page }) => {
     await page.goto("/");
     await page.getByLabel("Media link").fill("https://vimeo.com/123456789");
-    await expect(page.locator("#downloader [role=alert]")).toContainText("not supported");
     await page.getByRole("button", { name: "Get formats" }).click();
     await expect(page.locator("#downloader [role=alert]")).toContainText("not supported");
     await expect(page.getByText("Extracting metadata")).toHaveCount(0);
@@ -36,6 +38,87 @@ test.describe("MediaLift downloader", () => {
     await input.fill("https://www.youtube.com/watch?v=abcdefghijk");
     await expect(page.locator("#downloader")).toContainText("Recognised as a");
     await expect(page.locator("#downloader")).toContainText("YouTube");
+  });
+
+  test("defers generic host authorization without weakening structural validation", async ({ page }) => {
+    const extractRequests: string[] = [];
+    const allowedUrl = "https://media.example.org/watch?id=42";
+    const now = new Date().toISOString();
+
+    // This stub is the authoritative allowlist. The browser deliberately does
+    // not receive or publish that list; exact-host acceptance happens here.
+    await page.route("**/api/v1/extract", (route) => {
+      const body = route.request().postDataJSON() as { url?: unknown };
+      const raw = typeof body.url === "string" ? body.url : "";
+      extractRequests.push(raw);
+      if (new URL(raw).hostname !== "media.example.org") {
+        return route.fulfill({
+          status: 400,
+          json: {
+            ok: false,
+            error: { code: "URL_NOT_SUPPORTED", message: "This link’s host is not supported.", retryable: false },
+          },
+        });
+      }
+      return route.fulfill({
+        status: 202,
+        json: {
+          ok: true,
+          job: {
+            id: "host-job",
+            status: "queued",
+            stage: null,
+            platform: "generic",
+            sourceUrl: raw,
+            createdAt: now,
+            updatedAt: now,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            progress: null,
+            media: null,
+            selectedFormat: null,
+            error: null,
+            file: null,
+          },
+          jobToken: "host-job-token",
+        },
+      });
+    });
+    await page.route("**/api/v1/jobs/host-job/progress", (route) => route.fulfill({
+      json: {
+        ok: true,
+        id: "host-job",
+        status: "failed",
+        stage: null,
+        progress: null,
+        error: { code: "CONTENT_UNAVAILABLE", message: "Allowed host reached the authoritative API." },
+        file: null,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    }));
+
+    const submit = async (url: string) => {
+      await page.getByLabel("Media link").fill(url);
+      await expect(page.locator("#downloader")).not.toContainText("Recognised as a");
+      await page.getByRole("button", { name: "Get formats" }).click();
+    };
+
+    await page.goto("/");
+    await submit(allowedUrl);
+    await expect(page.locator("#downloader [role=alert]")).toContainText("Allowed host reached the authoritative API");
+    expect(extractRequests).toEqual([allowedUrl]);
+
+    await submit("https://other.example.org/watch?id=42");
+    await expect(page.locator("#downloader [role=alert]")).toContainText("not supported");
+    await submit("https://media.example.org.evil.test/watch?id=42");
+    await expect(page.locator("#downloader [role=alert]")).toContainText("not supported");
+    expect(extractRequests).toHaveLength(3);
+
+    await page.getByLabel("Media link").fill("https://user:secret@media.example.org@evil.test/watch");
+    await expect(page.locator('#downloader p[role="alert"]')).toContainText("username or password");
+    await page.getByRole("button", { name: "Get formats" }).click();
+    await expect(page.locator('#downloader p[role="alert"]')).toContainText("username or password");
+    expect(extractRequests).toHaveLength(3);
   });
 
   test("is usable and free of horizontal overflow from 320px to desktop", async ({ page }) => {
@@ -88,6 +171,91 @@ test.describe("MediaLift downloader", () => {
     await input.focus();
     await page.keyboard.press("Enter");
     await expect(page.locator("#downloader")).toContainText("Extracting metadata", { timeout: 20_000 });
+  });
+
+  test("keeps gallery source indexes and bytes intact through the production UI", async ({ page }, testInfo) => {
+    test.skip(process.env.DETERMINISTIC_ENGINE_E2E !== "1", "Run through scripts/test-browser.sh with the deterministic engine");
+    test.setTimeout(90_000);
+    await page.goto("/");
+    await page.getByLabel("Media link").fill("https://example.com/watch/stub-gallery");
+    await page.getByRole("button", { name: "Get formats" }).click();
+    await expect(page.getByText("Available formats")).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator("#downloader")).toContainText("1 item was unavailable or outside the extraction limit");
+
+    // Returned position 1 is original source item 2; source item 0 was unavailable.
+    const sourceTab = page.locator("#gallery-tab-2");
+    await expect(sourceTab).toBeVisible();
+    await sourceTab.click();
+    await expect(sourceTab).toHaveAttribute("aria-selected", "true");
+    const option = page.getByRole("radio", { name: /720p · MP4 · integration fixture/ });
+    await option.click();
+    await expect(option).toHaveAttribute("aria-checked", "true");
+
+    const requestPromise = page.waitForRequest((request) =>
+      request.method() === "POST" && /\/api\/v1\/jobs\/[^/]+\/download$/.test(new URL(request.url()).pathname),
+    );
+    await page.getByRole("button", { name: /^Download/ }).click();
+    const downloadRequest = await requestPromise;
+    expect(downloadRequest.postDataJSON()).toEqual({ formatId: "e2-f720" });
+    await expect(page.getByText("Your file is ready")).toBeVisible({ timeout: 30_000 });
+
+    const saveLink = page.getByRole("link", { name: "Save file" });
+    const href = await saveLink.getAttribute("href");
+    expect(href).toBeTruthy();
+    const fileUrl = new URL(href!, page.url());
+    const jobId = new URL(downloadRequest.url()).pathname.split("/")[4];
+    const jobResponse = await page.context().request.get(new URL(`/api/v1/jobs/${jobId}`, page.url()).toString(), {
+      headers: { "X-Job-Token": fileUrl.searchParams.get("token") ?? "" },
+    });
+    expect(jobResponse.status()).toBe(200);
+    const completed = await jobResponse.json();
+    expect(completed.job.selectedFormat).toMatchObject({ id: "e2-f720", itemIndex: 2 });
+    expect(completed.job.file).toMatchObject({
+      name: "Stub test video.mp4",
+      mimeType: "video/mp4",
+      info: { detectedContainer: "mp4", majorBrand: "isom", hasVideo: true },
+    });
+
+    const nativePromise = page.waitForEvent("download");
+    await saveLink.click();
+    const native = await nativePromise;
+    expect(native.suggestedFilename()).toBe("Stub test video.mp4");
+    const nativePath = testInfo.outputPath("native-gallery.mp4");
+    await native.saveAs(nativePath);
+    const nativeBytes = await fs.readFile(nativePath);
+    expect(nativeBytes.length).toBe(69_632);
+
+    const endpoint = await page.context().request.get(fileUrl.toString());
+    expect(endpoint.status()).toBe(200);
+    expect(endpoint.headers()["content-type"]).toBe("video/mp4");
+    expect(endpoint.headers()["content-disposition"]).toContain("Stub test video.mp4");
+    const endpointBytes = await endpoint.body();
+    expect(endpointBytes.equals(nativeBytes)).toBe(true);
+    const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+    expect(digest(nativeBytes)).toBe("4b4dede9611b77fc8a9484f05d0f661a45c757d74f4c88d66e6f501ccc52b284");
+    expect(digest(endpointBytes)).toBe(digest(nativeBytes));
+  });
+
+  test("renders bounded playlist metadata and re-extracts the exact chosen entry", async ({ page }) => {
+    test.skip(process.env.DETERMINISTIC_ENGINE_E2E !== "1", "Run through scripts/test-browser.sh with the deterministic engine");
+    await page.goto("/");
+    await page.getByLabel("Media link").fill("https://example.com/watch/stub-playlist");
+    await page.getByRole("button", { name: "Get formats" }).click();
+    await expect(page.getByText("Stub bounded playlist")).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator("#downloader")).toContainText("247 more entries are outside this bounded result");
+    await expect(page.getByRole("button", { name: "Open" })).toHaveCount(3);
+    await expect(page.getByText("Stub playlist entry 2", { exact: true })).toBeVisible();
+
+    const entryUrl = "https://example.com/watch/stub-entry-2";
+    const entryRequestPromise = page.waitForRequest((request) => {
+      if (request.method() !== "POST" || !/\/api\/v1\/extract$/.test(new URL(request.url()).pathname)) return false;
+      return (request.postDataJSON() as { url?: unknown }).url === entryUrl;
+    });
+    await page.getByRole("button", { name: "Open" }).nth(2).click();
+    await entryRequestPromise;
+    await expect(page.getByLabel("Media link")).toHaveValue(entryUrl);
+    await expect(page.getByText("Available formats")).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText("Stub test video", { exact: true })).toBeVisible();
   });
 
   test("extracts and downloads real media from YouTube (opt-in)", async ({ page }) => {

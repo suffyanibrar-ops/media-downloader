@@ -86,6 +86,12 @@ DEFAULT_CASES: list[dict[str, Any]] = [
         "reference": "Public NASA Reel candidate; accessibility is established only by this run.",
     },
     {
+        "id": "instagram_carousel",
+        "url": "https://www.instagram.com/p/DfkkknjD6vm/",
+        "expectedPlatform": "instagram",
+        "reference": "Public NASA carousel candidate reported by secondary indexed metadata; direct metadata fetch was unavailable during audit. Media type and item count are established only by extractor output.",
+    },
+    {
         "id": "tiktok_video",
         "url": "https://www.tiktok.com/@tiktok/video/7509169947533184287",
         "expectedPlatform": "tiktok",
@@ -98,6 +104,18 @@ DEFAULT_CASES: list[dict[str, Any]] = [
         "reference": "Me at the zoo, stable public reference video.",
     },
     {
+        "id": "youtube_required_short",
+        "url": "https://youtube.com/shorts/MLKV4qrwCBA",
+        "expectedPlatform": "youtube",
+        "reference": "Required exact Shorts URL. Provider verification challenges remain non-deliveries; no bypass is attempted.",
+    },
+    {
+        "id": "youtube_playlist",
+        "url": "https://www.youtube.com/playlist?list=PL2aBZuCeDwlRbJhDIkKXilZRz9ur4VVAA",
+        "expectedPlatform": "youtube",
+        "reference": "Public NASA #AskNASA playlist; direct page inspection listed 22 videos during audit. Bounded metadata and individual-item behavior are established only by this run.",
+    },
+    {
         "id": "pinterest_pin",
         "url": "https://www.pinterest.com/pin/10825381462809760/",
         "expectedPlatform": "pinterest",
@@ -108,6 +126,12 @@ DEFAULT_CASES: list[dict[str, Any]] = [
         "url": "https://www.linkedin.com/posts/nasa_the-universe-is-calling-apply-to-be-a-nasa-activity-7170837163293532160-KxO-",
         "expectedPlatform": "linkedin",
         "reference": "Public NASA post candidate; signed-out availability is under test.",
+    },
+    {
+        "id": "linkedin_required_short",
+        "url": "https://lnkd.in/p/dgg5W8Af",
+        "expectedPlatform": "linkedin",
+        "reference": "Required exact LinkedIn short URL; canonical destination and media type are established only by guarded resolution and extractor output.",
     },
 ]
 
@@ -175,7 +199,124 @@ def looks_like_html(blob: bytes) -> bool:
     return prefix.startswith(HTML_PREFIXES) or b"<html" in prefix[:128]
 
 
-def magic_type(blob: bytes) -> str:
+ISO_FAMILIES = {"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}
+EBML_FAMILIES = {"matroska", "webm"}
+AVIF_BRANDS = {"avif", "avis"}
+HEIC_BRANDS = {"heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"}
+CONTAINER_PREFIX_BYTES = 64 * 1024
+
+
+def _clean_brand(value: bytes) -> str:
+    return value.decode("latin-1").replace("\x00", "").strip().lower()
+
+
+def _ebml_vint(data: bytes, offset: int, *, strip_marker: bool) -> tuple[int, int] | None:
+    if offset >= len(data):
+        return None
+    first = data[offset]
+    marker = 0x80
+    length = 1
+    while length <= 8 and not first & marker:
+        marker >>= 1
+        length += 1
+    end = offset + length
+    if length > 8 or marker == 0 or end > len(data):
+        return None
+    value = first & (marker - 1) if strip_marker else first
+    for byte in data[offset + 1:end]:
+        value = value * 256 + byte
+    if value > 2**53 - 1:
+        return None
+    if strip_marker and value == (1 << (7 * length)) - 1:
+        return None
+    return value, end
+
+
+def _ebml_doc_type(prefix: bytes) -> str | None:
+    if not prefix.startswith(b"\x1aE\xdf\xa3"):
+        return None
+    header = _ebml_vint(prefix, 4, strip_marker=True)
+    if header is None:
+        return None
+    size, offset = header
+    header_end = offset + size
+    if header_end > len(prefix):
+        return None
+    while offset < header_end:
+        identity = _ebml_vint(prefix, offset, strip_marker=False)
+        if identity is None:
+            return None
+        element_id, offset = identity
+        element_size = _ebml_vint(prefix, offset, strip_marker=True)
+        if element_size is None:
+            return None
+        size, offset = element_size
+        end = offset + size
+        if end > header_end:
+            return None
+        if element_id == 0x4282:
+            raw = prefix[offset:end]
+            if not 1 <= len(raw) <= 16 or any(byte != 0 and not 0x20 <= byte <= 0x7E for byte in raw):
+                return None
+            value = raw.decode("ascii").replace("\x00", "").strip().lower()
+            return value or None
+        offset = end
+    return None
+
+
+def _iso_brands(prefix: bytes) -> tuple[str | None, list[str]] | None:
+    offset = 0
+    for _ in range(32):
+        if offset + 8 > len(prefix):
+            return None
+        size = int.from_bytes(prefix[offset:offset + 4], "big")
+        box_type = prefix[offset + 4:offset + 8]
+        header_size = 8
+        if size == 1:
+            if offset + 16 > len(prefix):
+                return None
+            size = int.from_bytes(prefix[offset + 8:offset + 16], "big")
+            header_size = 16
+            if size > 2**53 - 1:
+                return None
+        elif size == 0:
+            if box_type != b"ftyp":
+                return None
+            size = len(prefix) - offset
+        if size < header_size or offset + size > len(prefix):
+            return None
+        if box_type == b"ftyp":
+            brand_start = offset + header_size
+            box_end = offset + size
+            if size < header_size + 8 or brand_start + 8 > box_end:
+                return None
+            major = _clean_brand(prefix[brand_start:brand_start + 4]) or None
+            compatible: list[str] = []
+            for cursor in range(brand_start + 8, box_end - 3, 4):
+                if len(compatible) >= 64:
+                    break
+                brand = _clean_brand(prefix[cursor:cursor + 4])
+                if brand:
+                    compatible.append(brand)
+            return major, compatible
+        offset += size
+    return None
+
+
+def container_hints(blob: bytes) -> dict[str, Any]:
+    """Read independent identity evidence only from bounded ISO/EBML boxes."""
+    prefix = blob[:CONTAINER_PREFIX_BYTES]
+    iso = _iso_brands(prefix)
+    return {
+        "isoBaseMedia": iso is not None,
+        "majorBrand": iso[0] if iso else None,
+        "compatibleBrands": iso[1] if iso else [],
+        "ebmlHeader": prefix.startswith(b"\x1aE\xdf\xa3"),
+        "ebmlDocType": _ebml_doc_type(prefix),
+    }
+
+
+def magic_type(blob: bytes, hints: dict[str, Any] | None = None) -> str:
     if blob.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
     if blob.startswith(b"\xff\xd8\xff"):
@@ -188,14 +329,17 @@ def magic_type(blob: bytes) -> str:
         return "bmp"
     if blob.startswith((b"II*\x00", b"MM\x00*")):
         return "tiff"
-    if len(blob) >= 12 and blob[4:8] == b"ftyp":
-        brands = {blob[8:12], *(blob[offset:offset + 4] for offset in range(16, len(blob) - 3, 4))}
-        if brands & {b"avif", b"avis"}:
+    hints = hints or container_hints(blob)
+    if hints["isoBaseMedia"]:
+        if hints.get("majorBrand") == "qt" or str(hints.get("majorBrand") or "").startswith("3gp"):
+            return "iso-base-media"
+        brands = {hints.get("majorBrand"), *(hints.get("compatibleBrands") or [])}
+        if brands & AVIF_BRANDS:
             return "avif"
-        if brands & {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs"}:
+        if brands & HEIC_BRANDS:
             return "heic"
         return "iso-base-media"
-    if blob.startswith(b"\x1aE\xdf\xa3"):
+    if hints["ebmlHeader"]:
         return "matroska/webm"
     if blob.startswith(b"OggS"):
         return "ogg"
@@ -206,47 +350,119 @@ def magic_type(blob: bytes) -> str:
     return "unknown"
 
 
-def mime_matches(actual: str, declared: str) -> bool:
+def _probe_families(probe: dict[str, Any]) -> set[str]:
+    return {part.strip() for part in str(probe.get("container") or "").split(",") if part.strip()}
+
+
+def mime_matches(
+    actual: str,
+    declared: str,
+    *,
+    probe: dict[str, Any] | None = None,
+    hints: dict[str, Any] | None = None,
+    media_type: str | None = None,
+) -> bool:
+    """Require coherent independent container, codec, MIME and selected-kind evidence."""
     actual = actual.lower()
     declared = declared.split(";", 1)[0].strip().lower()
-    if not declared or declared == "application/octet-stream":
+    if not declared or declared == "application/octet-stream" or not probe or not media_type:
         return False
-    if actual == "jpeg":
-        return declared in ("image/jpeg", "image/jpg")
-    if actual in ("png", "gif", "webp", "bmp", "tiff", "avif", "heic"):
-        return declared == f"image/{actual}"
-    if actual == "iso-base-media":
-        return declared.startswith(("video/", "audio/")) or declared in ("application/mp4", "video/mp4")
-    if actual == "matroska/webm":
-        return declared.startswith(("video/", "audio/")) or declared == "application/octet-stream"
-    if actual == "ogg":
-        return declared.startswith(("video/", "audio/")) or declared == "application/ogg"
-    if actual == "mpeg-audio":
-        return declared.startswith("audio/")
-    return False
-
-
-def inspected_mime_matches(declared: str, probe: dict[str, Any]) -> bool:
-    """Fail closed when magic bytes are unknown; never override a known mismatch."""
-    declared = declared.split(";", 1)[0].strip().lower()
     stream_types = set(probe.get("streamTypes") or [])
     codecs = set(probe.get("codecs") or [])
+    families = _probe_families(probe)
     image_mimes = {
-        "png": "image/png",
-        "mjpeg": "image/jpeg",
-        "gif": "image/gif",
-        "webp": "image/webp",
-        "bmp": "image/bmp",
-        "tiff": "image/tiff",
+        "png": "image/png", "jpeg": "image/jpeg", "gif": "image/gif",
+        "webp": "image/webp", "bmp": "image/bmp", "tiff": "image/tiff",
+        "avif": "image/avif", "heic": "image/heic",
     }
-    image_codecs = codecs & image_mimes.keys()
-    if len(codecs) == 1 and image_codecs:
-        return declared == image_mimes[next(iter(image_codecs))]
-    if stream_types == {"audio"}:
-        return declared.startswith("audio/")
-    if "video" in stream_types:
-        return declared.startswith("video/")
-    return False
+    if actual in image_mimes:
+        if media_type != "image" or declared != image_mimes[actual] or "video" not in stream_types or "audio" in stream_types:
+            return False
+        if actual in ("avif", "heic"):
+            if not hints or not hints.get("isoBaseMedia") or not hints.get("majorBrand") or not families & ISO_FAMILIES:
+                return False
+            brand = str(hints["majorBrand"]).lower()
+            if brand == "qt" or brand.startswith("3gp"):
+                return False
+            probe_brand = str(probe.get("majorBrand") or "").lower()
+            if probe_brand and probe_brand != brand:
+                return False
+            brands = {brand, *(str(value).lower() for value in hints.get("compatibleBrands") or [])}
+            if not brands & (AVIF_BRANDS if actual == "avif" else HEIC_BRANDS):
+                return False
+        expected_codec = {
+            "png": "png", "jpeg": "mjpeg", "gif": "gif", "webp": "webp",
+            "bmp": "bmp", "tiff": "tiff", "avif": "av1", "heic": "hevc",
+        }[actual]
+        if expected_codec not in codecs:
+            return False
+        allowed = {
+            "avif": ISO_FAMILIES, "heic": ISO_FAMILIES,
+            "png": {"png_pipe", "image2", "image2pipe"},
+            "jpeg": {"mjpeg", "jpeg_pipe", "image2", "image2pipe"},
+            "gif": {"gif", "image2", "image2pipe"},
+            "webp": {"webp_pipe", "image2", "image2pipe"},
+            "bmp": {"bmp_pipe", "image2", "image2pipe"},
+            "tiff": {"tiff_pipe", "image2", "image2pipe"},
+        }[actual]
+        return bool(families & allowed)
+    if media_type == "image" or actual in image_mimes:
+        return False
+    if media_type == "video":
+        kind_matches = "video" in stream_types and (declared.startswith("video/") or declared == "application/mp4")
+    elif media_type == "audio":
+        kind_matches = "audio" in stream_types and "video" not in stream_types and declared.startswith("audio/")
+    else:
+        return False
+    if not kind_matches:
+        return False
+
+    if actual == "iso-base-media":
+        if not hints or not hints.get("isoBaseMedia") or not hints.get("majorBrand") or not families & ISO_FAMILIES:
+            return False
+        brand = str(hints["majorBrand"]).lower()
+        probe_brand = str(probe.get("majorBrand") or "").lower()
+        if probe_brand and probe_brand != brand:
+            return False
+        if brand == "qt":
+            return declared == "video/quicktime"
+        if brand.startswith("3gp"):
+            return declared == "video/3gpp"
+        brands = {brand, *(hints.get("compatibleBrands") or [])}
+        if brands & AVIF_BRANDS or brands & HEIC_BRANDS:
+            return False
+        return declared in ("video/mp4", "audio/mp4", "application/mp4")
+    if actual == "matroska/webm":
+        if not hints or not hints.get("ebmlHeader") or not hints.get("ebmlDocType") or not families & EBML_FAMILIES:
+            return False
+        doc_type = str(hints["ebmlDocType"]).lower()
+        if doc_type == "webm":
+            return declared in ("video/webm", "audio/webm")
+        if doc_type == "matroska":
+            return declared in ("video/x-matroska", "audio/x-matroska")
+        return False
+    if actual == "ogg":
+        return "ogg" in families and declared in ("video/ogg", "audio/ogg")
+    if actual == "mpeg-audio":
+        return "mp3" in families and declared == "audio/mpeg"
+    if actual != "unknown" or len(families) != 1:
+        return False
+    probe_only_mimes = {
+        "flv": "video/x-flv", "mpegts": "video/mp2t", "avi": "video/x-msvideo",
+        "mp3": "audio/mpeg", "wav": "audio/wav", "flac": "audio/flac", "aac": "audio/aac",
+    }
+    return declared == probe_only_mimes.get(next(iter(families)))
+
+
+def inspected_mime_matches(
+    declared: str,
+    probe: dict[str, Any],
+    *,
+    actual: str = "unknown",
+    hints: dict[str, Any] | None = None,
+    media_type: str | None = None,
+) -> bool:
+    return mime_matches(actual, declared, probe=probe, hints=hints, media_type=media_type)
 
 
 def probe_file(ffprobe: str, path: Path) -> dict[str, Any]:
@@ -275,6 +491,7 @@ def probe_file(ffprobe: str, path: Path) -> dict[str, Any]:
     return {
         "ok": bool(fmt.get("format_name")) and bool(streams),
         "container": fmt.get("format_name"),
+        "majorBrand": (fmt.get("tags") or {}).get("major_brand"),
         "formatLongName": fmt.get("format_long_name"),
         "durationSeconds": duration_seconds,
         "sizeBytes": int(fmt.get("size") or path.stat().st_size),
@@ -439,13 +656,15 @@ def verify_download(
 
     stored_size = stored.stat().st_size
     with stored.open("rb") as handle:
-        stored_prefix = handle.read(256)
+        stored_prefix = handle.read(CONTAINER_PREFIX_BYTES)
+    stored_hints = container_hints(stored_prefix)
     stored_hash = sha256_file(stored)
     result["stored"] = {
         "exists": True,
         "byteSize": stored_size,
         "sha256": stored_hash,
-        "magicType": magic_type(stored_prefix),
+        "magicType": magic_type(stored_prefix, stored_hints),
+        "containerHints": stored_hints,
         "isHtml": looks_like_html(stored_prefix),
     }
     result["checks"]["storedNonempty"] = stored_size > 0
@@ -454,13 +673,15 @@ def verify_download(
 
     status, headers, delivered = client.call("GET", f"/api/v1/jobs/{job_id}/file", token=token, timeout=180)
     delivered_hash = hashlib.sha256(delivered).hexdigest()
+    delivered_hints = container_hints(delivered)
     result["endpoint"] = {
         "httpStatus": status,
         "byteSize": len(delivered),
         "sha256": delivered_hash,
         "contentType": headers.get("content-type"),
         "contentDispositionPresent": bool(headers.get("content-disposition")),
-        "magicType": magic_type(delivered[:256]),
+        "magicType": magic_type(delivered, delivered_hints),
+        "containerHints": delivered_hints,
         "isHtml": looks_like_html(delivered),
     }
     result["checks"]["endpointHttp200"] = status == 200
@@ -484,6 +705,7 @@ def verify_download(
     result["actualFileType"] = {
         "magic": result["endpoint"]["magicType"],
         "container": delivered_probe.get("container"),
+        "containerHints": delivered_hints,
         "codecs": delivered_probe.get("codecs"),
         "streamTypes": delivered_probe.get("streamTypes"),
     }
@@ -491,15 +713,23 @@ def verify_download(
     result["durationSeconds"] = delivered_probe.get("durationSeconds")
     declared_mime = headers.get("content-type") or str(row.get("mime_type") or "")
     magic = str(result["endpoint"]["magicType"])
-    # A known signature is authoritative. Probe-based matching is only a
-    # fallback for formats without a signature above, never an override that
-    # can turn PNG-as-JPEG or another explicit mismatch back into a pass.
-    mime_ok = mime_matches(magic, declared_mime)
-    if magic == "unknown":
-        mime_ok = inspected_mime_matches(declared_mime, delivered_probe)
-    result["checks"]["mimeMatchesInspectedMedia"] = mime_ok
+    job = full_job.get("job") if isinstance(full_job, dict) else None
+    job = job if isinstance(job, dict) else {}
+    selected = job.get("selectedFormat") if isinstance(job.get("selectedFormat"), dict) else {}
+    media = job.get("media") if isinstance(job.get("media"), dict) else {}
+    media_type = selected.get("kind") or media.get("kind")
+    # Magic, ffprobe family, independent brand/DocType, codecs, MIME and the
+    # selected kind must agree. Unknown containers never fall back to broad
+    # audio/* or video/* acceptance.
+    result["checks"]["mimeMatchesInspectedMedia"] = mime_matches(
+        magic,
+        declared_mime,
+        probe=delivered_probe,
+        hints=delivered_hints,
+        media_type=media_type,
+    )
     result["declaredMimeType"] = declared_mime
-    result["apiFile"] = (full_job.get("job") or {}).get("file") if isinstance(full_job, dict) else None
+    result["apiFile"] = job.get("file")
     api_file = result["apiFile"] if isinstance(result["apiFile"], dict) else {}
     api_info = api_file.get("info") if isinstance(api_file.get("info"), dict) else {}
     result["checks"]["apiOutputVerified"] = api_info.get("verified") is True

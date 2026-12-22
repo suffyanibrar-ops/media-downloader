@@ -23,7 +23,6 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from .errors import ErrorCode, MediaError
 
 ALLOWED_SCHEMES = {"http", "https"}
-ALLOWED_PORTS = {None, 80, 443}
 MAX_URL_LENGTH = 2048
 MAX_REDIRECT_HOPS = 5
 _SPECIAL_USE_NETS = [
@@ -152,12 +151,16 @@ def check_url(raw: str, *, resolve_dns: bool = True) -> CheckedUrl:
         port = parts.port
     except ValueError as exc:
         raise MediaError(ErrorCode.INVALID_URL, detail=f"invalid port: {exc}") from exc
-    if port not in ALLOWED_PORTS:
-        raise MediaError(ErrorCode.BLOCKED_HOST, detail=f"port not allowed: {port}")
+    scheme_default_port = 443 if scheme == "https" else 80
+    if port is not None and port != scheme_default_port:
+        raise MediaError(
+            ErrorCode.BLOCKED_HOST,
+            detail=f"port {port} is not the default for {scheme}",
+        )
 
     # IP literals are always rejected; DNS resolution is optional so the caller can
     # check the host allowlist before any lookup happens.
-    assert_public_host(host, port or (443 if scheme == "https" else 80), resolve=resolve_dns)
+    assert_public_host(host, port or scheme_default_port, resolve=resolve_dns)
 
     netloc = host if port is None else f"{host}:{port}"
     rebuilt = urlunsplit((scheme, netloc, parts.path or "/", parts.query, ""))

@@ -13,7 +13,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { chromium } from "@playwright/test";
-import { contentDispositionFilename, magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
+import { contentDispositionFilename, containerHints, magicType, mimeMatchesInspected } from "./browser-media-checks.mjs";
+import { selectGalleryItem } from "./browser-gallery-selection.mjs";
 import {
   classifyCaughtError, classifyFailedChecks, classifyTerminalCode, displayedErrorCode, itemErrorCode,
 } from "./browser-case-classification.mjs";
@@ -266,10 +267,11 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
   }
   const output = execFileSync(ffprobe, [
     "-v", "error",
-    "-show_entries", "format=format_name,size,duration:stream=codec_type,codec_name,width,height",
+    "-show_entries", "format=format_name,size,duration:format_tags=major_brand:stream=codec_type,codec_name,width,height",
     "-of", "json", filePath,
   ], { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
-  return { kind: "media", magicType: magicType(bytes), ...JSON.parse(output) };
+  const hints = containerHints(bytes);
+  return { kind: "media", magicType: magicType(bytes, hints), containerHints: hints, ...JSON.parse(output) };
 }
 
 function downloadLengthsConsistent(responses, byteSize) {
@@ -365,7 +367,7 @@ function summarizeApiCalls(calls) {
 function compactBrowserResult(result) {
   const keys = [
     "caseId", "result", "classification", "apiJobId", "browserJobId", "expectedFormatId", "selectedUiFormatId", "requestedFormatId",
-    "formatComparison", "apiComparison", "selectedItemIndex", "selectedMediaType", "suggestedFilename", "endpointFileName",
+    "formatComparison", "apiComparison", "selectedItemIndex", "selectedItemPosition", "selectedMediaType", "suggestedFilename", "endpointFileName",
     "byteSize", "sha256", "sha256MatchesApi", "stage", "failureStage",
     "uiExtractionOutcome", "uiJobStatus", "uiErrorCode", "uiExtractionProvider", "uiMediaType",
     "uiCanonicalUrl", "apiExtractionResult", "apiDownloadResult", "temporaryFileDeleted",
@@ -601,7 +603,7 @@ try {
         const observedCode = terminalSnapshot?.error?.code ?? result.uiErrorCode
           ?? displayedErrorCode(extraction.text) ?? displayedApiCode;
         if (terminalSnapshot) result.uiJobStatus = terminalSnapshot.status ?? "failed";
-        const terminal = classifyTerminalCode(observedCode);
+        const terminal = classifyTerminalCode(observedCode, { stage: "uiExtractionTerminal", apiDelivered });
         const contentUnavailable = extraction.outcome === "no_formats" || terminal?.result === "not_deliverable";
         if (terminal) {
           result.uiErrorCode = terminal.code;
@@ -611,7 +613,7 @@ try {
           result.result = contentUnavailable ? "not_deliverable" : "failed";
           result.classification = contentUnavailable
             ? "content_or_provider_unavailable"
-            : (apiDelivered ? "application_defect" : "unclassified");
+            : (apiDelivered ? "api_ui_outcome_conflict" : "unclassified");
         }
         result.stage = "uiExtractionTerminal";
         result.failureReason = apiDelivered
@@ -626,21 +628,21 @@ try {
       result.stage = "selectingFormat";
       evidence.mediaText = (await page.locator('section[aria-label="Extracted media"]').innerText().catch(() => "")).slice(0, 12_000);
       evidence.formatText = (await page.locator("#format-panel").innerText().catch(() => "")).slice(0, 12_000);
-      const itemIndex = item.selectedFormat?.itemIndex;
-      const activeItemIndex = Number.isInteger(itemIndex) ? itemIndex : (uiItems.length > 0 ? 0 : null);
-      result.selectedItemIndex = activeItemIndex;
-      if (activeItemIndex !== null && (Number.isInteger(itemIndex) || uiItems.length > 0)) {
-        const galleryTab = page.locator(`#gallery-tab-${activeItemIndex}`);
-        if (await galleryTab.count() !== 1) throw new Error(`Gallery tab ${activeItemIndex} was not rendered exactly once`);
+      const requestedSourceIndex = item.selectedFormat?.itemIndex;
+      const gallery = selectGalleryItem(uiItems, Number.isInteger(requestedSourceIndex) ? requestedSourceIndex : null);
+      const activeItemIndex = gallery.position;
+      result.selectedItemIndex = gallery.sourceIndex;
+      result.selectedItemPosition = activeItemIndex;
+      if (activeItemIndex !== null) {
+        const galleryTab = page.locator(`#gallery-tab-${gallery.sourceIndex}`);
+        if (await galleryTab.count() !== 1) throw new Error(`Gallery tab for source item ${gallery.sourceIndex} (position ${activeItemIndex}) was not rendered exactly once`);
         await galleryTab.click();
         result.checks.selectedItemMatched = await galleryTab.getAttribute("aria-selected") === "true";
-        if (!result.checks.selectedItemMatched) throw new Error(`Gallery tab ${activeItemIndex} did not become selected`);
+        if (!result.checks.selectedItemMatched) throw new Error(`Gallery tab for source item ${gallery.sourceIndex} did not become selected`);
       } else {
         result.checks.selectedItemMatched = true;
       }
-      const itemFormats = activeItemIndex !== null && uiItems.length > 0
-        ? uiItems[activeItemIndex]?.formats ?? []
-        : uiFormats;
+      const itemFormats = gallery.item ? gallery.item.formats ?? [] : uiFormats;
       const apiFormatId = item.selectedFormat?.id;
       const apiFormat = itemFormats.find((format) => format.id === apiFormatId);
       if (apiFormatId && !apiFormat) throw new Error(`UI job no longer offers expected format ${apiFormatId}`);
@@ -692,7 +694,10 @@ try {
         await Promise.allSettled(responsePromises);
         const terminal = [...jobSnapshots].reverse().find((snapshot) => snapshot.error?.code);
         const terminalCode = terminal?.error?.code ?? result.uiErrorCode ?? displayedErrorCode(completion.text);
-        const classified = classifyTerminalCode(terminalCode);
+        const classified = classifyTerminalCode(terminalCode, {
+          stage: "uiDownloadTerminal",
+          apiDelivered: item.downloadResult === "success",
+        });
         if (classified) {
           result.uiErrorCode = classified.code;
           result.uiJobStatus = terminal?.status ?? "failed";
@@ -805,7 +810,10 @@ try {
       }
     } catch (error) {
       result.result = "failed";
-      result.classification = classifyCaughtError(result.stage, result.classification);
+      result.classification = classifyCaughtError(result.stage, result.classification, {
+        apiDelivered: item.downloadResult === "success",
+        uiCompleted: result.checks.uiCompleted === true,
+      });
       result.failureStage = result.stage;
       result.failureReason = (error instanceof Error ? error.message : String(error)).slice(0, 1200);
       const errorEvidence = error instanceof Error ? error.stack : String(error);

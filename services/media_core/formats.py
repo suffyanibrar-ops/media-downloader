@@ -144,6 +144,16 @@ def _codec_label(fmt: dict[str, Any] | None) -> str:
     return " / ".join(parts)
 
 
+def _source_container_label(fmt: dict[str, Any], container: str) -> str:
+    return "type verified after download" if fmt.get("extIsGuess") else container.upper()
+
+
+def _source_note(fmt: dict[str, Any], note: str) -> str:
+    if fmt.get("extIsGuess"):
+        return note + " Container and MIME are verified from the downloaded bytes."
+    return note
+
+
 def _best_audio(audios: list[dict[str, Any]], family: str) -> dict[str, Any] | None:
     def score(fmt: dict[str, Any]) -> tuple[int, float]:
         ext = str(fmt.get("ext") or "").lower()
@@ -217,14 +227,19 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
             width, height = _int(fmt.get("width")), _int(fmt.get("height"))
             size, approx = _size(fmt)
             resolution = f"{width} × {height}" if width and height else "Source resolution"
-            ext = str(fmt.get("ext") or "jpg").upper()
-            label = f"{resolution} · {ext}" + (f" · {human_size(size)}" if size else "")
+            ext = str(fmt.get("ext") or "jpg").lower()
+            ext_is_guess = bool(fmt.get("extIsGuess"))
+            container_label = "type verified after download" if ext_is_guess else ext.upper()
+            label = f"{resolution} · {container_label}" + (f" · {human_size(size)}" if size else "")
+            note = "Original image bytes as published by the source."
+            if ext_is_guess:
+                note += " Container and MIME are verified from the downloaded bytes."
             add(
                 {
                     "id": f"{prefix}img-{fmt_id}",
                     "label": label,
                     "kind": "image",
-                    "container": ext.lower(),
+                    "container": ext,
                     "selector": fmt_id,
                     "width": width,
                     "height": height,
@@ -235,7 +250,7 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
                     "requiresMerge": False,
                     "requiresTranscode": False,
                     "convertTo": None,
-                    "note": "Original image bytes as published by the source.",
+                    "note": note,
                     "labelKind": "source",
                 }
             )
@@ -344,12 +359,13 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
                 "requiresTranscode": False,
                 "convertTo": None,
                 "labelKind": "source",
-                "note": (
+                "note": _source_note(
+                    best_video,
                     "Selected video and audio streams merged with FFmpeg using stream copy (no re-encode)."
                     if best_audio
                     else "Single pre-muxed file — no merging or conversion needed."
                     if best_video in muxed
-                    else "Video-only stream as provided by the source."
+                    else "Video-only stream as provided by the source.",
                 ),
             }
         )
@@ -379,7 +395,7 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
         add(
             {
                 "id": f"{prefix}v{height}",
-                "label": f"{height}p{f' {fps}fps' if fps and fps > 30 else ''} · {container.upper()}" + (" · video + audio merged" if paired_audio else " · video only"),
+                "label": f"{height}p{f' {fps}fps' if fps and fps > 30 else ''} · {_source_container_label(fmt, container)}" + (" · video + audio merged" if paired_audio else " · video only"),
                 "kind": "video",
                 "container": container,
                 "selector": selector,
@@ -393,7 +409,12 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
                 "requiresTranscode": False,
                 "convertTo": None,
                 "labelKind": "source",
-                "note": "Separate video and audio streams merged with FFmpeg using stream copy (no re-encode)." if paired_audio else "Video-only stream as provided by the source.",
+                "note": _source_note(
+                    fmt,
+                    "Separate video and audio streams merged with FFmpeg using stream copy (no re-encode)."
+                    if paired_audio
+                    else "Video-only stream as provided by the source.",
+                ),
             }
         )
 
@@ -403,10 +424,11 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
         fmt_id = str(fmt.get("format_id"))
         ext = str(fmt.get("ext") or "mp4")
         size, approx = _size(fmt)
+        container_label = _source_container_label(fmt, ext)
         add(
             {
                 "id": f"{prefix}p{fmt_id}",
-                "label": f"{height}p · {ext.upper()} · one file" if height else f"{ext.upper()} · one file",
+                "label": f"{height}p · {container_label} · one file" if height else f"{container_label} · one file",
                 "kind": "video",
                 "container": ext,
                 "selector": fmt_id,
@@ -420,7 +442,7 @@ def build_formats(info: dict[str, Any], settings: Settings, *, item_index: int |
                 "requiresTranscode": False,
                 "convertTo": None,
                 "labelKind": "source",
-                "note": "Single pre-muxed file — no merging or conversion needed.",
+                "note": _source_note(fmt, "Single pre-muxed file — no merging or conversion needed."),
             }
         )
 

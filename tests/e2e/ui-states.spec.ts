@@ -1,3 +1,5 @@
+import fs from "node:fs/promises";
+
 import { expect, test, type Page } from "@playwright/test";
 
 /**
@@ -10,6 +12,8 @@ import { expect, test, type Page } from "@playwright/test";
 const JOB_ID = "11111111-2222-3333-4444-555555555555";
 const TOKEN = "fixture-job-token";
 const SOURCE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
+const GIF_SOURCE_URL = "https://www.linkedin.com/feed/update/urn:li:activity:7215634000000000000/";
+const GIF_BYTES = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
 
 type Format = {
   id: string;
@@ -100,9 +104,66 @@ const MEDIA = {
   items: [],
 };
 
+const GIF_MEDIA = {
+  ...MEDIA,
+  platform: "linkedin",
+  platformLabel: "LinkedIn",
+  sourceUrl: GIF_SOURCE_URL,
+  webpageUrl: GIF_SOURCE_URL,
+  extractor: "OpenGraph",
+  urlKind: "post",
+  kind: "image",
+  title: "Extensionless animation",
+  description: null,
+  creator: null,
+  durationSeconds: null,
+  formats: [
+    {
+      id: "img-og-0",
+      label: "Source resolution · type verified after download",
+      kind: "image",
+      container: "jpg",
+      width: null,
+      height: null,
+      sizeBytes: GIF_BYTES.length,
+      sizeIsEstimate: false,
+      requiresMerge: false,
+      requiresTranscode: false,
+      labelKind: "source",
+      note: "Container and MIME are verified from the downloaded bytes.",
+    },
+  ],
+};
+
+const GIF_FILE = {
+  name: "Extensionless_animation.gif",
+  sizeBytes: GIF_BYTES.length,
+  mimeType: "image/gif",
+  info: {
+    verified: true,
+    container: "gif",
+    detectedContainer: "gif",
+    majorBrand: null,
+    compatibleBrands: [],
+    ebmlDocType: null,
+    sizeBytes: GIF_BYTES.length,
+    durationSeconds: 0.1,
+    hasVideo: true,
+    hasAudio: false,
+    videoCodec: "gif",
+    audioCodec: null,
+    width: 1,
+    height: 1,
+  },
+};
+
 type Phase = "extracting" | "ready" | "downloading" | "completed";
 
-async function stubApi(page: Page, options: { failWith?: { code: string; message: string } } = {}) {
+async function stubApi(
+  page: Page,
+  options: { failWith?: { code: string; message: string }; gif?: boolean } = {},
+) {
+  const media = options.gif ? GIF_MEDIA : MEDIA;
   let phase: Phase = "extracting";
   let extractingPolls = 0;
   let downloadingPolls = 0;
@@ -111,8 +172,8 @@ async function stubApi(page: Page, options: { failWith?: { code: string; message
     id: JOB_ID,
     status: phase,
     stage: null,
-    platform: "youtube",
-    sourceUrl: SOURCE_URL,
+    platform: options.gif ? "linkedin" : "youtube",
+    sourceUrl: options.gif ? GIF_SOURCE_URL : SOURCE_URL,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
@@ -184,13 +245,14 @@ async function stubApi(page: Page, options: { failWith?: { code: string; message
       extractingPolls += 1;
       if (extractingPolls >= 2) phase = "ready";
       return route.fulfill({
-        json: progressBody({ status: phase, stage: "Reading page metadata" }),
+        json: progressBody({ status: phase, stage: "Reading page metadata", media })
       });
     }
     if (phase === "ready") {
       return route.fulfill({
         json: progressBody({
           status: "ready",
+          media,
           progress: { stage: "ready", percent: 100, indeterminate: false, detail: "Metadata extracted" },
         }),
       });
@@ -218,6 +280,9 @@ async function stubApi(page: Page, options: { failWith?: { code: string; message
     return route.fulfill({
       json: progressBody({
         status: "completed",
+        media: options.gif ? GIF_MEDIA : MEDIA,
+        selectedFormat: options.gif ? GIF_MEDIA.formats[0] : null,
+        file: options.gif ? GIF_FILE : null,
         progress: { stage: "completed", percent: 100, indeterminate: false, detail: "File ready" },
       }),
     });
@@ -225,7 +290,16 @@ async function stubApi(page: Page, options: { failWith?: { code: string; message
 
   await page.route(`**/api/v1/jobs/${JOB_ID}/download`, (route) => {
     phase = "downloading";
-    return route.fulfill({ status: 202, json: { ok: true, job: baseJob() } });
+    return route.fulfill({
+      status: 202,
+      json: {
+        ok: true,
+        job: baseJob({
+          media,
+          selectedFormat: options.gif ? GIF_MEDIA.formats[0] : null,
+        }),
+      },
+    });
   });
 
   await page.route(`**/api/v1/jobs/${JOB_ID}`, (route) => {
@@ -238,14 +312,19 @@ async function stubApi(page: Page, options: { failWith?: { code: string; message
           ok: true,
           job: baseJob({
             status: "completed",
-            media: MEDIA,
-            file: {
+            media,
+            selectedFormat: options.gif ? GIF_MEDIA.formats[0] : null,
+            file: options.gif ? GIF_FILE : {
               name: "Fixture_video_title_720p.mp4",
               sizeBytes: 11_800_000,
               mimeType: "video/mp4",
               info: {
                 verified: true,
                 container: "mov,mp4,m4a,3gp,3g2,mj2",
+                detectedContainer: "mp4",
+                majorBrand: "isom",
+                compatibleBrands: ["isom", "iso2", "avc1", "mp41"],
+                ebmlDocType: null,
                 sizeBytes: 11_800_000,
                 durationSeconds: 212.4,
                 hasVideo: true,
@@ -260,16 +339,30 @@ async function stubApi(page: Page, options: { failWith?: { code: string; message
         },
       });
     }
-    return route.fulfill({ json: { ok: true, job: baseJob({ status: phase, media: MEDIA }) } });
+    return route.fulfill({ json: { ok: true, job: baseJob({ status: phase, media }) } });
   });
+
+  if (options.gif) {
+    await page.route(`**/api/v1/jobs/${JOB_ID}/file?token=${TOKEN}`, async (route) => {
+      const headers = {
+        "Content-Type": "image/gif",
+        "Content-Disposition": "attachment; filename=\"Extensionless_animation.gif\"",
+        "Content-Length": String(GIF_BYTES.length),
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (route.request().method() === "HEAD") {
+        return route.fulfill({ status: 200, headers, body: "" });
+      }
+      return route.fulfill({ status: 200, headers, body: GIF_BYTES });
+    });
+  }
 }
 
-async function reachReady(page: Page) {
+async function reachReady(page: Page, sourceUrl = SOURCE_URL) {
   await page.goto("/");
-  await page.getByLabel("Media link").fill(SOURCE_URL);
+  await page.getByLabel("Media link").fill(sourceUrl);
   await page.getByRole("button", { name: "Get formats" }).click();
   await expect(page.getByText("Available formats")).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText("Fixture video title")).toBeVisible();
 }
 
 test.describe("downloader UI states (stubbed job API)", () => {
@@ -322,6 +415,51 @@ test.describe("downloader UI states (stubbed job API)", () => {
     await expect(page.getByText("h264")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
+  });
+
+  test("keeps an extensionless GIF honest from offer through delivery", async ({ page }) => {
+    test.setTimeout(90_000);
+    await stubApi(page, { gif: true });
+    await reachReady(page, GIF_SOURCE_URL);
+
+    await expect(page.getByText("Extensionless animation", { exact: true })).toBeVisible();
+    await expect(page.getByRole("radiogroup", { name: "Format" })).toBeVisible();
+    await expect(page.getByRole("radio", { name: /Source resolution/ })).toContainText(
+      "type verified after download",
+    );
+    await expect(page.getByRole("radio", { name: /JPG|JPEG/ })).toHaveCount(0);
+    await page.getByRole("button", { name: /^Download/ }).click();
+    await expect(page.getByText("Your file is ready")).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText("Extensionless_animation.gif", { exact: false })).toBeVisible();
+    await expect(page.getByText("Verified with ffprobe", { exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "File details" }).click();
+    const dialog = page.getByRole("dialog");
+    const detectedRow = dialog.locator("dl > div").filter({ hasText: "detectedContainer" });
+    await expect(detectedRow.locator("dd")).toHaveText("gif");
+    const codecRow = dialog.locator("dl > div").filter({ hasText: "videoCodec" });
+    await expect(codecRow.locator("dd")).toHaveText("gif");
+    await page.keyboard.press("Escape");
+
+    const head = await page.evaluate(async (url) => {
+      const response = await fetch(url, { method: "HEAD" });
+      return {
+        status: response.status,
+        mimeType: response.headers.get("content-type"),
+        disposition: response.headers.get("content-disposition"),
+      };
+    }, `/api/v1/jobs/${JOB_ID}/file?token=${TOKEN}`);
+    expect(head.status).toBe(200);
+    expect(head.mimeType).toBe("image/gif");
+    expect(head.disposition).toContain("Extensionless_animation.gif");
+
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByRole("link", { name: "Save file" }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe("Extensionless_animation.gif");
+    const downloadedPath = await download.path();
+    expect(downloadedPath).not.toBeNull();
+    expect(await fs.readFile(downloadedPath!)).toEqual(GIF_BYTES);
   });
 
   test("surfaces an honest error when extraction fails", async ({ page }) => {

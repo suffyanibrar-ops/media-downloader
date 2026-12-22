@@ -35,6 +35,43 @@ describe("platform detection", () => {
   });
 });
 
+describe("browser-deferred host authorization", () => {
+  const browserOptions = { deferHostAuthorization: true } as const;
+
+  it("lets an unlisted public host reach the authoritative API", () => {
+    expect(validateMediaUrl("https://vimeo.com/123456789")).toMatchObject({
+      ok: false,
+      code: "UNSUPPORTED_PLATFORM",
+    });
+    expect(validateMediaUrl("https://media.example.org/watch?id=42", [], browserOptions)).toMatchObject({
+      ok: true,
+      value: {
+        platform: "generic",
+        normalizedUrl: "https://media.example.org/watch?id=42",
+      },
+    });
+  });
+
+  it("still rejects credential, IP, localhost and port ambiguity locally", () => {
+    for (const raw of [
+      "https://user:secret@media.example.org@evil.test/watch",
+      "http://127.0.0.1:3000/internal",
+      "http://[::1]/internal",
+      "https://localhost/internal",
+      "https://media.example.org:8443/watch",
+    ]) {
+      expect(validateMediaUrl(raw, [], browserOptions).ok).toBe(false);
+    }
+  });
+
+  it("does not relax validation for recognized platforms", () => {
+    expect(validateMediaUrl("https://www.youtube.com/", [], browserOptions)).toMatchObject({
+      ok: false,
+      code: "UNSUPPORTED_CONTENT",
+    });
+  });
+});
+
 describe("URL normalization", () => {
   it("normalizes every supported YouTube form to a watch URL", () => {
     const expected = "https://www.youtube.com/watch?v=abcdefghijk";
@@ -159,6 +196,18 @@ describe("URL normalization", () => {
     });
   });
 
+  it("preserves the complete validated query for opt-in generic media", () => {
+    expect(
+      validateMediaUrl("https://media.example.com/watch/123?video=abc&utm_source=share", ["media.example.com"]),
+    ).toMatchObject({
+      ok: true,
+      value: {
+        platform: "generic",
+        normalizedUrl: "https://media.example.com/watch/123?video=abc&utm_source=share",
+      },
+    });
+  });
+
   it("normalizes Pinterest Pins across regional hosts", () => {
     expect(normalized("https://www.pinterest.com/pin/123456789012345678/")).toBe(
       "https://www.pinterest.com/pin/123456789012345678/",
@@ -193,6 +242,10 @@ describe("rejection of unsafe or unsupported input", () => {
     ["http://[::1]:3000/", "BLOCKED_HOST"],
     ["http://localhost:3000/", "BLOCKED_HOST"],
     ["https://www.youtube.com:8443/watch?v=abcdefghijk", "BLOCKED_HOST"],
+    ["http://www.youtube.com:443/watch?v=abcdefghijk", "BLOCKED_HOST"],
+    ["https://www.youtube.com:80/watch?v=abcdefghijk", "BLOCKED_HOST"],
+    ["http://media.example.com:443/watch/123", "BLOCKED_HOST"],
+    ["https://media.example.com:80/watch/123", "BLOCKED_HOST"],
     ["http://metadata.google.internal/computeMetadata/v1/", "BLOCKED_HOST"],
     ["https://www.youtube.com.evil.com/watch?v=abcdefghijk", "UNSUPPORTED_PLATFORM"],
     ["https://vimeo.com/123456789", "UNSUPPORTED_PLATFORM"],

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { and, count, eq, gt, inArray, lt, sql } from "drizzle-orm";
+import { and, count, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -29,6 +29,7 @@ export type JobStatus = (typeof JOB_STATUSES)[number];
 export const ACTIVE_STATUSES: JobStatus[] = ["queued", "extracting", "ready", "downloading", "processing"];
 const TERMINAL_STATUSES: JobStatus[] = ["completed", "failed", "cancelled", "expired"];
 const RUNNING_STATUSES: JobStatus[] = ["extracting", "downloading", "processing"];
+const CLEANABLE_STATUSES: JobStatus[] = ["failed", "cancelled", "expired"];
 const JOB_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export function isJobId(value: string): boolean {
@@ -287,6 +288,64 @@ export async function getJobRow(jobId: string): Promise<MediaJobRow | null> {
   return rows[0] ?? null;
 }
 
+function hasResidualMetadata(row: MediaJobRow): boolean {
+  return [
+    row.media, row.selectedFormat, row.progress, row.errorDetail, row.fileName,
+    row.storedPath, row.fileSize, row.mimeType, row.outputInfo, row.stage, row.nextAttemptAt,
+  ].some((value) => value !== null && value !== undefined) ||
+    row.sourceUrl !== "(removed)" || row.normalizedUrl !== "(removed)";
+}
+
+/**
+ * Remove files and redact one fenced terminal job. A retained worker ID means
+ * cancellation has not been acknowledged yet, so neither DELETE nor the
+ * scheduled sweep may delete files under a running engine.
+ */
+export async function cleanupTerminalJob(
+  jobId: string,
+): Promise<{ row: MediaJobRow | null; cleaned: boolean }> {
+  const existing = await getJobRow(jobId);
+  if (!existing) return { row: null, cleaned: false };
+  if (!CLEANABLE_STATUSES.includes(existing.status as JobStatus) || existing.workerId) {
+    return { row: existing, cleaned: false };
+  }
+
+  const needsRedaction = !existing.cleanedAt || hasResidualMetadata(existing);
+  await removeJobFiles(jobId);
+  if (!needsRedaction) return { row: existing, cleaned: false };
+
+  const now = new Date();
+  const [updated] = await db
+    .update(mediaJobs)
+    .set({
+      stage: null,
+      media: null,
+      selectedFormat: null,
+      progress: null,
+      errorDetail: null,
+      fileName: null,
+      storedPath: null,
+      fileSize: null,
+      mimeType: null,
+      outputInfo: null,
+      workerId: null,
+      nextAttemptAt: null,
+      sourceUrl: "(removed)",
+      normalizedUrl: "(removed)",
+      cleanedAt: existing.cleanedAt ?? now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(mediaJobs.id, jobId),
+        inArray(mediaJobs.status, CLEANABLE_STATUSES),
+        isNull(mediaJobs.workerId),
+      ),
+    )
+    .returning();
+  return { row: updated ?? await getJobRow(jobId), cleaned: Boolean(updated) };
+}
+
 /** Fetch a job and verify the per-job bearer token. */
 export async function getAuthorizedJob(jobId: string, token: string | null): Promise<MediaJobRow> {
   const row = await getJobRow(jobId);
@@ -402,6 +461,7 @@ export async function cancelJob(job: MediaJobRow): Promise<MediaJobRow> {
   }
 
   const now = new Date();
+  const retainsWorker = RUNNING_STATUSES.includes(job.status as JobStatus) && Boolean(job.workerId);
   const [row] = await db
     .update(mediaJobs)
     .set({
@@ -410,7 +470,9 @@ export async function cancelJob(job: MediaJobRow): Promise<MediaJobRow> {
       cancelledAt: now,
       errorCode: ErrorCode.JOB_CANCELLED,
       errorMessage: "This job was cancelled.",
-      workerId: null,
+      // Keep the owner until its engine exits and recordFailure acknowledges
+      // cancellation. This fences scheduled file deletion during the race.
+      workerId: retainsWorker ? job.workerId : null,
       updatedAt: now,
     })
     .where(

@@ -112,8 +112,10 @@ export function Downloader({
 
   const applyUrl = React.useCallback((value: string) => {
     setUrl(value);
-    const result = validateMediaUrl(value);
-    setDetected(result.ok ? result.value.platform : null);
+    const result = validateMediaUrl(value, [], { deferHostAuthorization: true });
+    // A deferred generic host is not recognised or authorized until the API
+    // responds; do not display a false platform badge while typing.
+    setDetected(result.ok && result.value.platform !== "generic" ? result.value.platform : null);
     setFieldError(result.ok || !value.trim() ? null : result.message);
   }, []);
 
@@ -124,7 +126,7 @@ export function Downloader({
 
   const submitUrl = React.useCallback(
     async (raw: string) => {
-      const result = validateMediaUrl(raw);
+      const result = validateMediaUrl(raw, [], { deferHostAuthorization: true });
       if (!result.ok) {
         setFieldError(result.message);
         inputRef.current?.focus();
@@ -284,8 +286,10 @@ export function Downloader({
       applyUrl(text.trim());
       setPasted(true);
       window.setTimeout(() => setPasted(false), 1600);
-      const result = validateMediaUrl(text.trim());
-      if (result.ok) toast.success(`${result.value.platformLabel} link detected`);
+      const result = validateMediaUrl(text.trim(), [], { deferHostAuthorization: true });
+      if (result.ok && result.value.platform !== "generic") {
+        toast.success(`${result.value.platformLabel} link detected`);
+      }
     } catch {
       toast.error("Clipboard access was blocked by the browser. Paste with Ctrl/⌘ + V instead.");
     }

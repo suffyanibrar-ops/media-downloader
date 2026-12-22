@@ -8,10 +8,9 @@ import {
 } from "@/server/http";
 import {
   cancelJob,
+  cleanupTerminalJob,
   getAuthorizedJob,
-  removeJobFiles,
   toJobDto,
-  updateJob,
 } from "@/server/jobs";
 
 export const dynamic = "force-dynamic";
@@ -38,22 +37,16 @@ export async function DELETE(request: Request, context: Context) {
   try {
     const { jobId } = await context.params;
     const row = await getAuthorizedJob(jobId, jobTokenFromRequest(request));
-    const previousStatus = row.status;
-    const cancelled = await cancelJob(row);
-
-    // A ready job has no worker attached: clean its directory immediately.
-    // Active jobs are cleaned by the worker once it observes the cancellation.
-    if (previousStatus === "ready" || previousStatus === "failed") {
-      await removeJobFiles(cancelled.id);
-      const cleaned = await updateJob(cancelled.id, { cleanedAt: new Date() });
-      return jsonResponse({
-        ok: true,
-        job: toJobDto(cleaned ?? cancelled),
-        correlationId: correlation,
-      });
-    }
-
-    return jsonResponse({ ok: true, job: toJobDto(cancelled), correlationId: correlation });
+    // Failed jobs are already terminal and may be explicitly cleaned. Other
+    // non-cancelled states use the normal fenced cancellation transition;
+    // completed files still cannot be deleted before their documented expiry.
+    const terminal = row.status === "failed" || row.status === "expired" ? row : await cancelJob(row);
+    const cleaned = await cleanupTerminalJob(terminal.id);
+    return jsonResponse({
+      ok: true,
+      job: toJobDto(cleaned.row ?? terminal),
+      correlationId: correlation,
+    });
   } catch (error) {
     logError(correlation, "DELETE /api/v1/jobs/{id}", error);
     return errorResponse(toAppError(error), correlation);

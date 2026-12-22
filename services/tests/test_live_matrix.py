@@ -79,6 +79,117 @@ def test_format_rows_keep_original_gallery_index():
     assert live.format_rows(media)[0]["itemIndex"] == 7
 
 
+ISO_FAMILY = "mov,mp4,m4a,3gp,3g2,mj2"
+EBML_FAMILY = "matroska,webm"
+
+
+def container_hints(major_brand=None, doc_type=None):
+    return {
+        "isoBaseMedia": major_brand is not None,
+        "majorBrand": major_brand,
+        "compatibleBrands": [],
+        "ebmlHeader": doc_type is not None,
+        "ebmlDocType": doc_type,
+    }
+
+
+def probe(family, codec, stream_type="video"):
+    return {"container": family, "streamTypes": [stream_type], "codecs": [codec]}
+
+
+def test_container_hints_use_structured_boxes_not_payload_markers():
+    def iso(major):
+        payload = major.encode("latin-1").ljust(4, b" ") + b"\0" * 4
+        return (8 + len(payload)).to_bytes(4, "big") + b"ftyp" + payload
+
+    def ebml(child, trailing=b""):
+        return b"\x1aE\xdf\xa3" + bytes([0x80 | len(child)]) + child + trailing
+
+    assert live.container_hints(iso("isom"))["majorBrand"] == "isom"
+    assert live.container_hints(iso("qt"))["majorBrand"] == "qt"
+    assert live.container_hints(ebml(b"\x42\x82\x84webm"))["ebmlDocType"] == "webm"
+    assert live.container_hints(ebml(b"\x42\x82\x88matroska"))["ebmlDocType"] == "matroska"
+    marker_outside = ebml(b"\x42\x86\x81\x01", b"\x42\x82\x84webm")
+    assert live.container_hints(marker_outside)["ebmlDocType"] is None
+    truncated = (64).to_bytes(4, "big") + b"ftyp" + b"mif1" + b"\0" * 4 + b"avif"
+    truncated_hints = live.container_hints(truncated)
+    assert truncated_hints["isoBaseMedia"] is False
+    assert truncated_hints["majorBrand"] is None
+    assert truncated_hints["compatibleBrands"] == []
+    assert live.magic_type(truncated, truncated_hints) == "unknown"
+
+
+def test_known_movie_signatures_reject_cross_container_mime_labels():
+    mp4 = container_hints("isom")
+    quicktime = container_hints("qt")
+    webm = container_hints(doc_type="webm")
+    matroska = container_hints(doc_type="matroska")
+    video_mp4 = probe(ISO_FAMILY, "h264")
+    video_ebml = probe(EBML_FAMILY, "vp9")
+
+    assert not live.mime_matches("iso-base-media", "video/webm", probe=video_mp4, hints=mp4, media_type="video")
+    assert not live.mime_matches("matroska/webm", "video/mp4", probe=video_ebml, hints=webm, media_type="video")
+    assert live.mime_matches("iso-base-media", "video/mp4", probe=video_mp4, hints=mp4, media_type="video")
+    assert not live.mime_matches("iso-base-media", "video/quicktime", probe=video_mp4, hints=mp4, media_type="video")
+    assert live.mime_matches("iso-base-media", "video/quicktime", probe=video_mp4, hints=quicktime, media_type="video")
+    assert not live.mime_matches("iso-base-media", "video/mp4", probe=video_mp4, hints=quicktime, media_type="video")
+    assert live.mime_matches("matroska/webm", "video/webm", probe=video_ebml, hints=webm, media_type="video")
+    assert not live.mime_matches("matroska/webm", "video/x-matroska", probe=video_ebml, hints=webm, media_type="video")
+    assert live.mime_matches("matroska/webm", "video/x-matroska", probe=video_ebml, hints=matroska, media_type="video")
+    assert not live.mime_matches("matroska/webm", "video/webm", probe=video_ebml, hints=matroska, media_type="video")
+
+
+def test_iso_image_mime_requires_matching_brand_and_probe_context():
+    hints = container_hints("mif1")
+    hints["compatibleBrands"] = ["avif"]
+    avif_probe = probe(ISO_FAMILY, "av1")
+    avif_probe["majorBrand"] = "mif1"
+
+    assert live.mime_matches(
+        "avif", "image/avif", probe=avif_probe, hints=hints, media_type="image"
+    )
+    assert not live.mime_matches(
+        "avif", "image/avif", probe={**avif_probe, "majorBrand": "qt"},
+        hints=hints, media_type="image",
+    )
+    assert not live.mime_matches(
+        "avif", "image/avif", probe=avif_probe, hints=None, media_type="image"
+    )
+    assert not live.mime_matches(
+        "avif", "image/avif", probe=avif_probe,
+        hints=container_hints("isom"), media_type="image",
+    )
+
+
+def test_audio_only_and_unknown_container_mime_checks_fail_closed():
+    mp4_audio = probe(ISO_FAMILY, "aac", "audio")
+    webm_audio = probe(EBML_FAMILY, "opus", "audio")
+    assert live.mime_matches(
+        "iso-base-media", "audio/mp4", probe=mp4_audio,
+        hints=container_hints("isom"), media_type="audio",
+    )
+    assert not live.mime_matches(
+        "iso-base-media", "video/mp4", probe=mp4_audio,
+        hints=container_hints("isom"), media_type="audio",
+    )
+    assert live.mime_matches(
+        "matroska/webm", "audio/webm", probe=webm_audio,
+        hints=container_hints(doc_type="webm"), media_type="audio",
+    )
+    assert not live.mime_matches(
+        "matroska/webm", "audio/x-matroska", probe=webm_audio,
+        hints=container_hints(doc_type="webm"), media_type="audio",
+    )
+    assert not live.mime_matches(
+        "unknown", "video/mp4", probe=probe("nut", "ffv1"),
+        hints=container_hints(), media_type="video",
+    )
+    assert not live.mime_matches(
+        "iso-base-media", "video/mp4", probe=probe(ISO_FAMILY, "h264"),
+        hints=None, media_type="video",
+    )
+
+
 def test_summary_separates_metadata_extraction_from_verified_download():
     cases = [
         {"caseId": "ok", "extractionResult": "success", "downloadResult": "success"},
@@ -243,7 +354,7 @@ def test_verify_download_requires_matching_stored_and_endpoint_bytes(tmp_path, m
     stored.write_bytes(payload)
     database = tmp_path / "jobs.sqlite"
     _verification_db(database, stored, len(payload))
-    full = {"job": {"file": {"sizeBytes": len(payload), "info": {"verified": True}}}}
+    full = {"job": {"selectedFormat": {"kind": "image"}, "file": {"sizeBytes": len(payload), "info": {"verified": True}}}}
 
     matched = live.verify_download(_FakeClient(payload), job_id, "token", full, database, root, "ffprobe")
     assert matched["result"] == "success", matched
@@ -266,7 +377,7 @@ def test_verify_download_rejects_png_bytes_mislabeled_as_jpeg(tmp_path, monkeypa
     stored.write_bytes(payload)
     database = tmp_path / "jobs.sqlite"
     _verification_db(database, stored, len(payload))
-    full = {"job": {"file": {"sizeBytes": len(payload), "info": {"verified": True}}}}
+    full = {"job": {"selectedFormat": {"kind": "image"}, "file": {"sizeBytes": len(payload), "info": {"verified": True}}}}
 
     mislabeled = live.verify_download(
         _FakeClient(payload, "image/jpeg"), job_id, "token", full, database, root, "ffprobe"
@@ -319,3 +430,12 @@ def test_default_matrix_covers_required_and_currently_supported_platforms():
     } <= ids
     share = next(case for case in live.DEFAULT_CASES if case["id"] == "facebook_required_share")
     assert share["url"] == "https://www.facebook.com/share/p/1Mgke8vaG8/"
+    expected_required = {
+        "pinterest_pin": "https://www.pinterest.com/pin/10825381462809760/",
+        "linkedin_required_short": "https://lnkd.in/p/dgg5W8Af",
+        "youtube_required_short": "https://youtube.com/shorts/MLKV4qrwCBA",
+    }
+    for case_id, url in expected_required.items():
+        assert next(case for case in live.DEFAULT_CASES if case["id"] == case_id)["url"] == url
+    assert "youtube_playlist" in ids
+    assert "instagram_carousel" in ids

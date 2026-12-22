@@ -51,7 +51,16 @@ function download() {
     fileName: "media.mp4",
     mimeType: "video/mp4",
     sizeBytes: 1024,
-    outputInfo: { verified: true, sizeBytes: 1024, hasVideo: true, hasAudio: true },
+    outputInfo: {
+      verified: true,
+      sizeBytes: 1024,
+      hasVideo: true,
+      hasAudio: true,
+      container: "mov,mp4,m4a,3gp,3g2,mj2",
+      detectedContainer: "mp4",
+      majorBrand: "isom",
+      ebmlDocType: null,
+    },
     container: "mp4",
   };
 }
@@ -268,11 +277,154 @@ describe("engine result validation", () => {
       ...download(),
       mimeType: "audio/mp4",
       container: "m4a",
-      outputInfo: { verified: true, sizeBytes: 1024, hasVideo: false, hasAudio: true },
+      outputInfo: {
+        ...download().outputInfo,
+        hasVideo: false,
+        hasAudio: true,
+        detectedContainer: "m4a",
+      },
     });
     expect(() =>
       assertDownloadConsistency(audio, { sizeBytes: 1024, extension: "m4a" }, "audio"),
     ).not.toThrow();
+  });
+
+  it("requires the envelope suffix and MIME to agree with independent container hints", () => {
+    const mismatch = parseDownloadResult({
+      ...download(),
+      outputInfo: {
+        ...download().outputInfo,
+        container: "matroska,webm",
+        detectedContainer: "webm",
+        majorBrand: null,
+        ebmlDocType: "webm",
+      },
+    });
+    expect(mismatch.outputInfo.detectedContainer).toBe("webm");
+    expect(mismatch.outputInfo.ebmlDocType).toBe("webm");
+    expect(() =>
+      assertDownloadConsistency(mismatch, { sizeBytes: 1024, extension: "mp4" }, "video"),
+    ).toThrow("invalid result");
+
+    const matching = parseDownloadResult({
+      ...download(),
+      container: "webm",
+      mimeType: "video/webm",
+      outputInfo: {
+        ...download().outputInfo,
+        container: "matroska,webm",
+        detectedContainer: "webm",
+        majorBrand: null,
+        ebmlDocType: "webm",
+      },
+    });
+    expect(() =>
+      assertDownloadConsistency(matching, { sizeBytes: 1024, extension: "webm" }, "video"),
+    ).not.toThrow();
+  });
+
+  it("requires independent ISO and EBML identity evidence", () => {
+    const webmWithoutDocType = parseDownloadResult({
+      ...download(),
+      container: "webm",
+      mimeType: "video/webm",
+      outputInfo: {
+        ...download().outputInfo,
+        container: "matroska,webm",
+        detectedContainer: "webm",
+        majorBrand: null,
+        ebmlDocType: null,
+      },
+    });
+    expect(() =>
+      assertDownloadConsistency(webmWithoutDocType, { sizeBytes: 1024, extension: "webm" }, "video"),
+    ).toThrow("invalid result");
+
+    const mp4WithoutBrand = parseDownloadResult({
+      ...download(),
+      outputInfo: { ...download().outputInfo, majorBrand: null },
+    });
+    expect(() =>
+      assertDownloadConsistency(mp4WithoutBrand, { sizeBytes: 1024, extension: "mp4" }, "video"),
+    ).toThrow("invalid result");
+
+    const mp4WithQuickTimeBrand = parseDownloadResult({
+      ...download(),
+      outputInfo: { ...download().outputInfo, majorBrand: "qt" },
+    });
+    expect(() =>
+      assertDownloadConsistency(mp4WithQuickTimeBrand, { sizeBytes: 1024, extension: "mp4" }, "video"),
+    ).toThrow("invalid result");
+  });
+
+  it("accepts equivalent JPEG probe families but rejects codec and unknown-container contradictions", () => {
+    const jpeg = parseDownloadResult({
+      ...download(),
+      container: "jpg",
+      mimeType: "image/jpeg",
+      fileName: "media.jpg",
+      outputInfo: {
+        ...download().outputInfo,
+        container: "image2",
+        detectedContainer: "jpg",
+        majorBrand: null,
+        videoCodec: "mjpeg",
+        width: 32,
+        height: 32,
+      },
+    });
+    expect(() =>
+      assertDownloadConsistency(jpeg, { sizeBytes: 1024, extension: "jpg" }, "image"),
+    ).not.toThrow();
+
+    const wrongCodec = parseDownloadResult({
+      ...download(),
+      container: "jpg",
+      mimeType: "image/jpeg",
+      outputInfo: { ...jpeg.outputInfo, videoCodec: "png" },
+    });
+    expect(() =>
+      assertDownloadConsistency(wrongCodec, { sizeBytes: 1024, extension: "jpg" }, "image"),
+    ).toThrow("invalid result");
+
+    const unknownImage = parseDownloadResult({
+      ...download(),
+      container: "jpg",
+      mimeType: "image/jpeg",
+      outputInfo: {
+        ...jpeg.outputInfo,
+        container: "nut",
+        detectedContainer: null,
+        videoCodec: "ffv1",
+      },
+    });
+    expect(() =>
+      assertDownloadConsistency(unknownImage, { sizeBytes: 1024, extension: "jpg" }, "image"),
+    ).toThrow("invalid result");
+  });
+
+  it("preserves compatible ISO brands for a valid AVIF image", () => {
+    const avif = parseDownloadResult({
+      ...download(),
+      container: "avif",
+      mimeType: "image/avif",
+      fileName: "image.avif",
+      outputInfo: {
+        ...download().outputInfo,
+        detectedContainer: "avif",
+        majorBrand: "mif1",
+        compatibleBrands: ["avif"],
+        hasAudio: false,
+        videoCodec: "av1",
+        width: 32,
+        height: 32,
+      },
+    });
+
+    expect(() =>
+      assertDownloadConsistency(avif, { sizeBytes: 1024, extension: "avif" }, "image"),
+    ).not.toThrow();
+    expect(avif.outputInfo.compatibleBrands).toEqual(["avif"]);
   });
 
   it("requires real engine and processing capabilities for readiness", () => {

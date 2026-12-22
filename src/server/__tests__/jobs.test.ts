@@ -135,7 +135,9 @@ describe("job authorization and state transitions", () => {
     const row = await insertJob({ status: "extracting", workerId: "worker-a" });
     const cancelled = await cancelJob(row);
     expect(cancelled.status).toBe("cancelled");
-    expect(cancelled.workerId).toBeNull();
+    // Ownership is retained until the worker acknowledges cancellation so
+    // scheduled cleanup cannot delete files under the exiting engine.
+    expect(cancelled.workerId).toBe("worker-a");
     expect((await cancelJob(cancelled)).status).toBe("cancelled");
   });
 });
@@ -413,7 +415,10 @@ describe("atomic worker claims", () => {
       requeued: 0,
       failed: 0,
     });
-    expect(await getJobRow(cancelled.id)).toMatchObject({ status: "cancelled", workerId: null });
+    expect(await getJobRow(cancelled.id)).toMatchObject({
+      status: "cancelled",
+      workerId: expect.stringMatching(/^local-/),
+    });
 
     const recovered = await insertJob({ status: "queued" });
     expect(await claimNextJob()).toMatchObject({ id: recovered.id, operation: "extract" });

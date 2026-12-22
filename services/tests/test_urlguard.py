@@ -65,6 +65,48 @@ def response(status: int, location: str | None = None):
     return ("response", status, location)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "http://www.youtube.com/watch?v=abcdefghijk",
+        "http://www.youtube.com:80/watch?v=abcdefghijk",
+        "https://www.youtube.com/watch?v=abcdefghijk",
+        "https://www.youtube.com:443/watch?v=abcdefghijk",
+    ],
+)
+def test_scheme_default_ports_are_accepted(raw):
+    assert urlguard.check_url(raw, resolve_dns=False).scheme in ("http", "https")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "http://www.youtube.com:443/watch?v=abcdefghijk",
+        "https://www.youtube.com:80/watch?v=abcdefghijk",
+        "http://media.example.com:443/watch/123",
+        "https://media.example.com:80/watch/123",
+    ],
+)
+def test_cross_scheme_ports_are_rejected_before_dns(raw):
+    with pytest.raises(MediaError) as excinfo:
+        urlguard.check_url(raw, resolve_dns=False)
+    assert excinfo.value.code == ErrorCode.BLOCKED_HOST
+
+
+def test_redirect_target_cannot_use_a_cross_scheme_port(settings, monkeypatch):
+    monkeypatch.setattr(
+        urlguard,
+        "_request_redirect",
+        lambda _url, timeout=8.0: "http://www.pinterest.com:443/pin/123456789/",
+    )
+    with pytest.raises(MediaError) as excinfo:
+        urlguard.resolve_redirects(
+            "https://pin.it/AbCdEf123",
+            is_allowed_host=lambda host: detect_platform(host, settings) is not None,
+        )
+    assert excinfo.value.code == ErrorCode.BLOCKED_HOST
+
+
 def test_head_response_does_not_skip_get_redirect_fallback(monkeypatch):
     connections = install_connections(
         monkeypatch,

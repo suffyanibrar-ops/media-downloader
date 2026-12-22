@@ -81,6 +81,20 @@ function boolean(value: unknown, label: string): boolean | null {
   return value;
 }
 
+function stringArray(
+  value: unknown,
+  label: string,
+  maximumItems: number,
+  maximumItemLength: number,
+): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > maximumItems) invalid(`${label} must be a bounded array`);
+  return [...new Set(value.map((item, index) => {
+    const parsed = text(item, `${label}[${index}]`, maximumItemLength, { required: true })!;
+    return sanitizeDiagnostic(parsed, maximumItemLength).toLowerCase();
+  }))];
+}
+
 function mediaUrl(value: unknown, label: string, required = false): string | null {
   const candidate = text(value, label, 2048, { required, nullable: true });
   if (!candidate) return null;
@@ -284,6 +298,10 @@ export function parseDownloadResult(value: unknown): DownloadResult {
   const parsedOutputInfo: Record<string, unknown> = {
     verified: boolean(outputInfo.verified, "download.outputInfo.verified"),
     container: safeText("container", 120),
+    detectedContainer: safeText("detectedContainer", 10),
+    majorBrand: safeText("majorBrand", 32),
+    compatibleBrands: stringArray(outputInfo.compatibleBrands, "download.outputInfo.compatibleBrands", 64, 8),
+    ebmlDocType: safeText("ebmlDocType", 16),
     durationSeconds: number(outputInfo.durationSeconds, "download.outputInfo.durationSeconds", {
       positive: true,
       nullable: true,
@@ -328,6 +346,34 @@ export function parseDownloadResult(value: unknown): DownloadResult {
   };
 }
 
+const ISO_PROBE_FAMILIES = ["mov", "mp4", "m4a", "3gp", "3g2", "mj2"] as const;
+const CONTAINER_FAMILY: Record<string, string> = {
+  mp4: "mp4", m4v: "mp4", m4a: "mp4",
+  webm: "webm", weba: "webm",
+  jpg: "jpg", jpeg: "jpg",
+  ogg: "ogg", opus: "ogg",
+};
+const PROBE_FAMILIES: Record<string, readonly string[]> = {
+  mp4: ISO_PROBE_FAMILIES, m4v: ISO_PROBE_FAMILIES, m4a: ISO_PROBE_FAMILIES,
+  mov: ISO_PROBE_FAMILIES, "3gp": ISO_PROBE_FAMILIES, avif: ISO_PROBE_FAMILIES, heic: ISO_PROBE_FAMILIES,
+  webm: ["matroska", "webm"], weba: ["matroska", "webm"], mkv: ["matroska", "webm"],
+  gif: ["gif", "image2", "image2pipe"],
+  png: ["png_pipe", "image2", "image2pipe"],
+  jpg: ["mjpeg", "jpeg_pipe", "image2", "image2pipe"],
+  jpeg: ["mjpeg", "jpeg_pipe", "image2", "image2pipe"],
+  webp: ["webp_pipe", "image2", "image2pipe"],
+  bmp: ["bmp_pipe", "image2", "image2pipe"],
+  tiff: ["tiff_pipe", "image2", "image2pipe"],
+  ogg: ["ogg"], opus: ["ogg"], mp3: ["mp3"], flac: ["flac"], wav: ["wav"],
+  aac: ["aac"], flv: ["flv"], ts: ["mpegts"], avi: ["avi"],
+};
+const IMAGE_CODECS: Record<string, string> = {
+  jpg: "mjpeg", jpeg: "mjpeg", png: "png", gif: "gif", webp: "webp",
+  bmp: "bmp", tiff: "tiff", avif: "av1", heic: "hevc",
+};
+const AVIF_BRANDS = new Set(["avif", "avis"]);
+const HEIC_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"]);
+
 export function assertDownloadConsistency(
   result: DownloadResult,
   actual: { sizeBytes: number; extension: string },
@@ -348,6 +394,91 @@ export function assertDownloadConsistency(
   if (result.container !== actual.extension) {
     invalid(`container mismatch: envelope=${result.container}, file=${actual.extension}`);
   }
+  const detectedContainer = typeof result.outputInfo.detectedContainer === "string"
+    ? result.outputInfo.detectedContainer.toLowerCase()
+    : null;
+  const rawContainer = typeof result.outputInfo.container === "string"
+    ? result.outputInfo.container.toLowerCase()
+    : null;
+  if (!detectedContainer || !rawContainer) {
+    invalid("probe did not identify a supported media container");
+  }
+  const expectedProbeFamilies = PROBE_FAMILIES[detectedContainer];
+  if (!expectedProbeFamilies) invalid(`unsupported detected container ${detectedContainer}`);
+  const probeFamilies = new Set(rawContainer.split(",").map((value) => value.trim()).filter(Boolean));
+  if (!expectedProbeFamilies.some((family) => probeFamilies.has(family))) {
+    invalid(`ffprobe container ${rawContainer} does not match ${detectedContainer}`);
+  }
+  const detectedFamily = CONTAINER_FAMILY[detectedContainer] ?? detectedContainer;
+  const envelopeFamily = CONTAINER_FAMILY[result.container] ?? result.container;
+  if (detectedFamily !== envelopeFamily) {
+    invalid(`probe container mismatch: probe=${detectedContainer}, envelope=${result.container}`);
+  }
+
+  const majorBrand = typeof result.outputInfo.majorBrand === "string"
+    ? result.outputInfo.majorBrand.toLowerCase()
+    : null;
+  const compatibleBrands = Array.isArray(result.outputInfo.compatibleBrands)
+    ? result.outputInfo.compatibleBrands.filter((value): value is string => typeof value === "string").map((value) => value.toLowerCase())
+    : [];
+  const ebmlDocType = typeof result.outputInfo.ebmlDocType === "string"
+    ? result.outputInfo.ebmlDocType.toLowerCase()
+    : null;
+  const isoFamily = expectedProbeFamilies === ISO_PROBE_FAMILIES;
+  const matroskaFamily = detectedContainer === "webm" || detectedContainer === "weba" || detectedContainer === "mkv";
+  if (matroskaFamily) {
+    const expectedDocType = detectedContainer === "mkv" ? "matroska" : "webm";
+    if (ebmlDocType !== expectedDocType) {
+      invalid(`EBML DocType ${ebmlDocType ?? "missing"} does not match ${detectedContainer} envelope`);
+    }
+  } else if (ebmlDocType) {
+    invalid(`EBML DocType ${ebmlDocType} contradicts ${detectedContainer}`);
+  }
+  const brands = new Set([majorBrand, ...compatibleBrands].filter((value): value is string => Boolean(value)));
+  const hasAvifBrand = [...AVIF_BRANDS].some((brand) => brands.has(brand));
+  const hasHeicBrand = [...HEIC_BRANDS].some((brand) => brands.has(brand));
+  if (isoFamily) {
+    if (!majorBrand) invalid(`${detectedContainer} has no independent ISO major brand`);
+    if (detectedContainer === "mov" && majorBrand !== "qt") {
+      invalid(`ISO major brand ${majorBrand} does not match QuickTime envelope`);
+    }
+    if (detectedContainer === "3gp" && !majorBrand.startsWith("3gp")) {
+      invalid(`ISO major brand ${majorBrand} does not match 3GP envelope`);
+    }
+    if ((detectedContainer === "avif" || detectedContainer === "heic") &&
+      (majorBrand === "qt" || majorBrand.startsWith("3gp"))) {
+      invalid(`ISO major brand ${majorBrand} contradicts ${detectedContainer}`);
+    }
+    if (detectedContainer === "avif" && !hasAvifBrand) {
+      invalid(`ISO brands ${[...brands].join(",")} do not match AVIF envelope`);
+    }
+    if (detectedContainer === "heic" && !hasHeicBrand) {
+      invalid(`ISO brands ${[...brands].join(",")} do not match HEIC envelope`);
+    }
+    if (["mp4", "m4v", "m4a"].includes(detectedContainer) &&
+      (majorBrand === "qt" || majorBrand.startsWith("3gp") || hasAvifBrand || hasHeicBrand)) {
+      invalid(`ISO brands ${[...brands].join(",")} do not match ${detectedContainer} envelope`);
+    }
+  } else if (majorBrand || compatibleBrands.length > 0) {
+    invalid(`ISO brands contradict ${detectedContainer}`);
+  }
+
+  const videoCodec = typeof result.outputInfo.videoCodec === "string"
+    ? result.outputInfo.videoCodec.toLowerCase()
+    : null;
+  const audioCodec = typeof result.outputInfo.audioCodec === "string"
+    ? result.outputInfo.audioCodec.toLowerCase()
+    : null;
+  if ((detectedContainer === "m4a" || detectedContainer === "weba") &&
+    (result.outputInfo.hasVideo !== false || result.outputInfo.hasAudio !== true)) {
+    invalid(`${detectedContainer} must be audio-only`);
+  }
+  if ((detectedContainer === "mp4" || detectedContainer === "m4v") && result.outputInfo.hasVideo !== true) {
+    invalid(`${detectedContainer} was detected without a video stream`);
+  }
+  if ((result.container === "opus" || detectedContainer === "opus") && audioCodec !== "opus") {
+    invalid("Opus suffix requires an Opus audio stream");
+  }
   const mimeType = result.mimeType.toLowerCase();
   const compatibleMimes = MIME_BY_CONTAINER[result.container];
   if (!compatibleMimes?.has(mimeType)) {
@@ -360,10 +491,15 @@ export function assertDownloadConsistency(
     const width = number(result.outputInfo.width, "download.outputInfo.width", { positive: true, nullable: true });
     const height = number(result.outputInfo.height, "download.outputInfo.height", { positive: true, nullable: true });
     if (!width || !height) invalid("verified image has no dimensions");
+    const expectedCodec = IMAGE_CODECS[result.container];
+    if (!expectedCodec || videoCodec !== expectedCodec) {
+      invalid(`image codec ${videoCodec ?? "missing"} does not match ${result.container}`);
+    }
   } else if (kind === "video" && result.outputInfo.hasVideo !== true) {
     invalid("verified video has no video stream");
-  } else if (kind === "audio" && result.outputInfo.hasAudio !== true) {
-    invalid("verified audio has no audio stream");
+  } else if (kind === "audio") {
+    if (result.outputInfo.hasAudio !== true) invalid("verified audio has no audio stream");
+    if (result.outputInfo.hasVideo !== false) invalid("audio-only download contains a video stream");
   }
 }
 

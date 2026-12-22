@@ -4,13 +4,17 @@ All tests are fixture-based: no network access.
 """
 from __future__ import annotations
 
+import base64
 import dataclasses
+import shutil
+import subprocess
 
 import pytest
 
-from media_core import extractors, opengraph
+from media_core import extractors, ffmpeg, opengraph
 from media_core.errors import ErrorCode, MediaError
 from media_core.extractors import LinkedInAdapter
+from media_core.formats import build_formats
 from media_core.opengraph import (
     PageFetchError,
     build_info,
@@ -111,6 +115,49 @@ def test_parse_rejects_unsafe_or_relative_urls():
     </head></html>"""
     metadata = parse_page_metadata(html, "https://www.linkedin.com/post/1")
     assert [image["url"] for image in metadata.images] == ["https://www.linkedin.com/relative/path.jpg"]
+
+
+def test_structured_opengraph_properties_stay_with_their_preceding_media_item():
+    html = """<html><head>
+      <meta property="og:image" content="https://cdn.example.com/first-animation">
+      <meta property="og:image:width" content="800">
+      <meta property="og:image:height" content="800">
+      <meta property="og:image:type" content="image/gif">
+      <meta property="og:image" content="https://cdn.example.com/second.jpg">
+      <meta property="og:image:width" content="1200">
+      <meta property="og:image:height" content="600">
+      <meta property="og:image:type" content="image/jpeg">
+      <meta property="og:video" content="https://cdn.example.com/first-movie">
+      <meta property="og:video:width" content="640">
+      <meta property="og:video:height" content="360">
+      <meta property="og:video:type" content="video/webm">
+      <meta property="og:video" content="https://cdn.example.com/second.mp4">
+      <meta property="og:video:width" content="1280">
+      <meta property="og:video:height" content="720">
+      <meta property="og:video:type" content="video/mp4">
+    </head></html>"""
+
+    metadata = parse_page_metadata(html, "https://www.linkedin.com/posts/example")
+
+    assert [(image["width"], image["height"], image["ext"]) for image in metadata.images] == [
+        (800, 800, "gif"),
+        (1200, 600, "jpg"),
+    ]
+    assert [(video["width"], video["height"], video["ext"]) for video in metadata.videos] == [
+        (640, 360, "webm"),
+        (1280, 720, "mp4"),
+    ]
+
+
+def test_extensionless_image_label_does_not_claim_jpg_before_byte_inspection(settings):
+    html = '<meta property="og:image" content="https://media.licdn.com/animation-without-extension">'
+    info = build_info(html, "https://www.linkedin.com/posts/example", platform="linkedin", source_url="x")
+
+    option = build_formats(info, settings)[0]
+
+    assert "JPG" not in option["label"]
+    assert "verified after download" in option["label"]
+    assert "verified from the downloaded bytes" in option["note"]
 
 
 def test_parse_survives_malformed_html():
@@ -329,6 +376,213 @@ def test_direct_download_writes_file_and_reports_progress(monkeypatch, settings,
     )
     assert path.name == "og-test.jpg" and path.stat().st_size == len(payload)
     assert events and events[-1]["percent"] == 100.0 and events[-1]["stage"] == "downloading"
+
+
+@pytest.mark.parametrize(
+    ("actual_ext", "declared_ext", "codec", "expected_mime"),
+    [
+        ("mp4", "webm", "libx264", "video/mp4"),
+        ("webm", "mp4", "libvpx-vp9", "video/webm"),
+        ("mkv", "mp4", "libx264", "video/x-matroska"),
+    ],
+)
+def test_direct_video_reconciles_suffix_mime_and_probe_container(
+    monkeypatch, settings, tmp_path, actual_ext, declared_ext, codec, expected_mime
+):
+    if not settings.has_ffmpeg:
+        pytest.skip("FFmpeg binaries are not installed in this environment")
+    source = tmp_path / f"source.{actual_ext}"
+    subprocess.run(
+        [
+            settings.ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+            "testsrc=duration=0.2:size=32x32:rate=5", "-frames:v", "1", "-c:v", codec, str(source),
+        ],
+        check=True,
+    )
+
+    def fake_download(_url, directory, *, stem, expected_ext, settings, progress):
+        target = directory / f"{stem}.{expected_ext}"
+        shutil.copyfile(source, target)
+        return target
+
+    monkeypatch.setattr(extractors, "download_direct", fake_download)
+    entry = {
+        "_source": "opengraph",
+        "title": "Direct container regression",
+        "formats": [{
+            "format_id": "og-0",
+            "url": "https://media.licdn.com/extensionless-video",
+            "ext": declared_ext,
+            "vcodec": "unknown",
+            "acodec": None,
+            "width": 32,
+            "height": 32,
+        }],
+    }
+    option = {
+        "id": "best", "kind": "video", "container": declared_ext, "selector": "og-0",
+        "requiresMerge": False, "requiresTranscode": False,
+    }
+    job_dir = tmp_path / f"job-{actual_ext}"
+    job_dir.mkdir()
+
+    outcome = LinkedInAdapter()._execute_direct_download(option, entry, job_dir, settings, lambda _event: None)
+
+    assert outcome.stored_path.suffix == f".{actual_ext}"
+    assert outcome.container == actual_ext
+    assert outcome.mime_type == expected_mime
+    assert outcome.display_name.endswith(f".{actual_ext}")
+    assert outcome.output_info["detectedContainer"] == actual_ext
+    if actual_ext == "mp4":
+        assert outcome.output_info["majorBrand"]
+        assert outcome.output_info["ebmlDocType"] is None
+    else:
+        assert outcome.output_info["majorBrand"] is None
+        assert outcome.output_info["ebmlDocType"] == ("webm" if actual_ext == "webm" else "matroska")
+
+
+def test_direct_image_reconciles_guessed_jpg_to_the_real_gif(
+    monkeypatch, settings, tmp_path
+):
+    if not settings.has_ffmpeg:
+        pytest.skip("FFmpeg binaries are not installed in this environment")
+    payload = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+
+    def fake_download(_url, directory, *, stem, expected_ext, settings, progress):
+        assert expected_ext == "jpg"
+        target = directory / f"{stem}.{expected_ext}"
+        target.write_bytes(payload)
+        return target
+
+    monkeypatch.setattr(extractors, "download_direct", fake_download)
+    entry = {
+        "_source": "opengraph",
+        "title": "Extensionless animation",
+        "formats": [{
+            "format_id": "og-0",
+            "url": "https://media.licdn.com/animation-without-extension",
+            "ext": "jpg",
+            "extIsGuess": True,
+        }],
+    }
+    option = {
+        "id": "img-og-0",
+        "kind": "image",
+        "container": "jpg",
+        "selector": "og-0",
+        "requiresMerge": False,
+        "requiresTranscode": False,
+    }
+    job_dir = tmp_path / "gif-job"
+    job_dir.mkdir()
+
+    outcome = LinkedInAdapter()._execute_direct_download(
+        option, entry, job_dir, settings, lambda _event: None
+    )
+
+    assert outcome.stored_path.suffix == ".gif"
+    assert outcome.stored_path.read_bytes() == payload
+    assert outcome.container == "gif"
+    assert outcome.mime_type == "image/gif"
+    assert outcome.display_name.endswith(".gif")
+    assert outcome.output_info["detectedContainer"] == "gif"
+    assert outcome.output_info["videoCodec"] == "gif"
+    assert (outcome.output_info["width"], outcome.output_info["height"]) == (1, 1)
+
+
+def test_ebml_doctype_is_parsed_from_the_header_not_payload_bytes(tmp_path):
+    header_id = b"\x1aE\xdf\xa3"
+
+    def ebml_file(child: bytes, trailing: bytes = b"") -> Path:
+        assert len(child) < 127
+        path = tmp_path / f"ebml-{len(list(tmp_path.iterdir()))}.bin"
+        path.write_bytes(header_id + bytes([0x80 | len(child)]) + child + trailing)
+        return path
+
+    webm = ebml_file(b"\x42\x82\x84webm")
+    matroska = ebml_file(b"\x42\x82\x88matroska")
+    # This marker is outside the EBML header and must not become identity evidence.
+    marker_in_payload = ebml_file(b"\x42\x86\x81\x01", b"\x42\x82\x84webm")
+
+    assert ffmpeg._container_hints(webm)["ebmlDocType"] == "webm"
+    assert ffmpeg._container_hints(matroska)["ebmlDocType"] == "matroska"
+    assert ffmpeg._container_hints(marker_in_payload)["ebmlDocType"] is None
+
+
+def test_iso_compatible_brands_identify_avif_without_relabeling_it_as_mp4(tmp_path):
+    payload = b"mif1" + b"\0" * 4 + b"avif"
+    path = tmp_path / "compatible-brand.avif"
+    path.write_bytes((8 + len(payload)).to_bytes(4, "big") + b"ftyp" + payload)
+    fmt = {
+        "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+        "tags": {"major_brand": "mif1"},
+    }
+    streams = [{"codec_type": "video", "codec_name": "av1"}]
+
+    detected, hints = ffmpeg._detected_container(path, fmt, streams)
+
+    assert detected == "avif"
+    assert hints["majorBrand"] == "mif1"
+    assert hints["compatibleBrands"] == ["avif"]
+    assert extractors._detected_image_ext(path, {}) == "avif"
+
+
+def test_image_suffix_ignores_brand_markers_outside_the_ftyp_box(tmp_path):
+    path = tmp_path / "marker-in-payload.bin"
+    path.write_bytes((16).to_bytes(4, "big") + b"ftyp" + b"isom" + b"\0" * 4 + b"avif")
+
+    assert ffmpeg._container_hints(path)["compatibleBrands"] == []
+    assert extractors._detected_image_ext(path, {}) is None
+
+
+def test_truncated_ftyp_box_does_not_establish_iso_or_image_identity(tmp_path):
+    path = tmp_path / "truncated-ftyp.bin"
+    path.write_bytes((64).to_bytes(4, "big") + b"ftyp" + b"mif1" + b"\0" * 4 + b"avif")
+
+    hints = ffmpeg._container_hints(path)
+    assert hints["majorBrand"] is None
+    assert hints["compatibleBrands"] == []
+    assert extractors._detected_image_ext(path, {}) is None
+
+
+def test_direct_video_rejects_an_unidentified_container(monkeypatch, settings, tmp_path):
+    if not settings.has_ffmpeg:
+        pytest.skip("FFmpeg binaries are not installed in this environment")
+    source = tmp_path / "source.nut"
+    subprocess.run(
+        [
+            settings.ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+            "testsrc=duration=0.2:size=32x32:rate=5", "-frames:v", "1", "-c:v", "ffv1", str(source),
+        ],
+        check=True,
+    )
+
+    def fake_download(_url, directory, *, stem, expected_ext, settings, progress):
+        target = directory / f"{stem}.{expected_ext}"
+        shutil.copyfile(source, target)
+        return target
+
+    monkeypatch.setattr(extractors, "download_direct", fake_download)
+    entry = {
+        "_source": "opengraph",
+        "title": "Unknown container regression",
+        "formats": [{
+            "format_id": "og-0", "url": "https://media.licdn.com/extensionless-video",
+            "ext": "mp4", "vcodec": "unknown", "acodec": None,
+        }],
+    }
+    option = {
+        "id": "best", "kind": "video", "container": "mp4", "selector": "og-0",
+        "requiresMerge": False, "requiresTranscode": False,
+    }
+    job_dir = tmp_path / "unknown-container-job"
+    job_dir.mkdir()
+
+    with pytest.raises(MediaError) as excinfo:
+        LinkedInAdapter()._execute_direct_download(option, entry, job_dir, settings, lambda _event: None)
+
+    assert excinfo.value.code == ErrorCode.FFMPEG_FAILURE
+    assert not list(job_dir.glob("media-*"))
 
 
 def test_direct_download_rejects_html_payload(monkeypatch, settings, tmp_path):

@@ -30,6 +30,7 @@ from .config import Settings
 from .diagnostics import sanitize_diagnostic
 from .errors import ErrorCode, MediaError, map_extractor_error
 from .ffmpeg import (
+    _container_hints,
     convert_audio_to_mp3,
     describe,
     duration_is_plausible,
@@ -643,6 +644,19 @@ class YtDlpAdapter:
                 ext = detected_ext
         elif settings.has_ffmpeg:
             output_info = describe(final_path, settings)
+            detected_ext = output_info.get("detectedContainer")
+            if not isinstance(detected_ext, str) or not detected_ext:
+                final_path.unlink(missing_ok=True)
+                raise MediaError(
+                    ErrorCode.FFMPEG_FAILURE,
+                    message="The downloaded media container could not be verified.",
+                    detail=f"unrecognized container {output_info.get('container')!r}",
+                )
+            if detected_ext != ext:
+                corrected_path = final_path.with_suffix(f".{detected_ext}")
+                final_path.replace(corrected_path)
+                final_path = corrected_path
+                ext = detected_ext
         else:
             output_info = _basic_file_info(final_path)
 
@@ -1471,11 +1485,12 @@ def _detected_image_ext(path: Path, output_info: dict[str, Any]) -> str | None:
         return "bmp"
     if head.startswith((b"II*\x00", b"MM\x00*")):
         return "tiff"
-    if len(head) >= 12 and head[4:8] == b"ftyp":
-        brands = {head[8:12], *(head[offset:offset + 4] for offset in range(16, len(head) - 3, 4))}
-        if brands & {b"avif", b"avis"}:
+    hints = _container_hints(path)
+    if hints["majorBrand"]:
+        brands = {str(hints["majorBrand"]).lower(), *(str(brand).lower() for brand in hints["compatibleBrands"])}
+        if brands & {"avif", "avis"}:
             return "avif"
-        if brands & {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs"}:
+        if brands & {"heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"}:
             return "heic"
         return None
     codec = str(output_info.get("videoCodec") or "").lower()
