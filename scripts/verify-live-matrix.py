@@ -1160,15 +1160,23 @@ def compact_acceptance_report(cases: list[dict[str, Any]], totals: dict[str, Any
 
 
 def acceptance_annotation_lines(level: str, payload: dict[str, Any]) -> list[str]:
-    """Encode a complete report without exceeding GitHub's per-step quota."""
-    lines = annotation_lines(level, "Live matrix acceptance report", payload, chunk_size=3500)
-    # GitHub silently drops annotations beyond its per-step quota. Never mistake
-    # a truncated evidence transport for a complete acceptance run.
-    if len(lines) > 10:
-        raise RuntimeError(
-            f"compact acceptance report needs {len(lines)} annotations; GitHub allows 10 per step"
-        )
-    return lines
+    """Keep evidence transport within quota without changing test outcomes."""
+    title = "Live matrix acceptance report"
+    lines = annotation_lines(level, title, payload, chunk_size=3500)
+    if len(lines) <= 10:
+        return lines
+
+    case_keys = ("caseId", "detectedPlatform", "extractionResult", "downloadResult", "failureCategory", "byteSize")
+    totals = payload.get("totals", {})
+    fallback = {
+        "schemaVersion": 1,
+        "annotationBudgetTruncated": True,
+        "fullEvidenceArtifact": "real-media-matrix-report",
+        "totals": {key: value for key, value in totals.items() if type(value) is int},
+    }
+    cases = [{key: case[key] for key in case_keys if key in case} for case in payload.get("cases", [])]
+    lines = annotation_lines(level, title, {**fallback, "cases": cases}, chunk_size=3500)
+    return lines if len(lines) <= 10 else annotation_lines(level, title, fallback, chunk_size=3500)
 
 
 def workflow_annotation(level: str, title: str, encoded: str) -> str:

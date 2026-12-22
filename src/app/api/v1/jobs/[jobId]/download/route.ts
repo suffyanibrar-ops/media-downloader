@@ -14,7 +14,7 @@ import {
   type PrivateFormatOption,
   type PrivateMediaPayload,
 } from "@/server/jobs";
-import { getWorker } from "@/server/worker";
+import { requireRunningWorker } from "@/server/worker";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -62,8 +62,8 @@ export async function POST(request: Request, context: Context) {
       });
     }
 
+    requireRunningWorker();
     const updated = await requestDownload(row, option);
-    getWorker().start();
 
     return jsonResponse(
       { ok: true, job: toJobDto(updated), correlationId: correlation },
