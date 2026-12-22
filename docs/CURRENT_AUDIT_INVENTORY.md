@@ -135,3 +135,11 @@ The failed `linkedin_required_short` download had selected `img-og-0`. A determi
 Browser reporting now falls back to bounded annotations with an artifact pointer. An invalid Chromium executable replay produced a failing exit status, an error annotation, and a report explicitly recording that no UI cases ran. Neither regression establishes the cause of the earlier hosted Chromium failure.
 
 Local evidence: 356 Python tests, 205 Vitest tests, 30 Node harness tests, lint, typecheck, production build, compile checks, 57 SQLite checks, and 25 deterministic Chromium passes with one opt-in live-media skip. Hosted acceptance remains pending on the follow-up head.
+
+### Shared queue admission and API evidence follow-up
+
+Baseline `32d9378` contains the yt-dlp final-output fix. Hosted Chromium on the underlying repair commit in [51101212801](https://github.com/suffyanibrar-ops/media-downloader/actions/runs/51101212801) verified seven files: Instagram post, Reel and carousel; Facebook Reel; LinkedIn post and `lnkd.in` short link; and TikTok video. Both exact YouTube IDs reached signed-out verification, and the Pinterest Pin did not deliver. The YouTube playlist result was metadata only. The API step exited 1 without case annotations; the log archive was inaccessible, so the exit cause is unconfirmed.
+
+Two independent defects were confirmed in code: both mutation routes could persist work after a swallowed worker startup failure (or with the worker disabled), and the API acceptance reporter deliberately threw when the annotation quota was exceeded. Queue admission now checks the running local worker before either mutation and returns 503 when unavailable. API annotations now degrade to per-case outcomes or numeric totals with an artifact pointer, without changing acceptance status. Neither change bypasses providers or establishes the cause of the user's Render failures.
+
+Local follow-up: 358 Python tests, 208 Vitest tests, lint, typecheck and production build pass. Embedded SQLite lifecycle passed 57 checks, including restart and file delivery. Chromium passed 26 tests with one opt-in live skip; deterministic fixture tests are not provider evidence. Docker was unavailable locally. The reported Render host failed TLS from this sandbox; deployed SHA, dashboard events, worker logs and persistent-disk state remain unverified.

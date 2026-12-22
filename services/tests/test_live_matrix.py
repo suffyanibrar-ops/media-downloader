@@ -333,9 +333,15 @@ def test_compact_acceptance_report_preserves_download_proof_and_round_trips():
     assert json.loads(reconstructed) == payload
 
 
-def test_acceptance_annotations_fail_loudly_instead_of_exceeding_github_quota():
-    with pytest.raises(RuntimeError, match="GitHub allows 10 per step"):
-        live.acceptance_annotation_lines("notice", {"text": "x" * 40_000})
+def test_oversize_acceptance_report_keeps_outcomes_and_artifact_pointer():
+    case = {"caseId": "sample", "extractionResult": "success", "downloadResult": "success", "detail": "x" * 40_000}
+    lines = live.acceptance_annotation_lines("notice", {"totals": {"successfulDownloads": 1}, "cases": [case]})
+    assert len(lines) <= 10
+    evidence = json.loads("".join(unquote(line.split("::", 2)[2]) for line in lines))
+    assert evidence["annotationBudgetTruncated"] is True
+    assert evidence["fullEvidenceArtifact"] == "real-media-matrix-report"
+    assert evidence["totals"] == {"successfulDownloads": 1}
+    assert evidence["cases"] == [{key: value for key, value in case.items() if key != "detail"}]
 
 
 def test_annotation_rejects_a_title_that_cannot_fit_the_complete_line_budget():

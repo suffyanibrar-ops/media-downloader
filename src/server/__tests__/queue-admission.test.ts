@@ -1,0 +1,42 @@
+import { beforeEach, expect, it, vi } from "vitest";
+
+import { AppError, ErrorCode } from "@/server/errors";
+import { POST as extract } from "@/app/api/v1/extract/route";
+import { POST as download } from "@/app/api/v1/jobs/[jobId]/download/route";
+
+const mocks = vi.hoisted(() => ({ worker: vi.fn(), create: vi.fn(), download: vi.fn() }));
+vi.mock("@/server/engine", () => ({ engineCapabilities: async () => ({ engineVersion: "test", ffmpeg: true, ffprobe: true }) }));
+vi.mock("@/server/worker", () => ({ requireRunningWorker: mocks.worker }));
+vi.mock("@/server/jobs", () => ({
+  createJob: mocks.create,
+  requestDownload: mocks.download,
+  generateJobToken: () => "test-token",
+  getAuthorizedJob: async () => ({ media: { formats: [{ id: "best" }] } }),
+}));
+
+function request(body: unknown) {
+  return new Request("http://localhost/api/v1/job", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Job-Token": "test-token" },
+    body: JSON.stringify(body),
+  });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.worker.mockImplementation(() => { throw new AppError(ErrorCode.SERVICE_UNAVAILABLE); });
+});
+
+it("does not create an extraction job with an unavailable worker", async () => {
+  const response = await extract(request({ url: "https://www.youtube.com/watch?v=jNQXAC9IVRw" }));
+  expect(response.status).toBe(503);
+  expect(mocks.worker).toHaveBeenCalledOnce();
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+
+it("does not transition a ready job to downloading with an unavailable worker", async () => {
+  const response = await download(request({ formatId: "best" }), { params: Promise.resolve({ jobId: "test-job" }) });
+  expect(response.status).toBe(503);
+  expect(mocks.worker).toHaveBeenCalledOnce();
+  expect(mocks.download).not.toHaveBeenCalled();
+});

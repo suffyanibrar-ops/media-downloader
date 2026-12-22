@@ -609,7 +609,7 @@ class LocalWorker {
   private loopPromise: Promise<void> | null = null;
 
   start(): void {
-    if (this.running || !config.workerEnabled) return;
+    if (this.running || shuttingDown || !config.workerEnabled) return;
     try {
       // The embedded database must be ready before anything claims from it.
       // Idempotent: returns the already-opened instance when initialized.
@@ -840,6 +840,18 @@ function installShutdownHandlers(): void {
 const globalForWorker = globalThis as typeof globalThis & {
   __mediaLifterWorker?: LocalWorker;
 };
+
+/** Fail before persisting queue work that this process cannot consume. */
+export function requireRunningWorker(): void {
+  const worker = getWorker();
+  worker.start();
+  if (!worker.isRunning()) {
+    throw new AppError(ErrorCode.SERVICE_UNAVAILABLE, {
+      message: "The download worker is unavailable. Please try again shortly.",
+      detail: "local worker not running at queue admission",
+    });
+  }
+}
 
 export function getWorker(): LocalWorker {
   if (!globalForWorker.__mediaLifterWorker) {

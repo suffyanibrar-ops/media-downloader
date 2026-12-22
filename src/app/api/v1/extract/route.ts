@@ -11,7 +11,7 @@ import {
   sha256,
 } from "@/server/http";
 import { createJob, generateJobToken, toJobDto } from "@/server/jobs";
-import { getWorker } from "@/server/worker";
+import { requireRunningWorker } from "@/server/worker";
 import { validateMediaUrl } from "@/lib/url";
 
 export const dynamic = "force-dynamic";
@@ -58,6 +58,7 @@ export async function POST(request: Request) {
     }
     const { platform, normalizedUrl } = validated.value;
 
+    requireRunningWorker();
     const jobToken = generateJobToken();
     const row = await createJob({
       sourceUrl: rawUrl.trim().slice(0, 2048),
@@ -67,7 +68,6 @@ export async function POST(request: Request) {
       tokenHash: sha256(jobToken),
     });
 
-    getWorker().start();
 
     return jsonResponse(
       {
