@@ -175,7 +175,8 @@ test.describe("MediaLift downloader", () => {
     });
     await input.focus();
     await page.keyboard.press("Enter");
-    await expect(page.locator("#downloader code")).toContainText("watch?v=abcdefghijk");
+    await expect(page.getByRole("link", { name: "Open MediaLift Desktop" })).toHaveAttribute("href", "medialift://download/abcdefghijk");
+    await expect(page.getByText("Public desktop installers are not available yet.")).toBeVisible();
     expect(extractionRequests).toHaveLength(0);
 
     // Sending the link to MediaLift requires choosing the separate server action.

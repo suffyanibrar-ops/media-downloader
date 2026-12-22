@@ -43,3 +43,7 @@ __pycache__/
 Thumbs.db
 .idea/
 .vscode/
+
+# Generated desktop release assets
+/desktop/tools/
+/desktop/dist/

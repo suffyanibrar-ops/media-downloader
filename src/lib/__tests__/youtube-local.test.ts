@@ -1,12 +1,12 @@
 import { expect, it } from "vitest";
-import { localYouTubeCommand } from "@/lib/youtube-local";
+import { desktopInstallerUrl, desktopYouTubeUrl } from "@/lib/youtube-local";
 
 it.each([
   ["https://youtu.be/orTONwA-PuI?si=tracking", "orTONwA-PuI"],
   ["https://www.youtube.com/watch?v=e5ExoaAJtxc&extra=%22%26whoami", "e5ExoaAJtxc"],
   ["https://www.youtube.com/shorts/MLKV4qrwCBA", "MLKV4qrwCBA"],
-])("hands off only a canonical single-video URL: %s", (input, id) => {
-  expect(localYouTubeCommand(input)).toBe(`yt-dlp --ignore-config --no-plugin-dirs --no-remote-components --no-playlist -- "https://www.youtube.com/watch?v=${id}"`);
+])("hands off only a canonical single-video ID: %s", (input, id) => {
+  expect(desktopYouTubeUrl(input)).toBe(`medialift://download/${id}`);
 });
 
 it.each([
@@ -14,6 +14,15 @@ it.each([
   "https://youtube.com.example.org/watch?v=e5ExoaAJtxc",
   "https://www.youtube.com/watch?v=%22%26whoami",
   "https://www.instagram.com/p/DE3I3_Vyg6X/",
-])("does not generate a local command for %s", (input) => {
-  expect(localYouTubeCommand(input)).toBeNull();
+])("does not generate a desktop link for %s", (input) => {
+  expect(desktopYouTubeUrl(input)).toBeNull();
+});
+
+
+it("only enables explicitly configured release installers from this repository", () => {
+  const release = "https://github.com/suffyanibrar-ops/media-downloader/releases/download/desktop-v0.1.0/MediaLift-Setup.exe";
+  expect(desktopInstallerUrl(release, "exe")).toBe(release);
+  expect(desktopInstallerUrl(release, "dmg")).toBeNull();
+  expect(desktopInstallerUrl(release.replace("desktop-v0.1.0", "latest"), "exe")).toBeNull();
+  expect(desktopInstallerUrl(undefined, "exe")).toBeNull();
 });

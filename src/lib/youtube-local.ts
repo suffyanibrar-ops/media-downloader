@@ -1,12 +1,18 @@
 import { validateMediaUrl } from "@/lib/url";
 
-/** A manual handoff only: never invoke a shell or submit this value over HTTP. */
-export function localYouTubeCommand(raw: string): string | null {
+/** Only a canonical single-video ID crosses the browser-to-native boundary. */
+export function desktopYouTubeUrl(raw: string): string | null {
   const result = validateMediaUrl(raw);
   if (!result.ok || result.value.platform !== "youtube") return null;
-  // Keep an independent, exact allowlist at the shell-text boundary. No raw
-  // query data, playlists, shell metacharacters, or user-provided arguments.
-  const url = result.value.normalizedUrl;
-  if (!/^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/.test(url)) return null;
-  return `yt-dlp --ignore-config --no-plugin-dirs --no-remote-components --no-playlist -- "${url}"`;
+  const id = /^https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})$/.exec(result.value.normalizedUrl)?.[1];
+  return id ? `medialift://download/${id}` : null;
+}
+
+/** Only enable links explicitly configured after real installer publication. */
+export function desktopInstallerUrl(raw: string | undefined, extension: "exe" | "dmg" | "deb"): string | null {
+  if (!raw) return null;
+  const base = "https://github.com/suffyanibrar-ops/media-downloader/releases/download/";
+  if (!raw.startsWith(base)) return null;
+  const match = /^desktop-v\d+\.\d+\.\d+\/MediaLift[-._A-Za-z0-9]+\.(exe|dmg|deb)$/.exec(raw.slice(base.length));
+  return match?.[1] === extension ? raw : null;
 }

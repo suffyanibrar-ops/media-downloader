@@ -28,3 +28,6 @@ Dockerfile
 fly.toml
 render.yaml
 docker-compose.yml
+
+# The desktop build is independent of Render
+desktop

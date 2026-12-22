@@ -14,7 +14,7 @@ import { api, ApiError, networkErrorMessage, type Capabilities, type JobDto } fr
 import { IS_SPLIT_DEPLOYMENT } from "@/lib/api-base";
 import { validateMediaUrl, type PlatformKey } from "@/lib/url";
 import { platformMeta } from "@/lib/platforms";
-import { localYouTubeCommand } from "@/lib/youtube-local";
+import { desktopInstallerUrl, desktopYouTubeUrl } from "@/lib/youtube-local";
 import { cn } from "@/lib/utils";
 
 type Phase = "idle" | ResultPhase;
@@ -410,7 +410,13 @@ export function Downloader({
   };
 
   const isYouTube = detected === "youtube";
-  const localCommand = isYouTube ? localYouTubeCommand(url) : null;
+  const desktopUrl = isYouTube ? desktopYouTubeUrl(url) : null;
+  const installers = [
+    { name: "Windows", href: desktopInstallerUrl(process.env.NEXT_PUBLIC_DESKTOP_WINDOWS_URL, "exe") },
+    { name: "macOS (Apple silicon)", href: desktopInstallerUrl(process.env.NEXT_PUBLIC_DESKTOP_MAC_ARM64_URL, "dmg") },
+    { name: "macOS (Intel)", href: desktopInstallerUrl(process.env.NEXT_PUBLIC_DESKTOP_MAC_X64_URL, "dmg") },
+    { name: "Linux (Debian/Ubuntu)", href: desktopInstallerUrl(process.env.NEXT_PUBLIC_DESKTOP_LINUX_URL, "deb") },
+  ].filter((installer) => installer.href !== null);
   const hint = platformHint ? platformMeta(platformHint) : undefined;
   const working = phase === "extracting" || phase === "downloading";
   const showResult = Boolean(job && token && phase !== "idle" && phase !== "error");
@@ -510,7 +516,7 @@ export function Downloader({
                   ? "Extracting…"
                   : phase === "downloading"
                     ? "Downloading…"
-                    : isYouTube ? "Use local tool" : "Get formats"}
+                    : isYouTube ? "Use MediaLift Desktop" : "Get formats"}
               </Button>
             </motion.div>
           </div>
@@ -562,19 +568,24 @@ export function Downloader({
             <div className="mt-4 space-y-3 border-t border-border pt-4 text-sm">
               <details ref={localDetailsRef}>
                 <summary className="cursor-pointer font-medium">YouTube: download on this computer</summary>
-                <p className="mt-2 text-muted-foreground">
-                  This option keeps the video URL off the MediaLift server. This website cannot read
-                  YouTube streams cross-origin or run desktop software. Install{" "}
-                  <a className="underline" href="https://github.com/yt-dlp/yt-dlp#installation" target="_blank" rel="noreferrer">yt-dlp</a>{" "}
-                  and its recommended dependencies yourself, then run the command in your terminal.
-                </p>
-                {localCommand ? (
+                {desktopUrl ? (
                   <>
-                    <pre className="mt-2 overflow-auto rounded-md bg-muted p-3 text-xs"><code>{localCommand}</code></pre>
                     <p className="mt-2 text-muted-foreground">
-                      The terminal shows progress and errors. A successful download is saved in the
-                      terminal’s current folder; this page cannot confirm the result. Stop if YouTube requires verification.
+                      Open MediaLift Desktop to approve this request, choose a quality and folder,
+                      and follow progress. The link is not sent to our extraction server.
                     </p>
+                    <Button asChild className="mt-3" size="sm"><a href={desktopUrl}>Open MediaLift Desktop</a></Button>
+                    <p className="mt-2 text-xs text-muted-foreground">
+                      This website cannot detect installation or confirm a download. If the app does not open,
+                      make sure it is installed, then try again.
+                    </p>
+                    {installers.length ? (
+                      <ul className="mt-2 space-y-1">
+                        {installers.map((installer) => (
+                          <li key={installer.name}><a className="underline" href={installer.href!}>Install MediaLift · {installer.name}</a></li>
+                        ))}
+                      </ul>
+                    ) : <p className="mt-2 text-xs text-muted-foreground">Public desktop installers are not available yet.</p>}
                   </>
                 ) : (
                   <p className="mt-2 text-muted-foreground">For playlists, open the playlist on YouTube and paste one video link at a time.</p>
