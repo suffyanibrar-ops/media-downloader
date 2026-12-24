@@ -66,6 +66,26 @@ export function killAllChildren(): void {
 
 process.once("exit", killAllChildren);
 
+/**
+ * Egress-proxy variables forwarded from the parent process. The engine child is
+ * spawned with a scrubbed environment, so a deployment that reaches the network
+ * through an outbound proxy (common in CI, corporate and locked-down hosts) would
+ * otherwise see every extractor fetch hang and time out. yt-dlp, its HTTP stack
+ * and curl-cffi all honour these standard variables.
+ */
+const PROXY_ENV_VARS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "FTP_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+  "ftp_proxy",
+] as const;
+
 function engineEnv(): Record<string, string> {
   const nodeBinDir = path.dirname(process.execPath);
   const env: Record<string, string> = {
@@ -100,6 +120,11 @@ function engineEnv(): Record<string, string> {
   // Explicit operator paths must survive even when no vendored binary exists.
   env.MEDIA_FFMPEG_PATH = process.env.MEDIA_FFMPEG_PATH ?? (existsSync(ffmpeg) ? ffmpeg : "");
   env.MEDIA_FFPROBE_PATH = process.env.MEDIA_FFPROBE_PATH ?? (existsSync(ffprobe) ? ffprobe : "");
+  // Forward egress-proxy configuration so extractors can reach the network.
+  for (const name of PROXY_ENV_VARS) {
+    const value = process.env[name];
+    if (value) env[name] = value;
+  }
   return env;
 }
 
